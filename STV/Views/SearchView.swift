@@ -195,6 +195,7 @@ struct SearchView: View {
     @State private var discover: [String] = []
     @State private var editingHistory = false
     @FocusState private var searchFocused: Bool
+    @State private var didAutoFocus = false
     @Environment(\.layoutMetrics) private var layout
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var gate = SourceGate.shared
@@ -421,7 +422,13 @@ struct SearchView: View {
         .task {
             if startEditingHistory { editingHistory = true }
             if let q = initialQuery, submitted.isEmpty, !q.isEmpty { query = q; submit() }
-            else if pushed && !startEditingHistory { searchFocused = true }
+            else if pushed && !startEditingHistory && !didAutoFocus {
+                // Only auto-focus on first appearance: re-running on pop back
+                // from detail re-raised the keyboard and flipped the top bar
+                // mid-transition, making the return feel stuttery.
+                didAutoFocus = true
+                searchFocused = true
+            }
             if hot.isEmpty { await loadHot() }
         }
         .onDisappear {
@@ -716,6 +723,7 @@ struct SearchView: View {
         }
 
         suggestionTask?.cancel(); suggestions = []
+        searchFocused = false
         LibraryStore.shared.addSearch(q); submitted = q; run()
     }
 
