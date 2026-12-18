@@ -235,6 +235,7 @@ final class Prefetcher: @unchecked Sendable {
         lock.lock()
         if new.map(\.key) != units.map(\.key) {
             inFlight.values.forEach { $0.cancel() }; inFlight = [:]
+            feeds.values.forEach { $0.cancelIfUnread() }
             units = new
             index = Dictionary(new.enumerated().map { ($1.key, $0) }, uniquingKeysWith: { a, _ in a })
             sizes = [:]
