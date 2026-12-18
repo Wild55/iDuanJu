@@ -61,6 +61,7 @@ enum HLSMedia {
     static func parse(_ text: String, base: URL) -> [PrefetchUnit]? {
         var out: [PrefetchUnit] = [], pending: Double?, t = 0.0
         var byteRange: (len: Int, off: Int?)?, lastEnd: [String: Int] = [:]
+        var seenKeys: Set<String> = []
         for raw in text.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.uppercased().hasPrefix("#EXTINF:") {
@@ -72,11 +73,17 @@ enum HLSMedia {
             } else if !line.isEmpty, !line.hasPrefix("#"), let d = pending,
                       let u = URL(string: line, relativeTo: base)?.absoluteURL {
                 var range: ClosedRange<Int>?
-                if let br = byteRange, case let off = br.off ?? lastEnd[u.absoluteString] ?? 0, off >= 0, br.len <= Int.max - off {
-                    range = off...(off + br.len - 1); lastEnd[u.absoluteString] = off + br.len
+                let pathID = "\(u.host ?? "")\(u.path)"
+                if let br = byteRange, case let off = br.off ?? lastEnd[pathID] ?? 0, off >= 0, br.len <= Int.max - off {
+                    range = off...(off + br.len - 1); lastEnd[pathID] = off + br.len
                 }
-                out.append(PrefetchUnit(key: PrefetchStore.key(u.absoluteString + (range.map { "#\($0.lowerBound)-\($0.upperBound)" } ?? "")),
-                                        url: u, range: range, start: t, duration: d))
+                // Identity is host+path (query token dropped). A playlist that reuses one path
+                // for several segments (distinguished only by query) gets an index suffix so
+                // units stay distinct; the proxy resolves those by exact URL (see resolveUnit).
+                var segKey = PrefetchStore.segmentKey(u, range: range)
+                if seenKeys.contains(segKey) { segKey += "#\(out.count)" }
+                seenKeys.insert(segKey)
+                out.append(PrefetchUnit(key: segKey, url: u, range: range, start: t, duration: d))
                 t += d; pending = nil; byteRange = nil
             }
         }
@@ -131,6 +138,17 @@ final class PrefetchStore: @unchecked Sendable {
     init(root: URL? = nil) {
         self.root = root ?? fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("stv-prefetch", isDirectory: true)
         try? fm.createDirectory(at: self.root, withIntermediateDirectories: true)
+    }
+
+    /// Cache/dedup key for a segment URL: scheme+host+path (+ byte range), query dropped.
+    /// CDN tokens live in the query and rotate between playlist fetches; keying on the full
+    /// URL made every re-resolved playlist miss the cache and the in-flight feed, and made
+    /// `setUnits` treat a token rotation as a brand-new unit list. The token stays on the
+    /// request URL itself — it is just not part of the identity.
+    static func segmentKey(_ url: URL, range: ClosedRange<Int>? = nil) -> String {
+        var base = "\(url.scheme ?? "")://\(url.host ?? "")\(url.path)"
+        if let range { base += "#\(range.lowerBound)-\(range.upperBound)" }
+        return key(base)
     }
 
     static func key(_ s: String) -> String {
@@ -255,14 +273,87 @@ final class Prefetcher: @unchecked Sendable {
     private var position: Double = 0
     private var stopped = false
     private var paused = false
-    /// Urgent-exclusive state (seek target): while set, `pump()` starts no bulk prefetch, so the
-    /// segment the player is waiting on does not share a slow CDN with 1–2 prefetch downloads.
-    /// Released on the relay's first byte, and always by `urgentUntil` so prefetch cannot starve.
+    /// Urgent-exclusive state (seek target): while set, no `Prefetcher` starts bulk prefetch
+    /// (global gate below — the next-episode prefetcher used to bypass the per-instance state
+    /// and compete with the seek target, 7–8 concurrent downloads on one CDN). Released when
+    /// the target segment's relay completes or the playhead moves past it; the watchdog only
+    /// releases on *no progress* (`urgentExclusiveSeconds` without a byte), not on a fixed
+    /// 9 s clock — first-byte release let bulk work back in while the segment was still
+    /// trickling and the player still waiting.
     private var urgentKey: String?
     private var urgentUntil: Date?
     private var urgentGeneration = 0
     private var urgentTimer: Task<Void, Never>?
+    private var urgentBeganAt: Date?
+    private var urgentLastProgressAt: Date?
+    private var urgentLastReceived = 0
+    /// Set when urgent begins under `lock`; the cross-instance gate effects run after unlock.
+    private var gateNotifyPending = false
     private let urgentExclusiveSeconds: TimeInterval
+
+    // MARK: Global urgent gate (all prefetchers, incl. next-episode preload)
+    private final class WeakBox { weak var value: Prefetcher?; init(_ v: Prefetcher) { value = v } }
+    private static let gateLock = NSLock()
+    nonisolated(unsafe) private static var gateOwners: [ObjectIdentifier: Date] = [:]
+    nonisolated(unsafe) private static var registry: [ObjectIdentifier: WeakBox] = [:]
+
+    /// True while any prefetcher holds the urgent gate (seek target in flight).
+    static var urgentGateActive: Bool {
+        gateLock.withLock {
+            let now = Date()
+            gateOwners = gateOwners.filter { $0.value > now }
+            return !gateOwners.isEmpty
+        }
+    }
+
+    private static func gateActive(excluding me: ObjectIdentifier) -> Bool {
+        gateLock.withLock {
+            let now = Date()
+            gateOwners = gateOwners.filter { $0.value > now }
+            return gateOwners.keys.contains { $0 != me }
+        }
+    }
+
+    private func gateRegister(until: Date) {
+        Self.gateLock.withLock { Self.gateOwners[ObjectIdentifier(self)] = until }
+    }
+
+    private func gateUnregister() {
+        Self.gateLock.withLock { Self.gateOwners[ObjectIdentifier(self)] = nil }
+    }
+
+    /// Gate just began: cancel other prefetchers' bulk downloads (next-episode preload pump
+    /// included) so the seek target gets the CDN to itself. Player relays are untouched.
+    private func flushGateNotify() {
+        let pending: Bool = lock.withLock { defer { gateNotifyPending = false }; return gateNotifyPending }
+        guard pending else { return }
+        let others: [Prefetcher] = Self.gateLock.withLock {
+            Self.registry = Self.registry.filter { $0.value.value != nil }
+            return Self.registry.values.compactMap { $0.value }.filter { $0 !== self }
+        }
+        for other in others { other.cancelBulkForGate() }
+    }
+
+    /// Gate released: every prefetcher may pump again.
+    private static func pumpAll() {
+        let all: [Prefetcher] = gateLock.withLock {
+            registry = registry.filter { $0.value.value != nil }
+            return registry.values.compactMap { $0.value }
+        }
+        for pf in all { pf.pump() }
+    }
+
+    /// Another prefetcher's seek target owns the CDN: drop bulk work, keep player relays.
+    private func cancelBulkForGate() {
+        lock.lock()
+        let had = !inFlight.isEmpty
+        for i in Array(inFlight.keys) {
+            inFlight[i]?.task.cancel(); inFlight[i] = nil
+            if units.indices.contains(i), units[i].key != urgentKey { feeds[units[i].key]?.cancelIfUnread() }
+        }
+        lock.unlock()
+        if had { stvDiag("urgent gate: bulk prefetch cancelled token=\(token.prefix(4))") }
+    }
     /// Units that failed twice are skipped (no hot retry loop on a dead CDN node).
     private var failures: [Int: Int] = [:]
     private(set) var lowStorage = false
@@ -277,6 +368,12 @@ final class Prefetcher: @unchecked Sendable {
         self.token = token; self.budget = budget; self.headers = headers; self.store = store
         self.open = open; self.openUrgent = openUrgent; self.urgentExclusiveSeconds = urgentExclusiveSeconds
         self.fetch = fetch
+        Self.gateLock.withLock { Self.registry[ObjectIdentifier(self)] = WeakBox(self) }
+    }
+
+    deinit {
+        gateUnregister()
+        Self.gateLock.withLock { Self.registry[ObjectIdentifier(self)] = nil }
     }
 
     var inFlightCount: Int { lock.withLock { inFlight.count } }
@@ -285,16 +382,26 @@ final class Prefetcher: @unchecked Sendable {
 
     func setUnits(_ new: [PrefetchUnit]) {
         lock.lock()
+        // Keys are de-tokenised (host+path), so a re-resolved playlist whose segment tokens
+        // merely rotated compares equal here and nothing is torn down. A genuinely new list
+        // (variant switch) keeps sizes/failures for keys that survive, and — unlike before —
+        // does NOT clear the urgent state: I-frame/audio/subtitle rendition playlists and
+        // variant re-fetches used to wipe the seek target's exclusivity mid-seek.
         if new.map(\.key) != units.map(\.key) {
             inFlight.values.forEach { $0.task.cancel() }; inFlight = [:]
+            let oldUnits = units, oldSizes = sizes, oldFailures = failures
             units = new
             index = Dictionary(new.enumerated().map { ($1.key, $0) }, uniquingKeysWith: { a, _ in a })
-            sizes = [:]
-            // A new unit list (variant switch, re-resolved playlist) starts clean: failures from
-            // the old list must not skip units in this one, feeds for units that no longer exist
-            // are dropped, and prefetch re-aims at the current playhead instead of a stale index.
-            failures = [:]
-            for key in Array(feeds.keys) where index[key] == nil {
+            sizes = [:]; failures = [:]
+            for (oldIndex, unit) in oldUnits.enumerated() {
+                guard let ni = index[unit.key] else { continue }
+                if let n = oldSizes[oldIndex] { sizes[ni] = n }
+                if let f = oldFailures[oldIndex] { failures[ni] = f }
+            }
+            for key in Array(feeds.keys) where index[key] == nil && key != urgentKey {
+                // Keep feeds a relay is still reading: dropping the record loses de-duplication
+                // and the retry path would open a second download of the same segment.
+                if feeds[key]?.hasReaders == true { continue }
                 feeds[key]?.cancelIfUnread()
                 feeds[key] = nil
             }
@@ -303,10 +410,24 @@ final class Prefetcher: @unchecked Sendable {
             } else if start >= new.count {
                 start = 0   // MP4 chunk units: `position` is seconds, not a chunk index
             }
-            clearUrgentLocked()
+        } else {
+            units = new   // same identity, fresher tokenised URLs for future requests
         }
         lock.unlock()
         pump()
+    }
+
+    /// The unit a player segment request refers to: exact URL match first (playlists that
+    /// reuse one path with per-segment query), then de-tokenised key, else a synthetic unit.
+    func resolveUnit(upstream: URL) -> PrefetchUnit {
+        lock.lock(); defer { lock.unlock() }
+        if let i = units.firstIndex(where: { $0.url == upstream }) { return units[i] }
+        let key = PrefetchStore.segmentKey(upstream)
+        if let i = index[key] {
+            let u = units[i]
+            return PrefetchUnit(key: u.key, url: upstream, range: u.range, start: u.start, duration: u.duration)
+        }
+        return PrefetchUnit(key: key, url: upstream, range: nil, start: 0, duration: 0)
     }
 
     func setPosition(_ seconds: Double) {
@@ -328,13 +449,22 @@ final class Prefetcher: @unchecked Sendable {
             // MP4 chunk streams do not enter the exclusive state.
             let isJump = s < old || s > old + 1
             if isJump, units.allSatisfy({ $0.range == nil }) {
-                beginUrgentLocked(key: nil)
+                // Name the target unit: a stale relay ending must not release this seek's
+                // exclusivity, only the target segment completing (or a newer request) may.
+                beginUrgentLocked(key: units.indices.contains(s) ? units[s].key : nil)
                 cancelStaleRelaysLocked(around: s)
                 stvDiag("seek pos=\(Int(seconds))s unit \(old)->\(s) exclusive pumpInFlight=\(inFlight.count)")
             }
         }
+        // Playhead moved past the urgent segment: it is buffered and playing, release.
+        var released = false
+        if let key = urgentKey, let ui = index[key], s > ui {
+            clearUrgentLocked()
+            released = true
+        }
         lock.unlock()
-        pump()
+        flushGateNotify()
+        if released { Self.pumpAll() } else { pump() }
     }
 
     /// `lock` is held. Force-cancel feeds a relay is still reading outside `[s-1, s+2]`; pump-only
@@ -348,24 +478,64 @@ final class Prefetcher: @unchecked Sendable {
         }
     }
 
-    /// `lock` is held. Enter/refresh the urgent-exclusive state and arm its anti-starvation expiry.
+    /// `lock` is held. Enter/refresh the urgent-exclusive state and arm the no-progress
+    /// watchdog: exclusivity lasts while the target segment is actually flowing (bytes
+    /// arriving), and is released after `urgentExclusiveSeconds` without progress — or by
+    /// relay completion / playhead passing the segment, whichever comes first. A hard cap
+    /// keeps a pathological trickle from starving prefetch forever.
     private func beginUrgentLocked(key: String?) {
+        let wasActive = urgentUntil != nil
+        let newTarget = urgentKey != key
         urgentKey = key
-        urgentUntil = Date().addingTimeInterval(urgentExclusiveSeconds)
+        let now = Date()
+        urgentUntil = now.addingTimeInterval(urgentExclusiveSeconds)
+        if !wasActive || newTarget || urgentBeganAt == nil {
+            urgentBeganAt = now
+            urgentLastProgressAt = now
+            urgentLastReceived = 0
+            gateNotifyPending = true
+        }
+        gateRegister(until: urgentUntil!)
         urgentGeneration += 1
         let generation = urgentGeneration
         urgentTimer?.cancel()
+        let tick = min(1.0, max(0.05, urgentExclusiveSeconds / 9))
         urgentTimer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(max(0.05, self?.urgentExclusiveSeconds ?? 9) * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
-            let expired: Bool = self.lock.withLock {
-                guard self.urgentGeneration == generation, let until = self.urgentUntil, until <= Date() else { return false }
-                self.urgentKey = nil; self.urgentUntil = nil; self.urgentTimer = nil
-                return true
-            }
-            if expired {
-                stvDiag("urgent exclusive expired, pump resumes inFlight=\(self.inFlightCount)")
-                self.pump()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                let outcome: Int = self.lock.withLock {
+                    guard self.urgentGeneration == generation, self.urgentUntil != nil else { return 0 }
+                    let now = Date()
+                    let feed = self.urgentKey.flatMap { self.feeds[$0] }
+                    if let feed {
+                        let received = feed.progress.received
+                        if received > self.urgentLastReceived || (feed.lastByteAge ?? .infinity) < self.urgentExclusiveSeconds {
+                            self.urgentLastReceived = max(self.urgentLastReceived, received)
+                            if (feed.lastByteAge ?? .infinity) < self.urgentExclusiveSeconds {
+                                self.urgentLastProgressAt = now
+                            }
+                        }
+                    }
+                    let noProgress = now.timeIntervalSince(self.urgentLastProgressAt ?? now) >= self.urgentExclusiveSeconds
+                    let hardCap = now.timeIntervalSince(self.urgentBeganAt ?? now) >= max(60, self.urgentExclusiveSeconds * 6)
+                    if noProgress || hardCap {
+                        self.urgentKey = nil; self.urgentUntil = nil; self.urgentTimer = nil
+                        self.urgentBeganAt = nil; self.urgentLastProgressAt = nil
+                        return 2
+                    }
+                    // Still flowing (or still within the first no-progress window): renew.
+                    self.urgentUntil = now.addingTimeInterval(self.urgentExclusiveSeconds)
+                    return 1
+                }
+                if outcome == 0 { return }
+                if outcome == 2 {
+                    self.gateUnregister()
+                    stvDiag("urgent exclusive released by no-progress watchdog, pump resumes")
+                    Self.pumpAll()
+                    return
+                }
+                self.gateRegister(until: Date().addingTimeInterval(self.urgentExclusiveSeconds))
             }
         }
     }
@@ -374,9 +544,13 @@ final class Prefetcher: @unchecked Sendable {
     private func clearUrgentLocked() {
         urgentKey = nil
         urgentUntil = nil
+        urgentBeganAt = nil
+        urgentLastProgressAt = nil
+        urgentLastReceived = 0
         urgentGeneration += 1
         urgentTimer?.cancel()
         urgentTimer = nil
+        gateUnregister()
     }
 
     /// The player is waiting on this segment now (relay first byte / relay end releases it).
@@ -392,11 +566,14 @@ final class Prefetcher: @unchecked Sendable {
             if units.indices.contains(i), units[i].key != key { feeds[units[i].key]?.cancelIfUnread() }
         }
         lock.unlock()
+        flushGateNotify()
         stvDiag("urgent player request key=\(key.prefix(8)) index=\(target.map(String.init) ?? "miss")")
     }
 
-    /// Relay first byte (or relay end): the seek target is flowing, bulk prefetch may resume.
-    /// A newer urgent request for a different segment supersedes this release.
+    /// Target segment relay completed (or was served whole from cache): bulk prefetch may
+    /// resume. NOT called on first byte any more — that let bulk work compete while the
+    /// segment was still arriving. A newer urgent request for a different segment
+    /// supersedes this release.
     func endUrgentExclusive(for key: String) {
         lock.lock()
         let mine = urgentUntil != nil && (urgentKey == nil || urgentKey == key)
@@ -404,7 +581,7 @@ final class Prefetcher: @unchecked Sendable {
         lock.unlock()
         if mine {
             stvDiag("urgent exclusive released key=\(key.prefix(8))")
-            pump()
+            Self.pumpAll()
         }
     }
 
@@ -433,6 +610,7 @@ final class Prefetcher: @unchecked Sendable {
         feeds = [:]
         lock.unlock()
         running.forEach { $0.cancel() }
+        Self.pumpAll()
     }
 
     /// Evicts a failed in-flight feed immediately so a retry opens a fresh upstream request instead of re-joining it.
@@ -480,11 +658,16 @@ final class Prefetcher: @unchecked Sendable {
             // now. Returning nil makes the pump task abort instead of falling back to `fetch`.
             lock.unlock()
             return nil
+        } else if !urgent, Self.gateActive(excluding: ObjectIdentifier(self)) {
+            // Another stream's seek target owns the CDN (global gate).
+            lock.unlock()
+            return nil
         }
-        guard let open else { lock.unlock(); return nil }
+        guard let open else { lock.unlock(); flushGateNotify(); return nil }
         if let f = feeds[unit.key], !f.hasFailed, !f.isAbandoned {
             if urgent { f.boostPriority() }
             lock.unlock()
+            flushGateNotify()
             stvDiag("follow join \(stvDiagTarget(unit.url)) urgent=\(urgent)")
             return f
         }
@@ -492,6 +675,7 @@ final class Prefetcher: @unchecked Sendable {
         feeds[unit.key] = feed
         let i = index[unit.key]
         lock.unlock()
+        flushGateNotify()
         stvDiag("follow new \(stvDiagTarget(unit.url)) urgent=\(urgent)")
         Task { [weak self, store, token] in
             let d = try? await feed.data()
@@ -546,11 +730,13 @@ final class Prefetcher: @unchecked Sendable {
         lock.lock()
         guard !stopped, !paused, budget > 0, !units.isEmpty else { lock.unlock(); return }
         // Urgent-exclusive: a seek target is waiting on the CDN; start no bulk prefetch until
-        // its first byte lands or the expiry fires (the timer re-pumps then).
+        // the target segment completes / the no-progress watchdog fires (release re-pumps all).
         if let until = urgentUntil {
             if until > Date() { lock.unlock(); return }
             clearUrgentLocked()
+            DispatchQueue.global(qos: .utility).async { Self.pumpAll() }
         }
+        if Self.gateActive(excluding: ObjectIdentifier(self)) { lock.unlock(); return }
         if PrefetchStore.recentFreeSpace() < BufferSettings.lowStorage {
             lowStorage = true; lock.unlock()
             store.trimLater(to: 0); return

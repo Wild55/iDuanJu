@@ -617,6 +617,16 @@ extension PlaybackCoordinator {
             guard let self else { return }
             let target = i + 1
             guard self.episodes.indices.contains(target) else { return }
+            // A seek target currently owns the CDN (global urgent gate): next-episode
+            // preload used to bypass urgent-exclusive entirely and compete with the
+            // segment the player is waiting on. Wait for the gate (bounded, so preload
+            // still happens on a pathological stall) before resolving/downloading.
+            var gateWaited: TimeInterval = 0
+            while LocalHLSProxy.shared.urgentGateActive, gateWaited < 30 {
+                try? await Task.sleep(for: .milliseconds(500))
+                gateWaited += 0.5
+                guard !Task.isCancelled, self.activation == token else { return }
+            }
             // Prefetch next episode's danmaku in parallel so seamless advance has comments immediately ready.
             self.prefetchDanmaku(for: target)
             if !self.series.source.isLongVideo, self.sourceResolver == nil {

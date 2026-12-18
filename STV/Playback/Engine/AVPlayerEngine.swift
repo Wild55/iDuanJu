@@ -268,7 +268,7 @@ import UIKit
             await waitForReady(item, gen: gen, timeout: 10.0)
             guard generation == gen else { throw CancellationError() }
             if item.status == .failed { throw item.error ?? URLError(.cannotOpenFile) }
-            let tol = CMTime(seconds: 0.25, preferredTimescale: 600)
+            let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
             let target = CMTime(seconds: resumeStart, preferredTimescale: 600)
             if !(await item.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)) {
                 // Seek interrupted (slow manifest): retry once instead of silently
@@ -367,7 +367,9 @@ import UIKit
         defer { seekingCount = max(0, seekingCount - 1) }
         transport.suppress(for: 0.4)
         player.volume = 1.0
-        let tol = CMTime(seconds: 0.15, preferredTimescale: 600)
+        // 0.75 s tolerance: frame-exact seeks force AVPlayer to fetch/decode from a precise
+        // point on a slow CDN; landing within a GOP of the target starts far sooner.
+        let tol = CMTime(seconds: 0.75, preferredTimescale: 600)
         _ = await item.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
         if generation == gen { transport.suppress(for: 0.25) }
     }

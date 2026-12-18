@@ -271,7 +271,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         let raw = engine.currentTime, now = CACurrentMediaTime()
         if let hold = seekHold {
             let inFlight = seekTask != nil || pendingSeekTarget != nil || engine.isSeeking || engine.isWaiting
-            if now <= hold.hardUntil && (inFlight || (now <= hold.until && abs(raw - hold.target) >= 1.5)) {
+            // No hard-expiry snap-back while the engine is still seeking/waiting (see tick()).
+            if inFlight || (now <= hold.until && abs(raw - hold.target) >= 1.5) {
                 clockAnchor = (hold.target, now, raw)
                 return hold.target
             }

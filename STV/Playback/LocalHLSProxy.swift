@@ -54,6 +54,9 @@ final class LocalHLSProxy: @unchecked Sendable {
         let text: String
         let base: URL
         let isSubtitle: Bool
+        /// Audio/subtitle/I-frame rendition playlist: never replaces video prefetch units,
+        /// and its segments are tagged `rend=1` so they never steal the urgent gate.
+        var isRendition: Bool = false
     }
     static let shared = LocalHLSProxy()
 
@@ -384,6 +387,9 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     func setPosition(_ token: String, _ seconds: Double) { route(token)?.prefetcher?.setPosition(seconds) }
 
+    /// Any stream's seek target currently owns the CDN (global urgent gate).
+    var urgentGateActive: Bool { Prefetcher.urgentGateActive }
+
     func setPaused(_ token: String, _ paused: Bool) { route(token)?.prefetcher?.setPaused(paused) }
 
     func status(_ token: String) -> (bytes: Int, until: Double, total: Int, lowStorage: Bool)? {
@@ -597,10 +603,10 @@ final class LocalHLSProxy: @unchecked Sendable {
             let activePort = locked { port != 0 ? port : preferredPort }
             let original = (rt.guardedNet != nil || entry.isSubtitle) ? entry.text : HLSAdFilter.apply(entry.text, base: entry.base)
             do {
-                if !entry.isSubtitle, let pf = rt.prefetcher, let units = HLSMedia.parse(original, base: entry.base), units.allSatisfy({ $0.range == nil }), await permitted(units, rt.lan) {
+                if !entry.isSubtitle, !entry.isRendition, let pf = rt.prefetcher, let units = HLSMedia.parse(original, base: entry.base), units.allSatisfy({ $0.range == nil }), await permitted(units, rt.lan) {
                     pf.setUnits(units)
                 }
-                let text = try rewriteAndStore(original, base: entry.base, token: segs[0], activePort: activePort, route: rt, isSubtitlePlaylist: entry.isSubtitle)
+                let text = try rewriteAndStore(original, base: entry.base, token: segs[0], activePort: activePort, route: rt, isSubtitlePlaylist: entry.isSubtitle, isRenditionPlaylist: entry.isRendition || entry.isSubtitle)
                 return reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8), head: isHead)
             } catch {
                 return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
@@ -632,50 +638,61 @@ final class LocalHLSProxy: @unchecked Sendable {
             }
         }
         let needsImageNormalize = rt.unwrapPNG || Self.imageSegmentExtensions.contains(url.pathExtension.lowercased())
+        // Rendition (audio/subtitle/I-frame) segments ride the control path: they must not
+        // enter urgent-exclusive and cancel the video seek target's downloads.
+        let isRenditionSeg = Self.queryValue("rend", in: query) == "1"
         if let slice = Self.slice(rangeHeader), segs[1] == "s.ts" || segs[1] == "r", !rt.strip, !rt.unwrapPNG, rt.guardedNet == nil {
-            // A slice starting at 0 is the whole segment the player is waiting on: serve it through
-            // the prefetcher (cache hit sliced locally, otherwise the urgent feed) instead of a
-            // side download that bypasses urgent-exclusive, the cache, and feed de-duplication.
-            if slice.from == 0, segs[1] == "s.ts", !needsImageNormalize, let pf = rt.prefetcher {
-                let unit = PrefetchUnit(key: PrefetchStore.key(upstream), url: url, range: nil, start: 0, duration: 0)
-                if let d = pf.cached(unit.key) {
-                    let end = min(slice.to ?? d.count - 1, d.count - 1)
-                    guard end >= 0 else { return reply(c, 416, "text/plain", Data(), head: isHead) }
-                    return reply(c, 206, "video/mp2t", Data(d.prefix(end + 1)), head: isHead,
-                                 extraHeaders: ["Content-Range: bytes 0-\(end)/\(d.count)"])
-                }
-                if !isHead, let feed = pf.follow(unit, urgent: true) {
-                    return await relay(c, feed, slice: slice, resume: (url, headers, lan, rt.direct),
-                                       onHeadFail: { pf.dropFeed(for: unit.key, $0) },
-                                       onClientAbort: { pf.releaseFollow(unit, $0); pf.endUrgentExclusive(for: unit.key) },
-                                       onFirstByte: { pf.endUrgentExclusive(for: unit.key) },
-                                       headTimeout: 5,
-                                       retry: { pf.follow(unit, urgent: true) })
+            // Any slice (from 0 or mid-segment) of a whole segment goes through the
+            // prefetcher first: cache hit sliced locally, otherwise join/start the urgent
+            // feed and cut the slice out of it. The old from>0 path opened a side download
+            // that bypassed the cache, feed de-duplication and urgent bookkeeping.
+            if segs[1] == "s.ts", !isRenditionSeg, !needsImageNormalize, let pf = rt.prefetcher {
+                let unit = pf.resolveUnit(upstream: url)
+                if unit.range == nil {
+                    if let d = pf.cached(unit.key) {
+                        guard slice.from < d.count else { return reply(c, 416, "text/plain", Data(), head: isHead) }
+                        let end = min(slice.to ?? d.count - 1, d.count - 1)
+                        pf.endUrgentExclusive(for: unit.key)
+                        return reply(c, 206, "video/mp2t", d.subdata(in: slice.from..<(end + 1)), head: isHead,
+                                     extraHeaders: ["Content-Range: bytes \(slice.from)-\(end)/\(d.count)"])
+                    }
+                    if !isHead, let feed = pf.follow(unit, urgent: true) {
+                        return await relay(c, feed, slice: slice, resume: (url, headers, lan, rt.direct),
+                                           onHeadFail: { pf.dropFeed(for: unit.key, $0) },
+                                           onClientAbort: { pf.releaseFollow(unit, $0) },
+                                           onRelayEnd: { pf.endUrgentExclusive(for: unit.key) },
+                                           headTimeout: 5,
+                                           retry: { pf.follow(unit, urgent: true) })
+                    }
                 }
             }
             // A slice of a bigger file (EXT-X-BYTERANGE, including PNG-prefixed segments whose byte range
             // already skips the fake header) passes through as 206 Partial Content. The player is
-            // still waiting on it, so bulk prefetch yields and the request runs urgent.
-            let sliceKey = PrefetchStore.key(upstream)
-            if segs[1] == "s.ts", !isHead { rt.prefetcher?.noteUrgentPlayerRequest(key: sliceKey) }
+            // still waiting on it, so bulk prefetch yields and the request runs urgent —
+            // unless it is a rendition segment, which never touches the urgent gate.
+            let sliceKey = rt.prefetcher?.resolveUnit(upstream: url).key ?? PrefetchStore.segmentKey(url)
+            let noteUrgent = segs[1] == "s.ts" && !isRenditionSeg && !isHead
+            if noteUrgent { rt.prefetcher?.noteUrgentPlayerRequest(key: sliceKey) }
             var req = Self.request(url, headers)
             req.timeoutInterval = 8
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
             let sliced = req
-            func open() -> SegmentFeed { SegmentFeed(session: session, request: sliced, keep: false, lan: lan, priority: 1.0) }
+            func open() -> SegmentFeed { SegmentFeed(session: isRenditionSeg ? controlSession : session, request: sliced, keep: false, lan: lan, priority: 1.0) }
             return await relay(c, open(), slice: slice, type: segs[1] == "s.ts" ? "video/mp2t" : "application/octet-stream", own: true, head: isHead,
-                               onClientAbort: { _ in rt.prefetcher?.endUrgentExclusive(for: sliceKey) },
-                               onFirstByte: { rt.prefetcher?.endUrgentExclusive(for: sliceKey) },
+                               onRelayEnd: { if noteUrgent { rt.prefetcher?.endUrgentExclusive(for: sliceKey) } },
                                headTimeout: 5, retry: open)
         }
-        if segs[1] == "s.ts", !needsImageNormalize, let pf = rt.prefetcher {
-            let unit = PrefetchUnit(key: PrefetchStore.key(upstream), url: url, range: nil, start: 0, duration: 0)
-            if let d = pf.cached(unit.key) { return reply(c, 200, "video/mp2t", d, head: isHead) }
+        if segs[1] == "s.ts", !isRenditionSeg, !needsImageNormalize, let pf = rt.prefetcher {
+            let unit = pf.resolveUnit(upstream: url)
+            if let d = pf.cached(unit.key) {
+                pf.endUrgentExclusive(for: unit.key)
+                return reply(c, 200, "video/mp2t", d, head: isHead)
+            }
             if !isHead, let feed = pf.follow(unit, urgent: true) {
                 return await relay(c, feed, resume: (url, headers, lan, rt.direct),
                                    onHeadFail: { pf.dropFeed(for: unit.key, $0) },
-                                   onClientAbort: { pf.releaseFollow(unit, $0); pf.endUrgentExclusive(for: unit.key) },
-                                   onFirstByte: { pf.endUrgentExclusive(for: unit.key) },
+                                   onClientAbort: { pf.releaseFollow(unit, $0) },
+                                   onRelayEnd: { pf.endUrgentExclusive(for: unit.key) },
                                    headTimeout: 5,
                                    retry: { pf.follow(unit, urgent: true) })
             }
@@ -694,7 +711,8 @@ final class LocalHLSProxy: @unchecked Sendable {
             var req = Self.request(url, headers)
             req.timeoutInterval = 8
             let urgentReq = req
-            func open() -> SegmentFeed { SegmentFeed(session: session, request: urgentReq, keep: false, lan: lan, priority: 1.0) }
+            // Rendition segments use the control session, isolated from bulk/urgent video.
+            func open() -> SegmentFeed { SegmentFeed(session: isRenditionSeg ? controlSession : session, request: urgentReq, keep: false, lan: lan, priority: 1.0) }
             return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), headTimeout: 5, retry: open)
         }
         if segs[1] == "r" {
@@ -736,7 +754,8 @@ final class LocalHLSProxy: @unchecked Sendable {
                     return reply(c, 502, "text/plain", Data("upstream did not return a valid HLS playlist".utf8), head: isHead)
                 }
                 let original = rt.guardedNet != nil ? rawPlaylist : HLSAdFilter.apply(rawPlaylist, base: final)
-                let text = try rewriteAndStore(original, base: final, token: segs[0], activePort: activePort, route: rt)
+                let text = try rewriteAndStore(original, base: final, token: segs[0], activePort: activePort, route: rt,
+                                               isRenditionPlaylist: Self.queryValue("rend", in: query) == "1")
                 reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8), head: isHead)
                 let keyURL = (rt.guardedNet == nil && rt.hlsKey == nil) ? Self.firstKeyURL(in: original, base: final) : nil
                 // Subtitle/audio rendition playlists must not replace the video
@@ -856,7 +875,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             let n = (total + chunk - 1) / chunk
             pf.setUnits((0..<n).map { i in
                 let lo = i * chunk, hi = min(total, lo + chunk) - 1
-                return PrefetchUnit(key: PrefetchStore.key(url.absoluteString + "#c\(i)"), url: url, range: lo...hi, start: Double(i), duration: 1)
+                return PrefetchUnit(key: PrefetchStore.segmentKey(url) + "#c\(i)", url: url, range: lo...hi, start: Double(i), duration: 1)
             })
         }
         return total
@@ -920,7 +939,7 @@ final class LocalHLSProxy: @unchecked Sendable {
         #if DEBUG
         if Self.fault == "chunk", i >= 1 { throw URLError(.networkConnectionLost) }
         #endif
-        let key = PrefetchStore.key(url.absoluteString + "#c\(i)")
+        let key = PrefetchStore.segmentKey(url) + "#c\(i)"
         let unit = PrefetchUnit(key: key, url: url, range: lo...hi, start: Double(i), duration: 1)
         var last: Error = URLError(.unknown)
         for attempt in 0..<3 {
@@ -971,6 +990,12 @@ final class LocalHLSProxy: @unchecked Sendable {
         if completed { finish(c) } else { c.forceCancel() }
     }
 
+    /// Start offset of a `Content-Range: bytes <a>-<b>/<total>` header (nil if absent/malformed).
+    static func contentRangeStart(_ header: String?) -> Int? {
+        guard let header, header.lowercased().hasPrefix("bytes ") else { return nil }
+        return Int(header.dropFirst(6).split(separator: "-").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? "")
+    }
+
     private func fetchRange(_ url: URL, _ rg: ClosedRange<Int>, _ headers: [String: String], guardedRoute: Route? = nil, direct: Bool = false) async throws -> Data {
         var r = URLRequest(url: url)
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
@@ -980,7 +1005,19 @@ final class LocalHLSProxy: @unchecked Sendable {
         if let rt=guardedRoute{(d,resp)=try await data(for:r,route:rt)}else{(d,resp)=try await upstreamSession(direct: direct).data(for:r)}
         guard let h = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard (200..<300).contains(h.statusCode) else { throw SegmentFeed.Status(code: h.statusCode) }
-        return h.statusCode == 200 && d.count > rg.count ? d.subdata(in: rg.lowerBound..<min(d.count, rg.upperBound + 1)) : d
+        if h.statusCode == 206 {
+            // A resume is only valid if the CDN really continued at the requested offset;
+            // a mismatched Content-Range spliced into the relay corrupts the segment.
+            guard Self.contentRangeStart(h.value(forHTTPHeaderField: "Content-Range")) == rg.lowerBound else {
+                stvDiag("range resume rejected: Content-Range=\(h.value(forHTTPHeaderField: "Content-Range") ?? "-") want start \(rg.lowerBound)")
+                throw URLError(.networkConnectionLost)
+            }
+            return d.count > rg.count ? Data(d.prefix(rg.count)) : d
+        }
+        // Server ignored Range and sent the whole resource: cut the window out, but a body
+        // shorter than the window start is not a resume at all.
+        guard d.count > rg.lowerBound else { throw URLError(.networkConnectionLost) }
+        return d.count > rg.count ? d.subdata(in: rg.lowerBound..<min(d.count, rg.upperBound + 1)) : d
     }
 
     private func send(_ c: NWConnection, _ d: Data) async -> Bool {
@@ -1080,6 +1117,22 @@ final class LocalHLSProxy: @unchecked Sendable {
     /// instead of waiting out the session idle timeout on a stuck CDN socket.
     private struct HeadWatchdogTimeout: Error {}
 
+    /// No body byte for the stall window: resume via Range on a fresh connection.
+    private struct StallTimeout: Error {}
+
+    private static func bytesWithStallTimeout(_ feed: SegmentFeed, from offset: Int, stall: TimeInterval) async throws -> Data {
+        try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask { try await feed.bytes(from: offset) }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(stall * 1_000_000_000))
+                throw StallTimeout()
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { throw URLError(.badServerResponse) }
+            return first
+        }
+    }
+
     /// `feed.head()` raced against `timeout` (nil: no watchdog, the session timeout applies).
     private func head(_ feed: SegmentFeed, timeout: TimeInterval?) async throws -> HTTPURLResponse {
         guard let timeout else { return try await feed.head() }
@@ -1102,7 +1155,7 @@ final class LocalHLSProxy: @unchecked Sendable {
     private func relay(_ c: NWConnection, _ first: SegmentFeed, slice: Slice? = nil, type: String = "video/mp2t",
                        own: Bool = false, head isHead: Bool = false, resume: (url: URL, headers: [String: String], lan: Bool?, direct: Bool)? = nil,
                        onHeadFail: (@Sendable (SegmentFeed) -> Void)? = nil, onClientAbort: (@Sendable (SegmentFeed) -> Void)? = nil,
-                       onFirstByte: (@Sendable () -> Void)? = nil, headTimeout: TimeInterval? = nil,
+                       onRelayEnd: (@Sendable () -> Void)? = nil, headTimeout: TimeInterval? = nil,
                        retry: @escaping @Sendable () -> SegmentFeed?) async {
         let body = Task<RelayOutcome, Never> {
             var feed = first
@@ -1111,9 +1164,10 @@ final class LocalHLSProxy: @unchecked Sendable {
             var firstByteSent = false
             let relayStart = Date()
             defer {
-                // Release urgent-exclusive even when no byte ever flowed (502 / hang-up), so
-                // bulk prefetch is not left waiting for the expiry.
-                if !firstByteSent { onFirstByte?() }
+                // Urgent-exclusive is released when the relay ENDS (segment complete, failed
+                // or hung up) — not on first byte, which let bulk prefetch back in while the
+                // seek target was still arriving.
+                onRelayEnd?()
                 if reading {
                     feed.endRead()
                     if own { feed.cancel() }
@@ -1172,20 +1226,28 @@ final class LocalHLSProxy: @unchecked Sendable {
             let mime = resp.mimeType.flatMap { $0.hasPrefix("video/") || $0.hasPrefix("audio/") ? $0 : nil }
             var head: String, skip = 0, left = Int.max
             if slice != nil, resp.statusCode == 206 {
-                head = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime ?? type)\r\n"
+                head = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime ?? type)\r\nAccept-Ranges: bytes\r\n"
                 if let range = resp.value(forHTTPHeaderField: "Content-Range") { head += "Content-Range: \(range)\r\n" }
+                else if let slice { head += "Content-Range: bytes \(slice.from)-\(slice.to.map(String.init) ?? "*")/*\r\n" }
                 if known > 0 { head += "Content-Length: \(known)\r\n" }
-            } else if let slice, let end = known > 0 ? min(slice.to ?? known - 1, known - 1) : slice.to {
-                // the upstream ignored the range: cut it out here
-                guard slice.from <= end else {
-                    self.reply(c, 416, "text/plain", Data(), head: isHead)
-                    return .replied
+            } else if let slice {
+                // The upstream ignored the range (or this is a whole-segment feed): cut the
+                // slice out here. Answer 206 even when the total length is unknown
+                // (Content-Range with `*`, body delimited by close) — a 200 here makes
+                // AVPlayer treat the slice as a whole new segment and stall.
+                let end: Int? = known > 0 ? min(slice.to ?? known - 1, known - 1) : slice.to
+                if let end {
+                    guard slice.from <= end else {
+                        self.reply(c, 416, "text/plain", Data(), head: isHead)
+                        return .replied
+                    }
+                    left = end - slice.from + 1
                 }
                 skip = slice.from
-                left = end - slice.from + 1
-                head = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime ?? type)\r\nContent-Range: bytes \(slice.from)-\(end)/\(known > 0 ? String(known) : "*")\r\nContent-Length: \(left)\r\n"
+                head = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime ?? type)\r\nAccept-Ranges: bytes\r\nContent-Range: bytes \(slice.from)-\(end.map(String.init) ?? "*")/\(known > 0 ? String(known) : "*")\r\n"
+                if left != Int.max { head += "Content-Length: \(left)\r\n" }
             } else {
-                head = "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\n"
+                head = "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\nAccept-Ranges: bytes\r\n"
                 if known > 0 { head += "Content-Length: \(known)\r\n" }
             }
             head += "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
@@ -1200,10 +1262,19 @@ final class LocalHLSProxy: @unchecked Sendable {
                 if Task.isCancelled { return .clientCancelled }
                 let chunk: Data
                 do {
-                    chunk = try await feed.bytes(from: offset)
+                    // Body-stall watchdog (unified no-progress budget with the head
+                    // watchdog): 4 s without a byte on a player relay means a dead CDN
+                    // socket — drop to the Range-resume path instead of waiting out the
+                    // session idle timeout while the player spins.
+                    chunk = try await Self.bytesWithStallTimeout(feed, from: offset, stall: 4)
                 } catch is CancellationError {
                     return .clientCancelled
                 } catch {
+                    if error is StallTimeout {
+                        stvDiag("relay body stall 4s at offset=\(offset)/\(known) lastByteAge=\(String(format: "%.1f", feed.lastByteAge ?? -1))")
+                        feed.cancel()
+                        onHeadFail?(feed)
+                    }
                     dropped = true
                     break
                 }
@@ -1225,27 +1296,33 @@ final class LocalHLSProxy: @unchecked Sendable {
                 if !firstByteSent, !out.isEmpty {
                     firstByteSent = true
                     stvDiag("relay first byte attempt-elapsed=\(String(format: "%.2f", Date().timeIntervalSince(relayStart)))s")
-                    onFirstByte?()
                 }
             }
             // A seek force-cancelled this feed: close the client socket, do not resume the old
             // segment in the background competing with the seek target.
             if feed.wasSeekCancelled { return .clientCancelled }
-            // Recover mid-body upstream TLS/network drops for whole HLS segments via HTTP Range continuation.
-            if dropped, !Task.isCancelled, slice == nil, let resume, known > 0, offset < known {
-                for attempt in 0..<2 where offset < known {
+            // Recover mid-body drops/stalls via HTTP Range continuation (fetchRange validates
+            // the 206/Content-Range). Works for slices too once the skip prefix is consumed;
+            // `left` bounds how much of the tail the client still expects.
+            if dropped, !Task.isCancelled, skip == 0, let resume, known > 0, offset < known, left > 0 {
+                for attempt in 0..<2 where offset < known && left > 0 {
                     if Task.isCancelled { return .clientCancelled }
                     try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 250_000_000)
                     if Task.isCancelled { return .clientCancelled }
-                    guard let tail = try? await self.fetchRange(resume.url, offset...(known - 1), resume.headers, direct: resume.direct), !tail.isEmpty else { continue }
-                    guard await self.send(c, tail) else {
+                    let wantEnd = min(known - 1, offset + left - 1)
+                    guard wantEnd >= offset,
+                          let tail = try? await self.fetchRange(resume.url, offset...wantEnd, resume.headers, direct: resume.direct), !tail.isEmpty else { continue }
+                    let out = tail.count > left ? Data(tail.prefix(left)) : tail
+                    guard await self.send(c, out) else {
                         clientHungUp = true
                         return .clientCancelled
                     }
-                    offset += tail.count
+                    offset += out.count
+                    left -= out.count
+                    if out.count >= wantEnd - (offset - out.count) + 1 { dropped = false }
                 }
             }
-            let truncated = dropped && (known <= 0 || offset < known)
+            let truncated = dropped && left > 0 && (known <= 0 || offset < known)
             return .completed(truncated: truncated)
         }
         c.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, done, err in
@@ -1262,7 +1339,7 @@ final class LocalHLSProxy: @unchecked Sendable {
     private func reply(_ c: NWConnection, _ status: Int, _ type: String, _ body: Data, head: Bool = false, extraHeaders: [String] = []) {
         let reason = [200: "OK", 206: "Partial Content", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 410: "Gone",
                       416: "Range Not Satisfiable", 502: "Bad Gateway"][status] ?? "Error"
-        var headText = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n"
+        var headText = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nAccept-Ranges: bytes\r\n"
         for h in extraHeaders { headText += "\(h)\r\n" }
         headText += "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
         var out = Data(headText.utf8)
@@ -1301,7 +1378,8 @@ final class LocalHLSProxy: @unchecked Sendable {
         token: String,
         activePort: UInt16,
         route: Route,
-        isSubtitlePlaylist: Bool = false
+        isSubtitlePlaylist: Bool = false,
+        isRenditionPlaylist: Bool = false
     ) throws -> String {
         var subPlaylists: [String: InlineSubPlaylist] = [:]
         let text = try rewrite(
@@ -1312,6 +1390,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             guarded: route.guardedNet != nil,
             hasStaticKey: route.hlsKey != nil,
             isSubtitlePlaylist: isSubtitlePlaylist,
+            isRenditionPlaylist: isRenditionPlaylist,
             inlineSubPlaylists: &subPlaylists
         )
         storeInlineSubPlaylists(subPlaylists, token: token)
@@ -1338,12 +1417,12 @@ final class LocalHLSProxy: @unchecked Sendable {
         return text
     }
 
-    private func rewrite(_ pl: String, base: URL, token: String, activePort: UInt16, guarded: Bool = false, hasStaticKey: Bool = false, isSubtitlePlaylist: Bool = false, inlineSubPlaylists: inout [String: InlineSubPlaylist]) throws -> String {
+    private func rewrite(_ pl: String, base: URL, token: String, activePort: UInt16, guarded: Bool = false, hasStaticKey: Bool = false, isSubtitlePlaylist: Bool = false, isRenditionPlaylist: Bool = false, inlineSubPlaylists: inout [String: InlineSubPlaylist]) throws -> String {
         func local(_ raw: String, _ kind: String, isSubtitle: Bool = false, rendition: Bool = false) -> String {
             if raw.lowercased().hasPrefix("data:") {
                 if kind == "p.m3u8", let decoded = Self.decodeDataPlaylist(raw) {
                     let id = PrefetchStore.key((isSubtitle ? "sub:" : "pl:") + raw)
-                    inlineSubPlaylists[id] = InlineSubPlaylist(text: decoded, base: base, isSubtitle: isSubtitle)
+                    inlineSubPlaylists[id] = InlineSubPlaylist(text: decoded, base: base, isSubtitle: isSubtitle, isRendition: rendition || isSubtitle)
                     return "http://127.0.0.1:\(activePort)/\(token)/p.m3u8?d=\(id)"
                 }
                 return raw
@@ -1367,7 +1446,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                 guard supported.contains(where:up.hasPrefix),let regex=Self.uriAttrRegex,let match=regex.firstMatch(in:line,range:NSRange(line.startIndex...,in:line)),let range=Range(match.range(at:1),in:line) else{throw LegadoError.rule("安全播放不支持此含外部资源的 HLS 标签")}
                 let isMediaSub = up.hasPrefix("#EXT-X-MEDIA:") && up.contains("TYPE=SUBTITLES")
                 let kind=(up.hasPrefix("#EXT-X-MEDIA:") || up.hasPrefix("#EXT-X-I-FRAME") || up.hasPrefix("#EXT-X-RENDITION-REPORT:")) ? "p.m3u8" : "r"
-                return line.replacingCharacters(in:range,with:local(String(line[range]),kind,isSubtitle:isMediaSub,rendition:up.hasPrefix("#EXT-X-MEDIA:")))
+                return line.replacingCharacters(in:range,with:local(String(line[range]),kind,isSubtitle:isMediaSub,rendition:up.hasPrefix("#EXT-X-MEDIA:") || up.hasPrefix("#EXT-X-I-FRAME")))
             }
             if up.hasPrefix("#EXT-X-STREAM-INF") { expectPlaylist = true; return line }
             if up.hasPrefix("#EXT-X-KEY") || up.hasPrefix("#EXT-X-MAP") || up.hasPrefix("#EXT-X-MEDIA") || up.hasPrefix("#EXT-X-I-FRAME-STREAM-INF") {
@@ -1376,14 +1455,14 @@ final class LocalHLSProxy: @unchecked Sendable {
                 }
                 let isMediaSub = up.hasPrefix("#EXT-X-MEDIA") && up.contains("TYPE=SUBTITLES")
                 let kind = up.hasPrefix("#EXT-X-MEDIA") || up.hasPrefix("#EXT-X-I-FRAME") ? "p.m3u8" : "r"
-                return replaceURI(in: line) { local($0, kind, isSubtitle: isMediaSub, rendition: up.hasPrefix("#EXT-X-MEDIA")) }
+                return replaceURI(in: line) { local($0, kind, isSubtitle: isMediaSub, rendition: up.hasPrefix("#EXT-X-MEDIA") || up.hasPrefix("#EXT-X-I-FRAME")) }
             }
             if line.isEmpty || line.hasPrefix("#") { return line }
             defer { expectPlaylist = false }
             let resolvedPath = (URL(string: line, relativeTo: base)?.path ?? line).lowercased()
             let isPlaylist = expectPlaylist || resolvedPath.hasSuffix(".m3u8") || resolvedPath.hasSuffix(".m3u")
             let isSubSeg = !isPlaylist && (isSubtitlePlaylist || [".vtt", ".webvtt", ".srt", ".ass", ".ssa", ".ttml"].contains { resolvedPath.hasSuffix($0) })
-            return local(line, isPlaylist ? "p.m3u8" : (isSubSeg ? "r" : "s.ts"))
+            return local(line, isPlaylist ? "p.m3u8" : (isSubSeg ? "r" : "s.ts"), rendition: isRenditionPlaylist && !isPlaylist)
         }.joined(separator: "\n")
     }
 

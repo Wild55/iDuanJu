@@ -195,7 +195,12 @@ extension PlaybackCoordinator {
     }
 
     /// Follow the playhead (seek restarts prefetch from the new position) and refresh the HUD figure.
-    func updatePrefetch(at t: Double, force: Bool = false) {
+    func updatePrefetch(at requested: Double, force: Bool = false) {
+        // While a seek hold is live the prefetch position is the seek target, never the
+        // engine's stale clock: the old 10 s hard expiry dropped the hold mid-wait and the
+        // next tick re-aimed prefetch at the pre-seek position, force-cancelling the very
+        // segment the player was waiting on.
+        let t = force ? requested : (seekHold?.target ?? requested)
         guard let i = readyIndex, let tok = prefetchTokens[i] else { return }
         guard force || Date().timeIntervalSince(lastPrefetchPoll) > 1 else { return }
         lastPrefetchPoll = Date()
@@ -243,10 +248,20 @@ extension PlaybackCoordinator {
         var shown = t
         if let hold = seekHold {
             let now = CACurrentMediaTime()
-            let settled = !inFlightSeek && !waiting && (abs(t - hold.target) < 1.5 || now > hold.until)
-            if settled || now > hold.hardUntil {
+            // The hold lives until the engine actually arrives (±1.5 s) or a new seek
+            // replaces it. While the engine is still seeking/waiting, expiry only renews
+            // the hold — it must never fall back to the old position (that re-aimed
+            // prefetch backwards and cancelled the seek target segment). The hold is
+            // dropped early only when the engine has demonstrably settled elsewhere:
+            // not seeking, not waiting, soft window passed, still far from the target.
+            if !inFlightSeek && !waiting && abs(t - hold.target) < 1.5 {
+                seekHold = nil
+            } else if !inFlightSeek && !waiting && now > hold.until {
                 seekHold = nil
             } else {
+                if waiting || inFlightSeek, now > hold.hardUntil {
+                    seekHold = (hold.target, now + 3.0, now + 10.0)
+                }
                 shown = hold.target
             }
         }

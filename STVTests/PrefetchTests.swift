@@ -54,7 +54,7 @@ final class PrefetchTests: XCTestCase {
         XCTAssertEqual(u.count, 2)
         XCTAssertEqual(u[0].url.absoluteString, "https://h.example/v/seg0.ts")
         XCTAssertEqual(u[1].start, 6)
-        XCTAssertEqual(u[0].key, PrefetchStore.key("https://h.example/v/seg0.ts"))
+        XCTAssertEqual(u[0].key, PrefetchStore.segmentKey(URL(string: "https://h.example/v/seg0.ts")!))
         XCTAssertNil(HLSMedia.parse("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n", base: URL(string: "https://h/")!))
     }
 
@@ -145,7 +145,7 @@ final class PrefetchTests: XCTestCase {
         XCTAssertEqual(pf.failureCount(1), 0)
         XCTAssertTrue(pf.urgentActive)
 
-        pf.endUrgentExclusive(for: "k5")    // relay first byte: pump resumes
+        pf.endUrgentExclusive(for: "k5")    // target relay completed: pump resumes
         await waitUntil { gate.started.count == 4 }
         XCTAssertEqual(Array(gate.started.suffix(2)), ["k0", "k1"])
         pf.stop(); gate.release(100)
@@ -219,6 +219,80 @@ final class PrefetchTests: XCTestCase {
         XCTAssertTrue(stvIsCacheableSegment(Data(count: 10), mime: "text/plain", strictText: false))
         XCTAssertTrue(stvIsCacheableSegment(Data(count: 10), mime: "video/mp2t"))
         XCTAssertTrue(stvIsCacheableSegment(Data(count: 10), mime: nil))
+    }
+
+
+    /// Segment identity drops the query token: a re-resolved playlist with rotated tokens
+    /// has identical keys, so setUnits does not tear down in-flight work or the cache.
+    func testSegmentKeyIgnoresTokenQueryAndSetUnitsKeepsWork() async {
+        let base = URL(string: "https://h.example/v/index.m3u8")!
+        let a = HLSMedia.parse("#EXTM3U\n#EXTINF:6,\nseg0.ts?token=AAA\n#EXTINF:6,\nseg1.ts?token=AAA\n", base: base)!
+        let b = HLSMedia.parse("#EXTM3U\n#EXTINF:6,\nseg0.ts?token=BBB\n#EXTINF:6,\nseg1.ts?token=BBB\n", base: base)!
+        XCTAssertEqual(a.map(\.key), b.map(\.key))
+        XCTAssertNotEqual(a[0].url, b[0].url)
+        // Same path reused with per-segment query stays distinct, resolved by exact URL.
+        let dup = HLSMedia.parse("#EXTM3U\n#EXTINF:6,\ns.ts?n=0\n#EXTINF:6,\ns.ts?n=1\n", base: base)!
+        XCTAssertNotEqual(dup[0].key, dup[1].key)
+
+        let gate = FetchGate()
+        let pf = gatedPrefetcher(gate)
+        pf.setUnits(a)
+        await waitUntil { gate.started.count == 2 }
+        pf.setUnits(b)                      // token rotation only
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(gate.started.count, 2, "token rotation restarted prefetch")
+        XCTAssertEqual(pf.inFlightCount, 2)
+        XCTAssertEqual(pf.resolveUnit(upstream: b[1].url).key, b[1].key)
+        pf.stop(); gate.release(100)
+    }
+
+    /// setUnits (rendition/variant playlist) must not clear the seek target's exclusivity.
+    func testSetUnitsDoesNotClearUrgent() async {
+        let gate = FetchGate()
+        let pf = gatedPrefetcher(gate)
+        let u = units(10)
+        pf.setUnits(u)
+        await waitUntil { gate.started.count == 2 }
+        _ = pf.follow(u[5], urgent: true)
+        XCTAssertTrue(pf.urgentActive)
+        pf.setUnits(units(8, dur: 4))       // different list arrives mid-seek
+        XCTAssertTrue(pf.urgentActive, "setUnits cleared urgent-exclusive")
+        gate.release(2)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(gate.started.count, 2, "pump restarted while urgent after setUnits")
+        pf.endUrgentExclusive(for: "k5")
+        pf.stop(); gate.release(100)
+    }
+
+    /// Global gate: one stream's seek target pauses every other prefetcher's pump
+    /// (next-episode preload included) and cancels its bulk downloads; release re-pumps all.
+    func testGlobalUrgentGateBlocksOtherPrefetchers() async {
+        let gate1 = FetchGate(), gate2 = FetchGate()
+        let pf1 = gatedPrefetcher(gate1)
+        let pf2 = gatedPrefetcher(gate2)
+        let u = units(10)
+        pf2.setUnits(u)
+        await waitUntil { gate2.started.count == 2 }
+        pf1.setUnits(u)
+        await waitUntil { gate1.started.count == 2 }
+        _ = pf1.follow(u[5], urgent: true)  // seek target on stream 1
+        XCTAssertTrue(Prefetcher.urgentGateActive)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(pf2.inFlightCount, 0, "other prefetcher's bulk work not cancelled by gate")
+        gate2.release(2)                    // stale finishes must not restart pf2's pump
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(gate2.started.count, 2, "other prefetcher pumped during global gate")
+        pf1.endUrgentExclusive(for: "k5")   // target segment complete
+        await waitUntil { gate2.started.count >= 4 }
+        XCTAssertGreaterThanOrEqual(gate2.started.count, 4, "gate release did not re-pump others")
+        pf1.stop(); pf2.stop(); gate1.release(100); gate2.release(100)
+    }
+
+    func testContentRangeStartParsing() {
+        XCTAssertEqual(LocalHLSProxy.contentRangeStart("bytes 100-199/1000"), 100)
+        XCTAssertEqual(LocalHLSProxy.contentRangeStart("bytes 0-99/*"), 0)
+        XCTAssertNil(LocalHLSProxy.contentRangeStart(nil))
+        XCTAssertNil(LocalHLSProxy.contentRangeStart("bytes */1000"))
     }
 
     /// Real network: Apple's public bipbop HLS through the loopback proxy, prefetch until the byte budget,
