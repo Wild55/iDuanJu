@@ -250,6 +250,9 @@ extension PlaybackCoordinator {
                 shown = hold.target
             }
         }
+        if !hasFirstFrame, startPosition > 0.05, shown < startPosition - 1.5, seekHold == nil {
+            shown = startPosition
+        }
         clock.update { s in
             s.time = shown
             s.loadedUntil = buffered
@@ -329,7 +332,7 @@ extension PlaybackCoordinator {
                 self.publishNowPlaying()
             }
         }
-        updatePrefetch(at: t)
+        updatePrefetch(at: seekHold?.target ?? t)
         save(force: false)
     }
 
