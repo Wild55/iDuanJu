@@ -622,10 +622,11 @@ final class LocalHLSProxy: @unchecked Sendable {
         if segs[1] == "s.ts", !needsImageNormalize, let pf = rt.prefetcher {
             let unit = PrefetchUnit(key: PrefetchStore.key(upstream), url: url, range: nil, start: 0, duration: 0)
             if let d = pf.cached(unit.key) { return reply(c, 200, "video/mp2t", d, head: isHead) }
-            if !isHead, let feed = pf.follow(unit) {
-                return await relay(c, feed, resume: (url, headers, lan),
+            if !isHead, let feed = pf.follow(unit, urgent: true) {
+                return await relay(c, feed, resume: (url, headers, lan, rt.direct),
                                    onHeadFail: { pf.dropFeed(for: unit.key, $0) },
-                                   retry: { pf.follow(unit) })
+                                   onClientAbort: { pf.releaseFollow(unit, $0) },
+                                   retry: { pf.follow(unit, urgent: true) })
             }
             do { return reply(c, 200, "video/mp2t", try await pf.data(for: unit.key, fallback: unit), head: isHead) }
             catch { return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead) }
@@ -633,7 +634,7 @@ final class LocalHLSProxy: @unchecked Sendable {
         if segs[1] == "s.ts", !rt.strip, !needsImageNormalize, rt.guardedNet == nil {
             let req = Self.request(url, headers)
             func open() -> SegmentFeed { SegmentFeed(session: session, request: req, keep: false, lan: lan) }
-            return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan), retry: open)
+            return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), retry: open)
         }
         if segs[1] == "r" {
             if let cached = route(segs[0])?.resources[upstream] {
@@ -906,13 +907,13 @@ final class LocalHLSProxy: @unchecked Sendable {
         if completed { finish(c) } else { c.forceCancel() }
     }
 
-    private func fetchRange(_ url: URL, _ rg: ClosedRange<Int>, _ headers: [String: String],guardedRoute:Route?=nil) async throws -> Data {
+    private func fetchRange(_ url: URL, _ rg: ClosedRange<Int>, _ headers: [String: String], guardedRoute: Route? = nil, direct: Bool = false) async throws -> Data {
         var r = URLRequest(url: url)
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
         if r.value(forHTTPHeaderField: "User-Agent") == nil { r.setValue(SiteHTTP.userAgent, forHTTPHeaderField: "User-Agent") }
         r.setValue("bytes=\(rg.lowerBound)-\(rg.upperBound)", forHTTPHeaderField: "Range")
         let (d, resp):(Data,URLResponse)
-        if let rt=guardedRoute{(d,resp)=try await data(for:r,route:rt)}else{(d,resp)=try await session.data(for:r)}
+        if let rt=guardedRoute{(d,resp)=try await data(for:r,route:rt)}else{(d,resp)=try await upstreamSession(direct: direct).data(for:r)}
         guard let h = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard (200..<300).contains(h.statusCode) else { throw SegmentFeed.Status(code: h.statusCode) }
         return h.statusCode == 200 && d.count > rg.count ? d.subdata(in: rg.lowerBound..<min(d.count, rg.upperBound + 1)) : d
@@ -1005,89 +1006,145 @@ final class LocalHLSProxy: @unchecked Sendable {
         return nil
     }
 
-    /// Passes a segment through while it downloads. Retries transient TLS/network drops before the first byte
+    private enum RelayOutcome {
+        case completed(truncated: Bool)
+        case replied
+        case clientCancelled
+    }
+
+    /// Passes a segment through while it downloads. Retries transient TLS/network drops before the first byte,
+    /// cancels upstream work promptly when the player closes its loopback socket on seek,
     /// and resumes truncated mid-body transfers via HTTP Range so AVPlayer never receives a cut AES-128 `.ts`.
     /// `own`: nobody else reads this download, it ends with the player's request.
     private func relay(_ c: NWConnection, _ first: SegmentFeed, slice: Slice? = nil, type: String = "video/mp2t",
-                       own: Bool = false, head isHead: Bool = false, resume: (url: URL, headers: [String: String], lan: Bool?)? = nil,
-                       onHeadFail: ((SegmentFeed) -> Void)? = nil, retry: () -> SegmentFeed?) async {
-        var feed = first
-        var resp: HTTPURLResponse?
-        for attempt in 0..<3 {
-            feed.beginRead()
-            do { resp = try await feed.head(); break } catch {
-                feed.endRead()
-                onHeadFail?(feed)
-                let retriable = !(error is SegmentFeed.Status) || ((error as? SegmentFeed.Status)?.code ?? 0) >= 500
-                guard attempt < 2, retriable else {
-                    return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
+                       own: Bool = false, head isHead: Bool = false, resume: (url: URL, headers: [String: String], lan: Bool?, direct: Bool)? = nil,
+                       onHeadFail: (@Sendable (SegmentFeed) -> Void)? = nil, onClientAbort: (@Sendable (SegmentFeed) -> Void)? = nil, retry: @escaping @Sendable () -> SegmentFeed?) async {
+        let body = Task<RelayOutcome, Never> {
+            var feed = first
+            var reading = false
+            var clientHungUp = false
+            defer {
+                if reading {
+                    feed.endRead()
+                    if own { feed.cancel() }
+                    else if clientHungUp || Task.isCancelled { onClientAbort?(feed) }
                 }
-                try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 200_000_000)
-                guard let again = retry(), again !== feed else {
-                    return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
+            }
+            var resp: HTTPURLResponse?
+            for attempt in 0..<3 {
+                if Task.isCancelled {
+                    if own { feed.cancel() } else { onClientAbort?(feed) }
+                    return .clientCancelled
                 }
-                feed = again
+                feed.beginRead()
+                reading = true
+                do { resp = try await feed.head(); break } catch {
+                    feed.endRead()
+                    reading = false
+                    if Task.isCancelled {
+                        if own { feed.cancel() } else { onClientAbort?(feed) }
+                        return .clientCancelled
+                    }
+                    onHeadFail?(feed)
+                    let retriable = !(error is SegmentFeed.Status) || ((error as? SegmentFeed.Status)?.code ?? 0) >= 500
+                    guard attempt < 2, retriable else {
+                        self.reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
+                        return .replied
+                    }
+                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 200_000_000)
+                    if Task.isCancelled { return .clientCancelled }
+                    guard let again = retry(), again !== feed else {
+                        self.reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
+                        return .replied
+                    }
+                    feed = again
+                }
             }
-        }
-        guard let resp else { return reply(c, 502, "text/plain", Data(), head: isHead) }
-        defer {
-            feed.endRead()
-            if own { feed.cancel() }
-        }
-        let known = resp.expectedContentLength > 0 && resp.value(forHTTPHeaderField: "Content-Encoding") == nil ? Int(resp.expectedContentLength) : -1
-        let mime = resp.mimeType.flatMap { $0.hasPrefix("video/") || $0.hasPrefix("audio/") ? $0 : nil }
-        var head: String, skip = 0, left = Int.max
-        if slice != nil, resp.statusCode == 206 {
-            head = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime ?? type)\r\n"
-            if let range = resp.value(forHTTPHeaderField: "Content-Range") { head += "Content-Range: \(range)\r\n" }
-            if known > 0 { head += "Content-Length: \(known)\r\n" }
-        } else if let slice, let end = known > 0 ? min(slice.to ?? known - 1, known - 1) : slice.to {
-            // the upstream ignored the range: cut it out here
-            guard slice.from <= end else { return reply(c, 416, "text/plain", Data(), head: isHead) }
-            skip = slice.from
-            left = end - slice.from + 1
-            head = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime ?? type)\r\nContent-Range: bytes \(slice.from)-\(end)/\(known > 0 ? String(known) : "*")\r\nContent-Length: \(left)\r\n"
-        } else {
-            head = "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\n"
-            if known > 0 { head += "Content-Length: \(known)\r\n" }
-        }
-        head += "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
-        guard await send(c, Data(head.utf8)) else { return c.cancel() }
-        if isHead { return finish(c) }
-        var offset = 0
-        var dropped = false
-        while left > 0 {
-            let chunk: Data
-            do {
-                chunk = try await feed.bytes(from: offset)
-            } catch {
-                dropped = true
-                break
+            guard let resp else {
+                self.reply(c, 502, "text/plain", Data(), head: isHead)
+                return .replied
             }
-            if chunk.isEmpty { break }
-            offset += chunk.count
-            var out = chunk
-            if skip > 0 {
-                let n = min(skip, out.count)
-                skip -= n
-                out = Data(out.dropFirst(n))
-                if out.isEmpty { continue }
+            let known = resp.expectedContentLength > 0 && resp.value(forHTTPHeaderField: "Content-Encoding") == nil ? Int(resp.expectedContentLength) : -1
+            let mime = resp.mimeType.flatMap { $0.hasPrefix("video/") || $0.hasPrefix("audio/") ? $0 : nil }
+            var head: String, skip = 0, left = Int.max
+            if slice != nil, resp.statusCode == 206 {
+                head = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime ?? type)\r\n"
+                if let range = resp.value(forHTTPHeaderField: "Content-Range") { head += "Content-Range: \(range)\r\n" }
+                if known > 0 { head += "Content-Length: \(known)\r\n" }
+            } else if let slice, let end = known > 0 ? min(slice.to ?? known - 1, known - 1) : slice.to {
+                // the upstream ignored the range: cut it out here
+                guard slice.from <= end else {
+                    self.reply(c, 416, "text/plain", Data(), head: isHead)
+                    return .replied
+                }
+                skip = slice.from
+                left = end - slice.from + 1
+                head = "HTTP/1.1 206 Partial Content\r\nContent-Type: \(mime ?? type)\r\nContent-Range: bytes \(slice.from)-\(end)/\(known > 0 ? String(known) : "*")\r\nContent-Length: \(left)\r\n"
+            } else {
+                head = "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\n"
+                if known > 0 { head += "Content-Length: \(known)\r\n" }
             }
-            if out.count > left { out = Data(out.prefix(left)) }
-            left -= out.count
-            guard await send(c, out) else { return c.cancel() }   // player hung up (seek)
-        }
-        // Recover mid-body upstream TLS/network drops for whole HLS segments via HTTP Range continuation.
-        if dropped, slice == nil, let resume, known > 0, offset < known {
-            for attempt in 0..<2 where offset < known {
-                try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 250_000_000)
-                guard let tail = try? await fetchRange(resume.url, offset...(known - 1), resume.headers), !tail.isEmpty else { continue }
-                guard await send(c, tail) else { return c.cancel() }
-                offset += tail.count
+            head += "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+            guard await self.send(c, Data(head.utf8)) else {
+                clientHungUp = true
+                return .clientCancelled
             }
+            if isHead { return .completed(truncated: false) }
+            var offset = 0
+            var dropped = false
+            while left > 0 {
+                if Task.isCancelled { return .clientCancelled }
+                let chunk: Data
+                do {
+                    chunk = try await feed.bytes(from: offset)
+                } catch is CancellationError {
+                    return .clientCancelled
+                } catch {
+                    dropped = true
+                    break
+                }
+                if chunk.isEmpty { break }
+                offset += chunk.count
+                var out = chunk
+                if skip > 0 {
+                    let n = min(skip, out.count)
+                    skip -= n
+                    out = Data(out.dropFirst(n))
+                    if out.isEmpty { continue }
+                }
+                if out.count > left { out = Data(out.prefix(left)) }
+                left -= out.count
+                guard await self.send(c, out) else {
+                    clientHungUp = true
+                    return .clientCancelled
+                }   // player hung up (seek)
+            }
+            // Recover mid-body upstream TLS/network drops for whole HLS segments via HTTP Range continuation.
+            if dropped, !Task.isCancelled, slice == nil, let resume, known > 0, offset < known {
+                for attempt in 0..<2 where offset < known {
+                    if Task.isCancelled { return .clientCancelled }
+                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 250_000_000)
+                    if Task.isCancelled { return .clientCancelled }
+                    guard let tail = try? await self.fetchRange(resume.url, offset...(known - 1), resume.headers, direct: resume.direct), !tail.isEmpty else { continue }
+                    guard await self.send(c, tail) else {
+                        clientHungUp = true
+                        return .clientCancelled
+                    }
+                    offset += tail.count
+                }
+            }
+            let truncated = dropped && (known <= 0 || offset < known)
+            return .completed(truncated: truncated)
         }
-        let truncated = dropped && (known <= 0 || offset < known)
-        if truncated { c.forceCancel() } else { finish(c) }
+        c.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, done, err in
+            if done || err != nil { body.cancel() }
+        }
+        switch await body.value {
+        case .replied: break
+        case .clientCancelled: c.cancel()
+        case .completed(let truncated):
+            if truncated { c.forceCancel() } else { finish(c) }
+        }
     }
 
     private func reply(_ c: NWConnection, _ status: Int, _ type: String, _ body: Data, head: Bool = false) {
