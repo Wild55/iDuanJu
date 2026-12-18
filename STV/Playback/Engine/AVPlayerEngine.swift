@@ -45,6 +45,9 @@ import UIKit
     private var queuedExpectsVideo = true
     private var queuedIsHLS = false
     private var ignoreCurrentItemChange = false
+    /// Position/duration of an item that ended early, frozen so the coordinator's early-end
+    /// check reads the episode that ended, not the queued next item the queue advanced to.
+    private var frozenEarlyEnd: (at: Double, end: Double)?
     private var audioGroup: AVMediaSelectionGroup?
     private var legibleGroup: AVMediaSelectionGroup?
     private(set) var audioTracks: [MediaTrack] = []
@@ -127,6 +130,18 @@ import UIKit
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.generation == gen else { return }
+                // A stalled stream can end well before the real finish; the queue would
+                // silently advance to the next episode. Intercept: drop the queued item,
+                // freeze where it stopped, and report a plain end so the coordinator
+                // reopens this episode instead.
+                let at = item.currentTime().seconds, end = item.duration.seconds
+                if end.isFinite, end > 0, at.isFinite, at < end - max(10, end * 0.03) {
+                    self.frozenEarlyEnd = (at, end)
+                    self.clearQueuedNext()
+                    self.player.pause()
+                    self.onEnded?()
+                    return
+                }
                 if let q = self.queuedItem, (self.player.currentItem === q || self.player.items().contains(q)) {
                     if self.player.currentItem === q {
                         self.promoteQueuedItem(q, notify: true)
@@ -220,6 +235,7 @@ import UIKit
     }
 
     func load(_ src: PlaybackCoordinator.Source, stream: HGStream?, start: Double?, title: String) async throws {
+        frozenEarlyEnd = nil
         generation += 1
         let gen = generation
         transport.acceptingRequests = false
@@ -366,8 +382,12 @@ import UIKit
         ignoreCurrentItemChange = false
     }
 
-    var currentTime: Double { player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0 }
+    var currentTime: Double {
+        if let frozenEarlyEnd { return frozenEarlyEnd.at }
+        return player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0
+    }
     var duration: Double {
+        if let frozenEarlyEnd { return frozenEarlyEnd.end }
         guard let d = player.currentItem?.duration.seconds, d.isFinite, d > 0 else { return 0 }
         return d
     }

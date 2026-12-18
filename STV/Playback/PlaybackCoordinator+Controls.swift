@@ -92,8 +92,11 @@ extension PlaybackCoordinator {
         externalSubtitles.attach(chosen[index]?.subtitles ?? [], lan: chosen[index]?.lan)
         telemetry.subtitle = nil
         if !externalSubtitlesDisabled,
-           engine.selectedSubtitle == nil,
            let preferred = externalSubtitles.preferredTrackID() {
+            // The external track is the same subtitle the manifest rendition carries, but
+            // host-drawn and reliable; the embedded rendition stalls/misrenders on some
+            // cores, and the engine may have auto-selected it before we attached.
+            engine.selectSubtitle(nil)
             externalSubtitles.select(preferred) { _ in }
         }
         refreshMediaOptions()
@@ -102,7 +105,20 @@ extension PlaybackCoordinator {
     func refreshMediaOptions() {
         let a = engine.audioTracks, st = engine.subtitleTracks
         if a != audioOptions { audioOptions = a }
-        let all = st + externalSubtitles.tracks
+        // Drop embedded renditions that duplicate an external track (same name, e.g.
+        // "繁體中文 · Chinese" in the manifest vs external "繁體中文"): the embedded
+        // copy stalls/misrenders, the external one is host-drawn. Sources with only
+        // embedded subtitles keep theirs.
+        let external = externalSubtitles.tracks
+        let embedded = external.isEmpty ? st : st.filter { track in
+            !external.contains { ext in
+                track.title == ext.title || track.title.hasPrefix(ext.title + " ·")
+                    || (Self.isChineseSubtitle(track) && Self.isChineseSubtitle(ext)
+                        && (track.title.contains("繁") == ext.title.contains("繁"))
+                        && (track.title.contains("简") == ext.title.contains("简")))
+            }
+        }
+        let all = embedded + external
         if all != subtitleOptions { subtitleOptions = all }
         if engine.selectedAudio != audioSelected { audioSelected = engine.selectedAudio }
         if externalSubtitles.selected != nil, engine.selectedSubtitle != nil {
@@ -110,6 +126,12 @@ extension PlaybackCoordinator {
         }
         let sel = externalSubtitles.selected ?? engine.selectedSubtitle
         if sel != subtitleSelected { subtitleSelected = sel }
+    }
+
+    private static func isChineseSubtitle(_ track: MediaTrack) -> Bool {
+        let lang = (track.language ?? "").lowercased()
+        return lang.hasPrefix("zh") || lang == "chi" || lang == "zho"
+            || track.title.contains("中文") || track.title.contains("繁") || track.title.contains("简")
     }
 
     /// Track ids are `MediaTrack.id`; nil subtitle = off.

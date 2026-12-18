@@ -1,3 +1,4 @@
+import Network
 import XCTest
 @testable import STV
 
@@ -303,5 +304,190 @@ final class PlaybackInputTests: XCTestCase {
         let (hVtt, dVtt) = try await get(vttProxiedURL)
         XCTAssertEqual(hVtt.statusCode, 200)
         XCTAssertEqual(dVtt, vttBody)
+    }
+
+    private func startHoldingServer(matching pathSubstring: String? = nil, onRequest: @escaping @Sendable () -> Void, onClosed: @escaping @Sendable () -> Void) throws -> (NWListener, UInt16) {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: params)
+        let q = DispatchQueue(label: "test.holding.server")
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.signal() }
+        }
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: q)
+            let state = NSLock()
+            var buf = Data()
+            var matched = pathSubstring == nil
+            var notified = false
+            func drain() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, done, err in
+                    var fireReq = false
+                    var fireClose = false
+                    state.withLock {
+                        if let data, !data.isEmpty {
+                            buf.append(data)
+                            if !matched, let sub = pathSubstring,
+                               String(decoding: buf, as: UTF8.self).contains(sub) {
+                                matched = true
+                            }
+                            if matched, !notified {
+                                notified = true
+                                fireReq = true
+                            }
+                        }
+                        if done || err != nil {
+                            if matched { fireClose = true }
+                        }
+                    }
+                    if fireReq { onRequest() }
+                    if fireClose { onClosed() }
+                    if done || err != nil {
+                        conn.cancel()
+                    } else {
+                        drain()
+                    }
+                }
+            }
+            drain()
+        }
+        listener.start(queue: q)
+        _ = ready.wait(timeout: .now() + 2)
+        let port = try XCTUnwrap(listener.port?.rawValue)
+        return (listener, port)
+    }
+
+    func testSegmentFeedReaderCancellationWakesImmediately() async throws {
+        let reqSeen = XCTestExpectation(description: "upstream received request")
+        reqSeen.assertForOverFulfill = false
+        let (listener, port) = try startHoldingServer(onRequest: { reqSeen.fulfill() }, onClosed: {})
+        defer { listener.cancel() }
+
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/seg.ts"))
+        let feed = SegmentFeed(session: URLSession(configuration: .ephemeral), request: URLRequest(url: url))
+        defer { feed.cancel() }
+
+        await fulfillment(of: [reqSeen], timeout: 2.0)
+
+        let reader = Task { try await feed.head() }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let t0 = Date()
+        reader.cancel()
+        do {
+            _ = try await reader.value
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {
+            XCTAssertLessThan(Date().timeIntervalSince(t0), 1.0)
+        }
+    }
+
+    func testRelayCancelsUpstreamFeedWhenClientDisconnects() async throws {
+        for budget in [0, 4 * 1_048_576] {
+            let reqSeen = XCTestExpectation(description: "upstream received segment GET (budget=\(budget))")
+            reqSeen.assertForOverFulfill = false
+            let closed = XCTestExpectation(description: "upstream connection closed on client abort (budget=\(budget))")
+            closed.assertForOverFulfill = false
+            let (listener, port) = try startHoldingServer(
+                matching: "/seg_seek.ts",
+                onRequest: { reqSeen.fulfill() },
+                onClosed: { closed.fulfill() }
+            )
+            defer { listener.cancel() }
+
+            let manifest = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:10
+            #EXTINF:10,
+            http://127.0.0.1:\(port)/seg_0.ts
+            #EXTINF:10,
+            http://127.0.0.1:\(port)/seg_1.ts
+            #EXTINF:10,
+            http://127.0.0.1:\(port)/seg_2.ts
+            #EXTINF:10,
+            http://127.0.0.1:\(port)/seg_seek.ts
+            #EXT-X-ENDLIST
+            """
+            let proxy = LocalHLSProxy()
+            let plURL = try XCTUnwrap(proxy.playlistURL(
+                "https://cdn.example.com/live.m3u8",
+                headers: [:],
+                strip: false,
+                budget: budget,
+                inlineManifest: manifest
+            ))
+            let token = try XCTUnwrap(LocalHLSProxy.token(of: plURL))
+            defer { proxy.release(token) }
+
+            let (_, plBody) = try await get(plURL)
+            let rewritten = String(decoding: plBody, as: UTF8.self)
+            let segLines = rewritten.split(separator: "\n").map(String.init).filter { $0.contains("/s.ts?") }
+            let proxiedSeg = try XCTUnwrap(segLines.last)
+            let proxiedURL = try XCTUnwrap(URL(string: proxiedSeg))
+            let proxyPort = try XCTUnwrap(proxiedURL.port.flatMap { UInt16(exactly: $0) }.flatMap { NWEndpoint.Port(rawValue: $0) })
+            let pathAndQuery = proxiedURL.path + (proxiedURL.query.map { "?\($0)" } ?? "")
+
+            let client = NWConnection(host: "127.0.0.1", port: proxyPort, using: .tcp)
+            let clientReady = DispatchSemaphore(value: 0)
+            client.stateUpdateHandler = { state in
+                if case .ready = state { clientReady.signal() }
+            }
+            client.start(queue: DispatchQueue(label: "test.relay.client"))
+            XCTAssertEqual(clientReady.wait(timeout: .now() + 2), .success)
+
+            let rawGET = "GET \(pathAndQuery) HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            client.send(content: Data(rawGET.utf8), completion: .contentProcessed { _ in })
+
+            await fulfillment(of: [reqSeen], timeout: 2.0)
+            client.forceCancel()
+
+            await fulfillment(of: [closed], timeout: 2.0)
+        }
+    }
+
+    func testPrefetcherBackwardSeekCancelsStaleInFlightAndRefillsNewWindow() async throws {
+        let store = PrefetchStore(root: FileManager.default.temporaryDirectory.appendingPathComponent("stv-pf-\(UUID().uuidString)", isDirectory: true))
+        defer { store.clearAll() }
+
+        let lock = NSLock()
+        var started: [Int] = []
+        var cancelled: Set<Int> = []
+        let staleStarted = XCTestExpectation(description: "stale units 5 and 6 started")
+        let staleCancelled = XCTestExpectation(description: "stale units 5 and 6 cancelled on backward seek")
+        let newWindowStarted = XCTestExpectation(description: "new window unit 1 started after backward seek")
+        newWindowStarted.assertForOverFulfill = false
+
+        let units = (0..<10).map { i in
+            PrefetchUnit(key: "u-\(i)", url: URL(string: "https://cdn.example.com/\(i).ts")!, range: nil, start: Double(i * 10), duration: 10)
+        }
+        let pf = Prefetcher(token: "seek-back", budget: 20_000_000, headers: [:], store: store) { unit, _ in
+            let idx = Int(unit.key.dropFirst(2)) ?? -1
+            lock.withLock {
+                started.append(idx)
+                if started.filter({ $0 == 5 || $0 == 6 }).count == 2 { staleStarted.fulfill() }
+                if idx == 1 { newWindowStarted.fulfill() }
+            }
+            if idx == 5 || idx == 6 {
+                return try await withTaskCancellationHandler {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                    return Data(count: 1024)
+                } onCancel: {
+                    lock.withLock {
+                        cancelled.insert(idx)
+                        if cancelled.isSuperset(of: [5, 6]) { staleCancelled.fulfill() }
+                    }
+                }
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+            return Data(count: 1024)
+        }
+        defer { pf.stop() }
+
+        pf.setPosition(50)
+        pf.setUnits(units)
+        await fulfillment(of: [staleStarted], timeout: 2.0)
+
+        pf.setPosition(10)
+        await fulfillment(of: [staleCancelled, newWindowStarted], timeout: 2.0)
     }
 }

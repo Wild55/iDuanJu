@@ -27,7 +27,7 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private var response: HTTPURLResponse?
     private var finished = false
     private var failure: Error?
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: UUID, cont: CheckedContinuation<Void, Never>)] = []
     private var readers = 0
     private var task: URLSessionDataTask?
 
@@ -67,17 +67,19 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     /// Response head, as soon as it is in. Throws for transport errors and non-2xx answers.
     func head() async throws -> HTTPURLResponse {
         while true {
+            try Task.checkCancellation()
             let (r, f, done) = snapshot { (response, failure, finished) }
             if let f { throw f }
             if let r { return r }
             if done { throw URLError(.badServerResponse) }
-            await changed(since: 0, needsHead: true)
+            try await changed(since: 0, needsHead: true)
         }
     }
 
     /// Bytes from `offset` that have arrived so far; waits for more. Empty = the download is complete.
     func bytes(from offset: Int) async throws -> Data {
         while true {
+            try Task.checkCancellation()
             let (chunk, f, done) = snapshot { () -> (Data, Error?, Bool) in
                 if !keep { drop(to: offset) }
                 let at = offset - base
@@ -86,18 +88,18 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             if !chunk.isEmpty { return chunk }
             if let f { throw f }
             if done { return Data() }
-            await changed(since: offset, needsHead: false)
+            try await changed(since: offset, needsHead: false)
         }
     }
 
     /// The complete segment.
     func data() async throws -> Data {
         while true {
+            try Task.checkCancellation()
             let (all, f, done) = snapshot { (buffer, failure, finished) }
             if let f { throw f }
             if done { return all }
-            try Task.checkCancellation()
-            await changed(since: all.count, needsHead: false)
+            try await changed(since: all.count, needsHead: false)
         }
     }
 
@@ -116,13 +118,26 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     private func snapshot<T>(_ f: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return f() }
 
-    private func changed(since offset: Int, needsHead: Bool) async {
-        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+    private func changed(since offset: Int, needsHead: Bool) async throws {
+        try Task.checkCancellation()
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                let ready = Task.isCancelled || finished || failure != nil || (needsHead ? response != nil : base + buffer.count > offset)
+                if !ready { waiters.append((id, c)) }
+                lock.unlock()
+                if ready { c.resume() }
+            }
+            try Task.checkCancellation()
+        } onCancel: {
             lock.lock()
-            let ready = finished || failure != nil || (needsHead ? response != nil : base + buffer.count > offset)
-            if !ready { waiters.append(c) }
+            var removed: CheckedContinuation<Void, Never>?
+            if let idx = waiters.firstIndex(where: { $0.id == id }) {
+                removed = waiters.remove(at: idx).cont
+            }
             lock.unlock()
-            if ready { c.resume() }
+            removed?.resume()
         }
     }
 
@@ -132,7 +147,7 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         let w = waiters
         waiters = []
         lock.unlock()
-        w.forEach { $0.resume() }
+        w.forEach { $0.cont.resume() }
     }
 
     // MARK: URLSessionDataDelegate

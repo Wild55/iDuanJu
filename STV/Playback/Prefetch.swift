@@ -248,8 +248,8 @@ final class Prefetcher: @unchecked Sendable {
         let s = PrefetchPlanner.startIndex(units, time: seconds)
         let changed = s != start
         start = s
-        if changed { // seek: drop downloads that are now behind the playhead
-            for (i, t) in inFlight where i < s {
+        if changed { // seek: drop downloads outside the new playhead window (both backward and forward jumps)
+            for (i, t) in inFlight where i < s || i >= s + BufferSettings.concurrency {
                 t.cancel(); inFlight[i] = nil
                 if units.indices.contains(i) { feeds[units[i].key]?.cancelIfUnread() }
             }
@@ -291,11 +291,33 @@ final class Prefetcher: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Cancels a `follow` feed if no player connection is still reading it and no active prefetch task owns it.
+    func releaseFollow(_ unit: PrefetchUnit, _ feed: SegmentFeed) {
+        let shouldCancel: Bool = lock.withLock {
+            guard feeds[unit.key] === feed else { return false }
+            if let i = index[unit.key], inFlight[i] != nil { return false }
+            return true
+        }
+        if shouldCancel {
+            feed.cancelIfUnread()
+        }
+    }
+
     /// Joins (or starts) the download of a whole segment so its bytes can be relayed as they arrive.
-    func follow(_ unit: PrefetchUnit) -> SegmentFeed? {
+    func follow(_ unit: PrefetchUnit, urgent: Bool = false) -> SegmentFeed? {
         guard let open, unit.range == nil else { return nil }
         lock.lock()
         if stopped { lock.unlock(); return nil }
+        // The player is waiting on this segment now (seek target / playhead boundary):
+        // bulk prefetch must not compete for the same slow CDN connection, or playback
+        // stalls at that point while prefetch keeps pulling later segments. Prefetch's
+        // own follow calls are not urgent and must not cancel each other.
+        if urgent, let i = index[unit.key] {
+            for (j, t) in inFlight where j != i {
+                t.cancel(); inFlight[j] = nil
+                if units.indices.contains(j) { feeds[units[j].key]?.cancelIfUnread() }
+            }
+        }
         if let f = feeds[unit.key], !f.hasFailed { lock.unlock(); return f }
         let feed = open(unit, headers)
         feeds[unit.key] = feed
