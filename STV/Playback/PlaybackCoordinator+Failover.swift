@@ -353,7 +353,12 @@ extension PlaybackCoordinator {
         } else {
             engine.pause()
         }
-        clock.update { $0 = PlaybackSample(duration: isLive ? 0 : Double(episodes[i].duration)) }
+        // Reopening the same episode (early-end / failover carry): keep showing where it
+        // stopped instead of flashing back to 0:00 while the new item seeks there.
+        let carry = (!isLive && carryPosition?.index == i) ? (carryPosition?.seconds ?? 0) : 0
+        startPosition = carry
+        let keptDuration = carry > 0.05 ? duration : 0
+        clock.update { $0 = PlaybackSample(time: carry, duration: isLive ? 0 : max(Double(episodes[i].duration), keptDuration)) }
         for k in tasks.keys where isLive ? k != i : (k != i && k != i + 1) {
             tasks.removeValue(forKey: k)?.cancel()
         }
@@ -464,7 +469,10 @@ extension PlaybackCoordinator {
             } catch {
                 guard activation == token, !(error is CancellationError) else { return }
                 // Resolving failed (dead line, parser down): the same episode on another line may be fine.
-                if error.verifyTarget == nil, switchLine(after: i) { return }
+                // But a plugin script timeout/memory blow-up will repeat identically on the
+                // other line and burn the auto-disable watchdog quota, so do not auto-retry.
+                let pluginBlowUp = (error as? PluginError).map { $0.code == "E_TIMEOUT" || $0.code == "E_MEMORY" } ?? false
+                if !pluginBlowUp, error.verifyTarget == nil, switchLine(after: i) { return }
                 errors[i] = (error as NSError).domain == NSURLErrorDomain ? Self.failureText(error) : error.localizedDescription
                 verifyTargets[i] = error.verifyTarget
                 cancelPiPHandover()
@@ -498,7 +506,7 @@ extension PlaybackCoordinator {
     /// counts as a stall.
     func armWatchdog(_ i: Int, src: Source, token: UUID) {
         watchdog?.cancel()
-        let patience = patience
+        let patience = startPosition > 0.05 ? max(patience, 30) : patience
         watchdog = Task { @MainActor [weak self] in
             var waited = 0.0
             while !Task.isCancelled {
@@ -773,6 +781,16 @@ extension PlaybackCoordinator {
     /// Fallback ladder: the other core on the same source → a fresh address → straight from the CDN (loopback-proxied source,
     /// fresh resolve) → next stream (画质 / 播放源) → next 线路 → error with the code. When AVPlayer stalls before showing a frame,
     /// MPVKit still gets one chance on the same source before refreshing or switching lines.
+    /// Where a failover/retry should resume. Before the first frame the engine clock can
+    /// still read 0 (the reopen seek has not landed), so fall back to the frozen
+    /// early-end position / reopen start instead of restarting from the beginning.
+    func failureResumePosition(_ i: Int) -> Double {
+        let pos = max(0, seekHold?.target ?? engine.currentTime)
+        if pos > 0.05 { return pos }
+        if let e = earlyEnd, e.index == i, e.at > 0.05 { return e.at }
+        return startPosition
+    }
+
     func playbackFailed(_ i: Int, src: Source, container: MediaContainer, engine kind: PlayerEngineKind, error: Error?, stalled: Bool = false) {
         let hadFirstFrame = hasFirstFrame
         readyIndex = nil
@@ -805,7 +823,7 @@ extension PlaybackCoordinator {
                     if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
                     prepared[i] = nil
                     attempts[i]?.engines = []
-                    let pos = max(0, seekHold?.target ?? engine.currentTime)
+                    let pos = failureResumePosition(i)
                     if !isLive, pos > 0.05 { carryPosition = (i, pos) }
                     activate(i)
                     return
@@ -825,7 +843,7 @@ extension PlaybackCoordinator {
             )
         }
         if (!stalled && !sourceDead) || avStalledBeforeFirstFrame, canTryOtherEngine(i, src, container) {
-            let pos = max(0, seekHold?.target ?? engine.currentTime)
+            let pos = failureResumePosition(i)
             if !isLive, pos > 0.05 { carryPosition = (i, pos) }
             activate(i)
             return
@@ -875,6 +893,10 @@ extension PlaybackCoordinator {
         hasFirstFrame = false
         waitingForMedia = false
         if stalled { engine.stop() } else { engine.pause() }
+        if !isLive {
+            let pos = max(time, (earlyEnd?.index == i ? earlyEnd!.at : 0), startPosition)
+            if pos > 0.05 { clock.update { $0.time = pos } }
+        }
         let at = resolvedAt[i]
         dropAddress(i)
         // another 画质 may be picked from the list that is still there
@@ -936,6 +958,8 @@ extension PlaybackCoordinator {
         attempts[i] = nil
         bypassProxy.remove(i)
         prepared[i] = nil
+        let pos = max(time, (earlyEnd?.index == i ? earlyEnd!.at : 0), startPosition)
+        if !isLive, pos > 0.05 { carryPosition = (i, pos) }
         activate(i)
     }
 
