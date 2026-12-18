@@ -529,11 +529,12 @@ extension PlaybackCoordinator {
         chosen[i] = nil
     }
 
-    /// MPV reports a connection that died as the end of the file: it is reopened where it stopped instead of moving on. A file
-    /// that really is shorter than it claims ends at the same place again.
+    /// MPV reports a connection that died as the end of the file, and AVPlayer can likewise fire `ended` when a
+    /// stalled stream gives up well before the real end: reopen where it stopped instead of moving on to the next
+    /// episode. A file that really is shorter than it claims ends at the same place again.
     func reopenAfterEarlyEnd(_ i: Int, _ core: PlayerEngine) -> Bool {
         let at = core.currentTime, end = core.duration
-        guard core.kind == .mpv, !isLive, Self.endsEarly(at: at, of: end), earlyEnd.map({ $0.index != i || abs($0.at - at) > 5 }) ?? true else { return false }
+        guard !isLive, Self.endsEarly(at: at, of: end), earlyEnd.map({ $0.index != i || abs($0.at - at) > 5 }) ?? true else { return false }
         earlyEnd = (i, at)
         attempts[i, default: Attempts()].failures += 1
         if attempts[i, default: Attempts()].failures > Self.maxFailures {
