@@ -245,16 +245,38 @@ final class LocalHLSProxy: @unchecked Sendable {
     private func makePrefetcher(_ token: String, _ budget: Int, _ headers: [String: String], _ strip: Bool, _ lan: Bool?, _ direct: Bool = false) -> Prefetcher {
         let session = upstreamSession(direct: direct)
         // Segments whose bytes must be patched (fake image header) can only be served complete.
+        // Bulk prefetch runs at task priority 0.1 on the session's 20 s idle timeout; a player-
+        // urgent segment gets priority 1.0 and an 8 s idle timeout so a stuck connection fails
+        // fast and the relay can retry on a fresh one instead of hanging on a dead CDN socket.
         let follow: @Sendable (PrefetchUnit, [String: String]) -> SegmentFeed = { unit, headers in
-            SegmentFeed(session: session, request: LocalHLSProxy.request(unit.url, headers), lan: lan)
+            SegmentFeed(session: session, request: LocalHLSProxy.request(unit.url, headers), lan: lan, priority: 0.1)
+        }
+        let followUrgent: @Sendable (PrefetchUnit, [String: String]) -> SegmentFeed = { unit, headers in
+            var r = LocalHLSProxy.request(unit.url, headers)
+            r.timeoutInterval = 8
+            return SegmentFeed(session: session, request: r, lan: lan, priority: 1.0)
         }
         let open = strip ? nil : follow
-        return Prefetcher(token: token, budget: budget, headers: headers, open: open) { unit, headers in
+        let openUrgent = strip ? nil : followUrgent
+        return Prefetcher(token: token, budget: budget, headers: headers, open: open, openUrgent: openUrgent) { unit, headers in
             var r = Self.request(unit.url, headers)
             if let rg = unit.range { r.setValue("bytes=\(rg.lowerBound)-\(rg.upperBound)", forHTTPHeaderField: "Range") }
             let (d, resp) = try await session.data(for:r)
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let http = resp as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
             guard (200..<300).contains(status) else { throw URLError(.badServerResponse) }
+            // Never cache a truncated body or an HTML/JSON/text error page served as HTTP 200:
+            // it would poison this position and stall every replay at the same spot. Length is
+            // checked on the raw body (before header stripping) and skipped for encoded bodies.
+            guard stvIsCacheableSegment(d, mime: http?.mimeType, strictText: false) else {
+                stvDiag("fetch not cacheable mime=\(http?.mimeType ?? "-") bytes=\(d.count) \(stvDiagTarget(unit.url))")
+                throw URLError(.badServerResponse)
+            }
+            if let http, http.expectedContentLength > 0, http.value(forHTTPHeaderField: "Content-Encoding") == nil,
+               unit.range == nil || status == 206, Int64(d.count) != http.expectedContentLength {
+                stvDiag("fetch length mismatch got=\(d.count) expected=\(http.expectedContentLength) \(stvDiagTarget(unit.url))")
+                throw URLError(.networkConnectionLost)
+            }
             if let rg = unit.range, status == 200, d.count > rg.count { // server ignored Range
                 return d.subdata(in: rg.lowerBound..<min(d.count, rg.upperBound + 1))
             }
@@ -611,13 +633,40 @@ final class LocalHLSProxy: @unchecked Sendable {
         }
         let needsImageNormalize = rt.unwrapPNG || Self.imageSegmentExtensions.contains(url.pathExtension.lowercased())
         if let slice = Self.slice(rangeHeader), segs[1] == "s.ts" || segs[1] == "r", !rt.strip, !rt.unwrapPNG, rt.guardedNet == nil {
+            // A slice starting at 0 is the whole segment the player is waiting on: serve it through
+            // the prefetcher (cache hit sliced locally, otherwise the urgent feed) instead of a
+            // side download that bypasses urgent-exclusive, the cache, and feed de-duplication.
+            if slice.from == 0, segs[1] == "s.ts", !needsImageNormalize, let pf = rt.prefetcher {
+                let unit = PrefetchUnit(key: PrefetchStore.key(upstream), url: url, range: nil, start: 0, duration: 0)
+                if let d = pf.cached(unit.key) {
+                    let end = min(slice.to ?? d.count - 1, d.count - 1)
+                    guard end >= 0 else { return reply(c, 416, "text/plain", Data(), head: isHead) }
+                    return reply(c, 206, "video/mp2t", Data(d.prefix(end + 1)), head: isHead,
+                                 extraHeaders: ["Content-Range: bytes 0-\(end)/\(d.count)"])
+                }
+                if !isHead, let feed = pf.follow(unit, urgent: true) {
+                    return await relay(c, feed, slice: slice, resume: (url, headers, lan, rt.direct),
+                                       onHeadFail: { pf.dropFeed(for: unit.key, $0) },
+                                       onClientAbort: { pf.releaseFollow(unit, $0); pf.endUrgentExclusive(for: unit.key) },
+                                       onFirstByte: { pf.endUrgentExclusive(for: unit.key) },
+                                       headTimeout: 5,
+                                       retry: { pf.follow(unit, urgent: true) })
+                }
+            }
             // A slice of a bigger file (EXT-X-BYTERANGE, including PNG-prefixed segments whose byte range
-            // already skips the fake header) passes through as 206 Partial Content.
+            // already skips the fake header) passes through as 206 Partial Content. The player is
+            // still waiting on it, so bulk prefetch yields and the request runs urgent.
+            let sliceKey = PrefetchStore.key(upstream)
+            if segs[1] == "s.ts", !isHead { rt.prefetcher?.noteUrgentPlayerRequest(key: sliceKey) }
             var req = Self.request(url, headers)
+            req.timeoutInterval = 8
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
             let sliced = req
-            func open() -> SegmentFeed { SegmentFeed(session: session, request: sliced, keep: false, lan: lan) }
-            return await relay(c, open(), slice: slice, type: segs[1] == "s.ts" ? "video/mp2t" : "application/octet-stream", own: true, head: isHead, retry: open)
+            func open() -> SegmentFeed { SegmentFeed(session: session, request: sliced, keep: false, lan: lan, priority: 1.0) }
+            return await relay(c, open(), slice: slice, type: segs[1] == "s.ts" ? "video/mp2t" : "application/octet-stream", own: true, head: isHead,
+                               onClientAbort: { _ in rt.prefetcher?.endUrgentExclusive(for: sliceKey) },
+                               onFirstByte: { rt.prefetcher?.endUrgentExclusive(for: sliceKey) },
+                               headTimeout: 5, retry: open)
         }
         if segs[1] == "s.ts", !needsImageNormalize, let pf = rt.prefetcher {
             let unit = PrefetchUnit(key: PrefetchStore.key(upstream), url: url, range: nil, start: 0, duration: 0)
@@ -625,16 +674,28 @@ final class LocalHLSProxy: @unchecked Sendable {
             if !isHead, let feed = pf.follow(unit, urgent: true) {
                 return await relay(c, feed, resume: (url, headers, lan, rt.direct),
                                    onHeadFail: { pf.dropFeed(for: unit.key, $0) },
-                                   onClientAbort: { pf.releaseFollow(unit, $0) },
+                                   onClientAbort: { pf.releaseFollow(unit, $0); pf.endUrgentExclusive(for: unit.key) },
+                                   onFirstByte: { pf.endUrgentExclusive(for: unit.key) },
+                                   headTimeout: 5,
                                    retry: { pf.follow(unit, urgent: true) })
             }
-            do { return reply(c, 200, "video/mp2t", try await pf.data(for: unit.key, fallback: unit), head: isHead) }
-            catch { return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead) }
+            // No feed (strip sites serve complete, HEAD): urgent bookkeeping in `follow` still
+            // ran for GET; release the exclusive state once the segment is in hand.
+            do {
+                let d = try await pf.data(for: unit.key, fallback: unit)
+                pf.endUrgentExclusive(for: unit.key)
+                return reply(c, 200, "video/mp2t", d, head: isHead)
+            } catch {
+                pf.endUrgentExclusive(for: unit.key)
+                return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
+            }
         }
         if segs[1] == "s.ts", !rt.strip, !needsImageNormalize, rt.guardedNet == nil {
-            let req = Self.request(url, headers)
-            func open() -> SegmentFeed { SegmentFeed(session: session, request: req, keep: false, lan: lan) }
-            return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), retry: open)
+            var req = Self.request(url, headers)
+            req.timeoutInterval = 8
+            let urgentReq = req
+            func open() -> SegmentFeed { SegmentFeed(session: session, request: urgentReq, keep: false, lan: lan, priority: 1.0) }
+            return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), headTimeout: 5, retry: open)
         }
         if segs[1] == "r" {
             if let cached = route(segs[0])?.resources[upstream] {
@@ -1015,18 +1076,44 @@ final class LocalHLSProxy: @unchecked Sendable {
         case clientCancelled
     }
 
+    /// The upstream head did not arrive within the watchdog window: retry on a fresh connection
+    /// instead of waiting out the session idle timeout on a stuck CDN socket.
+    private struct HeadWatchdogTimeout: Error {}
+
+    /// `feed.head()` raced against `timeout` (nil: no watchdog, the session timeout applies).
+    private func head(_ feed: SegmentFeed, timeout: TimeInterval?) async throws -> HTTPURLResponse {
+        guard let timeout else { return try await feed.head() }
+        return try await withThrowingTaskGroup(of: HTTPURLResponse.self) { group in
+            group.addTask { try await feed.head() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                throw HeadWatchdogTimeout()
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { throw URLError(.badServerResponse) }
+            return first
+        }
+    }
+
     /// Passes a segment through while it downloads. Retries transient TLS/network drops before the first byte,
     /// cancels upstream work promptly when the player closes its loopback socket on seek,
     /// and resumes truncated mid-body transfers via HTTP Range so AVPlayer never receives a cut AES-128 `.ts`.
     /// `own`: nobody else reads this download, it ends with the player's request.
     private func relay(_ c: NWConnection, _ first: SegmentFeed, slice: Slice? = nil, type: String = "video/mp2t",
                        own: Bool = false, head isHead: Bool = false, resume: (url: URL, headers: [String: String], lan: Bool?, direct: Bool)? = nil,
-                       onHeadFail: (@Sendable (SegmentFeed) -> Void)? = nil, onClientAbort: (@Sendable (SegmentFeed) -> Void)? = nil, retry: @escaping @Sendable () -> SegmentFeed?) async {
+                       onHeadFail: (@Sendable (SegmentFeed) -> Void)? = nil, onClientAbort: (@Sendable (SegmentFeed) -> Void)? = nil,
+                       onFirstByte: (@Sendable () -> Void)? = nil, headTimeout: TimeInterval? = nil,
+                       retry: @escaping @Sendable () -> SegmentFeed?) async {
         let body = Task<RelayOutcome, Never> {
             var feed = first
             var reading = false
             var clientHungUp = false
+            var firstByteSent = false
+            let relayStart = Date()
             defer {
+                // Release urgent-exclusive even when no byte ever flowed (502 / hang-up), so
+                // bulk prefetch is not left waiting for the expiry.
+                if !firstByteSent { onFirstByte?() }
                 if reading {
                     feed.endRead()
                     if own { feed.cancel() }
@@ -1041,15 +1128,29 @@ final class LocalHLSProxy: @unchecked Sendable {
                 }
                 feed.beginRead()
                 reading = true
-                do { resp = try await feed.head(); break } catch {
+                // Head watchdog, player relays only: 5 s, then 8 s, then unwatched — a stuck
+                // connection is retried fresh quickly, but a consistently slow CDN still gets
+                // its full session timeout on the last attempt instead of a hard 502.
+                let watchdog: TimeInterval? = headTimeout.map { attempt == 0 ? $0 : attempt == 1 ? $0 + 3 : -1 }
+                    .flatMap { $0 > 0 ? $0 : nil }
+                do {
+                    resp = try await self.head(feed, timeout: watchdog)
+                    stvDiag("relay head attempt=\(attempt) wait=\(String(format: "%.2f", feed.headWait ?? -1))s")
+                    break
+                } catch {
                     feed.endRead()
                     reading = false
-                    if Task.isCancelled {
+                    if Task.isCancelled || feed.wasSeekCancelled {
                         if own { feed.cancel() } else { onClientAbort?(feed) }
                         return .clientCancelled
                     }
+                    if error is HeadWatchdogTimeout {
+                        stvDiag("relay head watchdog attempt=\(attempt) timeout=\(watchdog ?? -1)s progress=\(feed.progress.received)/\(feed.progress.expected)")
+                        feed.cancel()   // stuck socket: drop it so the retry opens a fresh connection
+                    }
                     onHeadFail?(feed)
-                    let retriable = !(error is SegmentFeed.Status) || ((error as? SegmentFeed.Status)?.code ?? 0) >= 500
+                    let retriable = error is HeadWatchdogTimeout
+                        || !(error is SegmentFeed.Status) || ((error as? SegmentFeed.Status)?.code ?? 0) >= 500
                     guard attempt < 2, retriable else {
                         self.reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
                         return .replied
@@ -1121,7 +1222,15 @@ final class LocalHLSProxy: @unchecked Sendable {
                     clientHungUp = true
                     return .clientCancelled
                 }   // player hung up (seek)
+                if !firstByteSent, !out.isEmpty {
+                    firstByteSent = true
+                    stvDiag("relay first byte attempt-elapsed=\(String(format: "%.2f", Date().timeIntervalSince(relayStart)))s")
+                    onFirstByte?()
+                }
             }
+            // A seek force-cancelled this feed: close the client socket, do not resume the old
+            // segment in the background competing with the seek target.
+            if feed.wasSeekCancelled { return .clientCancelled }
             // Recover mid-body upstream TLS/network drops for whole HLS segments via HTTP Range continuation.
             if dropped, !Task.isCancelled, slice == nil, let resume, known > 0, offset < known {
                 for attempt in 0..<2 where offset < known {
@@ -1150,10 +1259,13 @@ final class LocalHLSProxy: @unchecked Sendable {
         }
     }
 
-    private func reply(_ c: NWConnection, _ status: Int, _ type: String, _ body: Data, head: Bool = false) {
+    private func reply(_ c: NWConnection, _ status: Int, _ type: String, _ body: Data, head: Bool = false, extraHeaders: [String] = []) {
         let reason = [200: "OK", 206: "Partial Content", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 410: "Gone",
                       416: "Range Not Satisfiable", 502: "Bad Gateway"][status] ?? "Error"
-        var out = Data("HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
+        var headText = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n"
+        for h in extraHeaders { headText += "\(h)\r\n" }
+        headText += "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+        var out = Data(headText.utf8)
         if !head { out.append(body) }
         c.send(content: out, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in c.cancel() })
     }

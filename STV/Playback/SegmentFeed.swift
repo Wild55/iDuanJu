@@ -30,17 +30,46 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private var waiters: [(id: UUID, cont: CheckedContinuation<Void, Never>)] = []
     private var readers = 0
     private var task: URLSessionDataTask?
+    /// Diagnostics / watchdog bookkeeping (1.0.40): when the request started, when the head and the
+    /// last body byte arrived, and how much of the announced length is in.
+    private let createdAt = Date()
+    private var headAt: Date?
+    private var lastByteAt: Date?
+    private var received = 0
+    private var expected: Int64 = -1
+    private var mimeType: String?
+    private var contentEncoding: String?
+    /// Cancelled because nobody was reading (seek moved away): late joiners must open a fresh feed.
+    private var abandoned = false
+    /// Force-cancelled by a seek: relays must drop the client connection instead of resuming/retrying.
+    private var seekCancelled = false
 
-    init(session: URLSession, request: URLRequest, limit: Int = SegmentFeed.limit, keep: Bool = true, lan: Bool? = nil) {
+    init(session: URLSession, request: URLRequest, limit: Int = SegmentFeed.limit, keep: Bool = true, lan: Bool? = nil,
+         priority: Float = URLSessionTask.defaultPriority) {
         self.limit = limit
         self.keep = keep
         self.lan = lan
         super.init()
         let t = session.dataTask(with: request)
         t.delegate = self
+        // Player/urgent feeds run at 1.0, bulk prefetch at 0.1, so a seek target wins the CDN queue.
+        t.priority = priority
         task = t
         t.resume()
     }
+
+    /// A pump-started download the player is now waiting on: promote it in place.
+    func boostPriority() { task?.priority = 1.0 }
+
+    var hasReaders: Bool { snapshot { readers > 0 } }
+    var isAbandoned: Bool { snapshot { abandoned } }
+    var wasSeekCancelled: Bool { snapshot { seekCancelled } }
+    var mime: String? { snapshot { mimeType } }
+    /// Seconds from request start to response head (nil until the head is in).
+    var headWait: TimeInterval? { snapshot { headAt.map { $0.timeIntervalSince(createdAt) } } }
+    /// Seconds since the last body byte (nil until the first byte).
+    var lastByteAge: TimeInterval? { snapshot { lastByteAt.map { Date().timeIntervalSince($0) } } }
+    var progress: (received: Int, expected: Int64) { snapshot { (received, expected) } }
 
     /// One bounded GET of something a source points at (playlist, key, subtitle, 弹幕).
     static func fetch(_ request: URLRequest, session: URLSession = .shared, limit: Int, lan: Bool? = nil) async throws -> (data: Data, response: HTTPURLResponse) {
@@ -56,13 +85,31 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     func endRead() { lock.lock(); readers -= 1; lock.unlock() }
     var hasFailed: Bool { snapshot { failure != nil } }
 
-    /// Seek moved away: stop unless the player is reading this very segment.
-    func cancelIfUnread() {
-        lock.lock(); let idle = readers == 0 && !finished; lock.unlock()
-        if idle { task?.cancel() }
+    /// Seek moved away: stop unless the player is reading this very segment. The decision and the
+    /// `abandoned` mark are one locked step, so a joiner racing the cancel sees the mark and reopens
+    /// instead of attaching to a dying download.
+    @discardableResult
+    func cancelIfUnread() -> Bool {
+        lock.lock()
+        let idle = readers == 0 && !finished
+        if idle { abandoned = true }
+        let t = task
+        lock.unlock()
+        if idle { t?.cancel() }
+        return idle
     }
 
-    func cancel() { task?.cancel() }
+    func cancel() {
+        lock.lock(); abandoned = true; let t = task; lock.unlock()
+        t?.cancel()
+    }
+
+    /// Seek target moved elsewhere: stop even though a relay is reading; the relay checks
+    /// `wasSeekCancelled` and closes the client socket rather than resuming the old segment.
+    func forceCancelForSeek() {
+        lock.lock(); seekCancelled = true; abandoned = true; let t = task; lock.unlock()
+        t?.cancel()
+    }
 
     /// Response head, as soon as it is in. Throws for transport errors and non-2xx answers.
     func head() async throws -> HTTPURLResponse {
@@ -157,7 +204,13 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         let http = resp as? HTTPURLResponse
         let ok = http.map { (200..<300).contains($0.statusCode) } ?? false
         notify {
-            if ok { response = http } else { failure = http.map { Status(code: $0.statusCode) } ?? URLError(.badServerResponse) }
+            if ok {
+                response = http
+                headAt = Date()
+                expected = http?.expectedContentLength ?? -1
+                mimeType = http?.mimeType
+                contentEncoding = http?.value(forHTTPHeaderField: "Content-Encoding")
+            } else { failure = http.map { Status(code: $0.statusCode) } ?? URLError(.badServerResponse) }
         }
         completionHandler(ok ? .allow : .cancel)
     }
@@ -165,6 +218,8 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         var full = false
         notify {
+            received += data.count
+            lastByteAt = Date()
             buffer.append(data)
             if keep, buffer.count > limit, failure == nil {
                 failure = URLError(.dataLengthExceedsMaximum)
@@ -185,6 +240,12 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         notify {
             if let error, failure == nil { failure = error }
+            // A clean finish with fewer/more bytes than announced is a truncated (or wrong) body:
+            // never hand it out as a complete segment, or it gets cached and stalls at the same
+            // spot on every replay. Encoded bodies are exempt (lengths are of the compressed form).
+            if failure == nil, expected > 0, contentEncoding == nil, Int64(received) != expected {
+                failure = URLError(.networkConnectionLost)
+            }
             finished = true
         }
     }

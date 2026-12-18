@@ -82,6 +82,145 @@ final class PrefetchTests: XCTestCase {
         try? FileManager.default.removeItem(at: dir)
     }
 
+    // MARK: Seek / urgent-exclusive (1.0.40)
+
+    /// Fetch gate: every fetch parks until released, recording start order.
+    private final class FetchGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        private var startedKeys: [String] = []
+        var started: [String] { lock.withLock { startedKeys } }
+        func wait(key: String) async {
+            lock.withLock { startedKeys.append(key) }
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                lock.withLock { waiters.append(c) }
+            }
+        }
+        func release(_ n: Int) {
+            let ready: [CheckedContinuation<Void, Never>] = lock.withLock {
+                let take = Array(waiters.prefix(n))
+                waiters.removeFirst(take.count)
+                return take
+            }
+            ready.forEach { $0.resume() }
+        }
+    }
+
+    private func waitUntil(_ timeout: TimeInterval = 5, _ condition: @escaping () -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    private func gatedPrefetcher(_ gate: FetchGate, exclusive: TimeInterval = 30) -> Prefetcher {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pf-\(UUID().uuidString)")
+        return Prefetcher(token: "t", budget: 100_000_000, headers: [:], store: PrefetchStore(root: dir),
+                          urgentExclusiveSeconds: exclusive) { unit, _ in
+            await gate.wait(key: unit.key)
+            return Data(count: 1000)
+        }
+    }
+
+    /// Urgent cancels bulk prefetch and the cancelled tasks' late finish must not restart it:
+    /// pump stays blocked until the exclusive state is released.
+    func testUrgentExclusiveBlocksPumpRestartAndStaleFinishIsIgnored() async {
+        let gate = FetchGate()
+        let pf = gatedPrefetcher(gate)
+        let u = units(10)
+        pf.setUnits(u)
+        await waitUntil { gate.started.count == 2 }
+        XCTAssertEqual(gate.started, ["k0", "k1"])
+        XCTAssertEqual(pf.inFlightCount, 2)
+
+        _ = pf.follow(u[5], urgent: true)   // no feed opener: urgent bookkeeping still runs
+        XCTAssertTrue(pf.urgentActive)
+        XCTAssertEqual(pf.inFlightCount, 0)
+
+        gate.release(2)                     // cancelled fetches return; their finish is stale
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(gate.started, ["k0", "k1"], "stale finish restarted bulk prefetch during urgent-exclusive")
+        XCTAssertEqual(pf.inFlightCount, 0)
+        XCTAssertEqual(pf.failureCount(0), 0, "cancelled task counted as failure")
+        XCTAssertEqual(pf.failureCount(1), 0)
+        XCTAssertTrue(pf.urgentActive)
+
+        pf.endUrgentExclusive(for: "k5")    // relay first byte: pump resumes
+        await waitUntil { gate.started.count == 4 }
+        XCTAssertEqual(Array(gate.started.suffix(2)), ["k0", "k1"])
+        pf.stop(); gate.release(100)
+    }
+
+    /// Cancel + restart at the same index: the old task finishing late must not clear the new
+    /// task's in-flight record, count a failure, or pump extra work past the concurrency limit.
+    func testStaleFinishDoesNotClearRestartedTask() async {
+        let gate = FetchGate()
+        let pf = gatedPrefetcher(gate)
+        pf.setUnits(units(10))
+        await waitUntil { gate.started.count == 2 }
+        pf.setPaused(true)
+        pf.setPaused(false)
+        await waitUntil { gate.started.count == 4 }
+        XCTAssertEqual(pf.inFlightCount, 2)
+
+        gate.release(2)                     // the two cancelled originals finish late
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(pf.inFlightCount, 2, "stale finish cleared the restarted tasks")
+        XCTAssertEqual(gate.started.count, 4, "stale finish pumped extra downloads")
+        XCTAssertEqual(pf.failureCount(0), 0)
+        XCTAssertEqual(pf.failureCount(1), 0)
+        pf.stop(); gate.release(100)
+    }
+
+    /// The exclusive state always expires, so a hung seek target cannot starve prefetch forever.
+    func testUrgentExclusiveExpiresAndPumpResumes() async {
+        let gate = FetchGate()
+        let pf = gatedPrefetcher(gate, exclusive: 0.3)
+        let u = units(10)
+        pf.setUnits(u)
+        await waitUntil { gate.started.count == 2 }
+        _ = pf.follow(u[5], urgent: true)
+        gate.release(2)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(gate.started.count, 2, "pump restarted before exclusive expiry")
+        await waitUntil(3) { gate.started.count >= 4 }
+        XCTAssertGreaterThanOrEqual(gate.started.count, 4, "pump did not resume after exclusive expiry")
+        pf.stop(); gate.release(100)
+    }
+
+    /// A fresh unit list re-aims prefetch at the current playhead, not a stale index.
+    func testSetUnitsReaimsAtPosition() async {
+        let gate = FetchGate()
+        let pf = gatedPrefetcher(gate)
+        pf.setPosition(36)                  // unit 6 of 6-second units, before units are known
+        pf.setUnits(units(10))
+        await waitUntil { gate.started.count == 2 }
+        XCTAssertEqual(gate.started, ["k6", "k7"])
+        pf.stop(); gate.release(100)
+    }
+
+    /// Empty / error-page bodies must never be served from or stored into the segment cache.
+    func testCachePoisoningGuards() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pf-\(UUID().uuidString)")
+        let store = PrefetchStore(root: dir)
+        store.put("t", "empty", Data())
+        XCTAssertNil(store.get("t", "empty"))
+        let file = dir.appendingPathComponent("t").appendingPathComponent("poisoned")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: file)
+        XCTAssertNil(store.get("t", "poisoned"), "empty cached file served as a hit")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "poisoned entry not dropped")
+        try? FileManager.default.removeItem(at: dir)
+
+        XCTAssertFalse(stvIsCacheableSegment(Data(), mime: "video/mp2t"))
+        XCTAssertFalse(stvIsCacheableSegment(Data(count: 10), mime: "text/html; charset=utf-8"))
+        XCTAssertFalse(stvIsCacheableSegment(Data(count: 10), mime: "application/json"))
+        XCTAssertFalse(stvIsCacheableSegment(Data(count: 10), mime: "text/plain"))
+        XCTAssertTrue(stvIsCacheableSegment(Data(count: 10), mime: "text/plain", strictText: false))
+        XCTAssertTrue(stvIsCacheableSegment(Data(count: 10), mime: "video/mp2t"))
+        XCTAssertTrue(stvIsCacheableSegment(Data(count: 10), mime: nil))
+    }
+
     /// Real network: Apple's public bipbop HLS through the loopback proxy, prefetch until the byte budget,
     /// then a seek re-targets the prefetch. Budget = TEST_RUNNER_STV_LIVE_PREFETCH_MB (default 40).
     func testLiveAppleHLSPrefetchReachesBudget() async throws {
