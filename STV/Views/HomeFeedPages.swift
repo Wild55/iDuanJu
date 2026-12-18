@@ -455,7 +455,6 @@ struct HomeFeedPage: View {
                     // Lazy: boards below the fold are neither built nor requested until they are scrolled to.
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if let first = boards.first { HomeHeroSection(feed: BoardCache.shared.feed(first), board: first).id(first.id) }
-                        if source == .hongguo { HomeContinueSection() }
                         sections(boards)
                     }
                     .id(boardCache.revision)
@@ -566,20 +565,6 @@ private struct HomeHeroSection: View {
         }
         .animation(DS.motion(.easeOut(duration: 0.25), reduce: reduceMotion), value: picks.isEmpty)
         .onAppear { feed.load() }
-    }
-}
-
-/// Watch history lives in its own view: playback writes progress every few seconds, which must not re-render the feed.
-private struct HomeContinueSection: View {
-    @ObservedObject private var library = LibraryStore.shared
-    // Continue-watching visibility also depends on the session lock. Observe it so a
-    // background relock immediately recomputes the list when the app returns.
-    @ObservedObject private var sourceGate = SourceGate.shared
-
-    var body: some View {
-        let _ = sourceGate.revision
-        let items = Array(library.continueWatching.prefix(10))
-        if !items.isEmpty { HomeContinueRow(items: items).padding(.top, 24) }
     }
 }
 
@@ -839,7 +824,6 @@ private struct PluginEditorialFeed: View {
                         if let first = boards.first {
                             HomeHeroSection(feed: BoardCache.shared.feed(first), board: first).id(first.id)
                         }
-                        if isPrimary { HomeContinueSection() }
                         ForEach(Array(boards.enumerated()), id: \.element.id) { n, b in
                             HomeBoardSection(
                                 feed: BoardCache.shared.feed(b),
@@ -952,9 +936,6 @@ private struct DynamicSiteFeed: View {
                             )
                             .padding(.horizontal, layout.pagePadding)
                             .padding(.top, 4)
-                        }
-                        if isPrimary && isDefaultTab {
-                            HomeContinueSection()
                         }
                         if !gridItems.isEmpty {
                             NumberedGrid(items: gridItems, numbered: false, hasMore: pager.hasMore, loading: pager.isLoading) { pager.loadMore() }

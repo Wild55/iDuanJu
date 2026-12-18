@@ -34,7 +34,7 @@ struct ProfileView: View {
                     HStack(alignment: .top, spacing: 20) {
                         VStack(alignment: .leading, spacing: 22) {
                             PluginAccountsSection(message: $message, loginPluginID: $loginPluginID)
-                            ProfileLibrary(compactGrid: true)
+                            ProfileLibrary()
                             ProfileLinks(refreshTick: refreshTick)
                             versionFooter
                         }
@@ -314,35 +314,10 @@ private struct PluginAccountsSection: View {
 }
 
 private struct ProfileLibrary: View {
-    var compactGrid = false
     @ObservedObject private var library = LibraryStore.shared
-    @Environment(\.layoutMetrics) private var layout
     var body: some View {
         let watching = Array(library.continueWatching.prefix(10)), favorites = library.favorites
-        let preview = Array(favorites.prefix(6))
-        let landscape = preview.first?.isLandscapeCover ?? false
-        let cols: [GridItem] = compactGrid
-            ? Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: landscape ? 2 : 3)
-            : (landscape ? layout.wideGridItems(spacing: 10) : layout.posterGridItems(spacing: 10))
         if !watching.isEmpty { ContinueRow(items: watching) }
-        VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: "我的收藏") {
-                NavigationLink(value: Route.favorites) { MoreLabel(title: favorites.isEmpty ? "管理" : "管理 · \(favorites.count)") }.buttonStyle(.plain)
-            }
-            if favorites.isEmpty {
-                Text("在详情页或播放页点 ♥ 收藏").dsFont(14, relativeTo: .subheadline).foregroundStyle(STVTheme.secondary).padding(.horizontal, 16)
-            } else {
-                LazyVGrid(columns: cols, spacing: 14) {
-                    ForEach(preview) { s in
-                        FavoriteManageCell(series: s, landscape: landscape) {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            withAnimation(DS.select) { library.removeFavorite(s) }
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-            }
-        }
         DSSection(separatorInset: 58) {
             DSLinkRow("观看历史", route: Route.history, icon: "clock.arrow.circlepath", value: watching.isEmpty ? nil : "\(library.continueWatching.count)")
             DSLinkRow("剧星榜", route: Route.actorRank, icon: "star.circle")
