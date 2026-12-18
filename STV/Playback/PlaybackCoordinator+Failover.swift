@@ -248,6 +248,20 @@ extension PlaybackCoordinator {
         guard readyIndex != nil, episodes.indices.contains(nextIndex), nextIndex == (current ?? -1) + 1, observer != nil else { return }
         let prevIndex = current ?? (nextIndex - 1)
         let prevDur = max(0, duration > 0 ? duration : (episodes.indices.contains(prevIndex) ? Double(episodes[prevIndex].duration) : 0))
+        // The queue advances on any item end, including a stalled stream giving up mid-episode:
+        // that is not a finish, so reopen the previous episode where it stopped instead of
+        // silently landing on the next one. `time` is the last tick of the previous episode.
+        if !isLive, Self.endsEarly(at: time, of: prevDur) {
+            earlyEnd = (prevIndex, time)
+            attempts[prevIndex, default: Attempts()].failures += 1
+            if attempts[prevIndex, default: Attempts()].failures > Self.maxFailures {
+                fail(prevIndex, error: URLError(.networkConnectionLost), stalled: false)
+            } else {
+                carryPosition = (prevIndex, time)
+                activate(prevIndex)
+            }
+            return
+        }
         transitionSequence &+= 1
         completeQueuedAdvance(to: nextIndex, autoAdvance: true, prevDuration: prevDur)
     }
@@ -534,7 +548,10 @@ extension PlaybackCoordinator {
     /// episode. A file that really is shorter than it claims ends at the same place again.
     func reopenAfterEarlyEnd(_ i: Int, _ core: PlayerEngine) -> Bool {
         let at = core.currentTime, end = core.duration
-        guard !isLive, Self.endsEarly(at: at, of: end), earlyEnd.map({ $0.index != i || abs($0.at - at) > 5 }) ?? true else { return false }
+        // No same-position dedupe: a reopen that stalls and ends at the same place again must
+        // keep reopening (bounded by maxFailures, then it stops on this episode with an error)
+        // instead of falling through to the next episode.
+        guard !isLive, Self.endsEarly(at: at, of: end) else { return false }
         earlyEnd = (i, at)
         attempts[i, default: Attempts()].failures += 1
         if attempts[i, default: Attempts()].failures > Self.maxFailures {
