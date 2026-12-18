@@ -678,7 +678,10 @@ final class LocalHLSProxy: @unchecked Sendable {
                 let text = try rewriteAndStore(original, base: final, token: segs[0], activePort: activePort, route: rt)
                 reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8), head: isHead)
                 let keyURL = (rt.guardedNet == nil && rt.hlsKey == nil) ? Self.firstKeyURL(in: original, base: final) : nil
-                let shouldPrefetch = !Self.isPNG(d) && rt.prefetcher != nil
+                // Subtitle/audio rendition playlists must not replace the video
+                // prefetch units (urgent segment requests would miss the index
+                // and bulk prefetch would compete with the seek target).
+                let shouldPrefetch = !Self.isPNG(d) && rt.prefetcher != nil && Self.queryValue("rend", in: query) != "1"
                 if keyURL != nil || shouldPrefetch {
                     let token = segs[0]
                     Task(priority: .userInitiated) { [weak self] in
@@ -1224,7 +1227,7 @@ final class LocalHLSProxy: @unchecked Sendable {
     }
 
     private func rewrite(_ pl: String, base: URL, token: String, activePort: UInt16, guarded: Bool = false, hasStaticKey: Bool = false, isSubtitlePlaylist: Bool = false, inlineSubPlaylists: inout [String: InlineSubPlaylist]) throws -> String {
-        func local(_ raw: String, _ kind: String, isSubtitle: Bool = false) -> String {
+        func local(_ raw: String, _ kind: String, isSubtitle: Bool = false, rendition: Bool = false) -> String {
             if raw.lowercased().hasPrefix("data:") {
                 if kind == "p.m3u8", let decoded = Self.decodeDataPlaylist(raw) {
                     let id = PrefetchStore.key((isSubtitle ? "sub:" : "pl:") + raw)
@@ -1234,7 +1237,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                 return raw
             }
             guard let u = URL(string: raw, relativeTo: base)?.absoluteURL else { return raw }
-            return "http://127.0.0.1:\(activePort)/\(token)/\(kind)?u=\(Self.b64(u.absoluteString))"
+            return "http://127.0.0.1:\(activePort)/\(token)/\(kind)?u=\(Self.b64(u.absoluteString))" + (rendition ? "&rend=1" : "")
         }
         func replaceURI(in line: String, transform: (String) -> String) -> String {
             guard let regex = Self.uriAttrRegex,
@@ -1252,7 +1255,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                 guard supported.contains(where:up.hasPrefix),let regex=Self.uriAttrRegex,let match=regex.firstMatch(in:line,range:NSRange(line.startIndex...,in:line)),let range=Range(match.range(at:1),in:line) else{throw LegadoError.rule("安全播放不支持此含外部资源的 HLS 标签")}
                 let isMediaSub = up.hasPrefix("#EXT-X-MEDIA:") && up.contains("TYPE=SUBTITLES")
                 let kind=(up.hasPrefix("#EXT-X-MEDIA:") || up.hasPrefix("#EXT-X-I-FRAME") || up.hasPrefix("#EXT-X-RENDITION-REPORT:")) ? "p.m3u8" : "r"
-                return line.replacingCharacters(in:range,with:local(String(line[range]),kind,isSubtitle:isMediaSub))
+                return line.replacingCharacters(in:range,with:local(String(line[range]),kind,isSubtitle:isMediaSub,rendition:up.hasPrefix("#EXT-X-MEDIA:")))
             }
             if up.hasPrefix("#EXT-X-STREAM-INF") { expectPlaylist = true; return line }
             if up.hasPrefix("#EXT-X-KEY") || up.hasPrefix("#EXT-X-MAP") || up.hasPrefix("#EXT-X-MEDIA") || up.hasPrefix("#EXT-X-I-FRAME-STREAM-INF") {
@@ -1261,7 +1264,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                 }
                 let isMediaSub = up.hasPrefix("#EXT-X-MEDIA") && up.contains("TYPE=SUBTITLES")
                 let kind = up.hasPrefix("#EXT-X-MEDIA") || up.hasPrefix("#EXT-X-I-FRAME") ? "p.m3u8" : "r"
-                return replaceURI(in: line) { local($0, kind, isSubtitle: isMediaSub) }
+                return replaceURI(in: line) { local($0, kind, isSubtitle: isMediaSub, rendition: up.hasPrefix("#EXT-X-MEDIA")) }
             }
             if line.isEmpty || line.hasPrefix("#") { return line }
             defer { expectPlaylist = false }
