@@ -403,7 +403,10 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         switch result {
         case .failure(let e):
             let ns = e as NSError
-            let code = ns.code == NSURLErrorTimedOut ? "E_TIMEOUT" : "E_NETWORK"
+            // A site request timing out is a network failure, not a plugin script
+            // timeout: E_TIMEOUT feeds the auto-disable watchdog, so a slow site
+            // must not get the plugin disabled after three playback retries.
+            let code = "E_NETWORK"
             log("✕ \(req.httpMethod ?? "GET") \(url.host ?? "")\(url.path) · \(ns.localizedDescription)")
             throw PluginError.runtime(code: code, message: "\(url.host ?? "")：\(ns.localizedDescription)")
         case .success(let (data, http)):
