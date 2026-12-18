@@ -265,11 +265,18 @@ import UIKit
         ignoreCurrentItemChange = false
         attachItemObservers(item, gen: gen)
         if resumeStart > 0 {
-            await waitForReady(item, gen: gen, timeout: 4.0)
+            await waitForReady(item, gen: gen, timeout: 10.0)
             guard generation == gen else { throw CancellationError() }
             if item.status == .failed { throw item.error ?? URLError(.cannotOpenFile) }
             let tol = CMTime(seconds: 0.25, preferredTimescale: 600)
-            _ = await item.seek(to: CMTime(seconds: resumeStart, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
+            let target = CMTime(seconds: resumeStart, preferredTimescale: 600)
+            if !(await item.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)) {
+                // Seek interrupted (slow manifest): retry once instead of silently
+                // playing from 0 after a reopen/resume.
+                try? await Task.sleep(for: .milliseconds(500))
+                guard generation == gen else { throw CancellationError() }
+                _ = await item.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)
+            }
         } else if isLocalFile {
             await waitForReady(item, gen: gen, timeout: 1.5)
             guard generation == gen else { throw CancellationError() }
