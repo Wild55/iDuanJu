@@ -318,7 +318,7 @@ enum PluginError: LocalizedError, Equatable {
         case "E_MEMORY": "插件内存超限，已中断"
         case "E_PARSE": "解析失败，源可能已改版，请更新插件：\(m)"
         case "E_NOT_FOUND": "内容不存在：\(m)"
-        case "E_UNSUPPORTED": "这个插件不支持该操作"
+        case "E_UNSUPPORTED": m.isEmpty ? "这个插件不支持该操作" : "这个插件不支持该操作（\(m)）"
         case "E_NETWORK": "网络错误：\(m)"
         case "E_HTTP": "站点返回错误：\(m)"
         case "E_RATE_LIMIT": "请求太频繁，稍后再试：\(m)"

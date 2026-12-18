@@ -332,7 +332,13 @@ final class PluginStore: ObservableObject {
     /// Watchdog: 3 consecutive timeouts / memory blow-ups → disable.
     func recordOutcome(_ id: String, error: PluginError?) {
         guard let rec = plugin(id) else { return }
-        if let e = error, ["E_TIMEOUT", "E_MEMORY"].contains(e.code) {
+        // Only script execution timeouts / memory blow-ups count toward auto-disable;
+        // network timeouts from a slow site (E_NETWORK) never disable a plugin.
+        let scriptTimeout: Bool = {
+            guard case .runtime(let code, let message)? = error else { return false }
+            return code == "E_TIMEOUT" && message.contains("执行超时")
+        }()
+        if let e = error, e.code == "E_MEMORY" || scriptTimeout {
             let n = rec.failures + 1
             mutate(id) {
                 $0.failures = n
