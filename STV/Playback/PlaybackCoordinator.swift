@@ -349,6 +349,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var queuedNextSource: Source?
     var queuedNextContainer: MediaContainer = .unknown
     @Published var heldFrame: (image: UIImage, index: Int)?
+    /// Same episode being reopened after a seek stall / failover: the view keeps
+    /// the last frame plus a buffering spinner instead of the episode-load screen.
+    @Published var recoveringIndex: Int?
     @Published var firstFrames: [Int: UIImage] = [:]
 
     init(series: HGSeries, engine: PlayerEngine? = nil, resolve: ((Int) async throws -> Source)? = nil) {

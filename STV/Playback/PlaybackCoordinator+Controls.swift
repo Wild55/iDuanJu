@@ -300,7 +300,11 @@ extension PlaybackCoordinator {
             // not seeking, not waiting, soft window passed, still far from the target.
             if !inFlightSeek && !waiting && abs(t - hold.target) < 1.5 {
                 seekHold = nil
-            } else if !inFlightSeek && !waiting && now > hold.until {
+            } else if !inFlightSeek && !waiting && now > hold.until && !wantsPlayback {
+                // Paused seek that never landed: release. While playback is
+                // wanted, keep the target — dropping it here made the clock,
+                // prefetch and any failover carry fall back to the old position
+                // before the seek watchdog could reopen at the target.
                 seekHold = nil
             } else {
                 if waiting || inFlightSeek, now > hold.hardUntil {
@@ -335,6 +339,8 @@ extension PlaybackCoordinator {
             || (!waiting && !stopped && openedContainer == .audio && t > startPosition + 0.15) {
             hasFirstFrame = true
             watchdog?.cancel()
+            recoveringIndex = nil
+            heldFrame = nil
             if let i = readyIndex { attempts[i]?.engines = [] }
         }
         // Mid-playback black-screen watchdog (#87): if audio/clock keeps advancing while the inline video surface

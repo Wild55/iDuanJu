@@ -337,6 +337,7 @@ extension PlaybackCoordinator {
 
     func activate(_ i: Int) {
         guard i == current, episodes.indices.contains(i), observer != nil else { return }
+        if recoveringIndex != i { recoveringIndex = nil; heldFrame = nil }
         startTimer()
         save(force: true)
         let token = UUID()
@@ -642,12 +643,19 @@ extension PlaybackCoordinator {
         // keep reopening (bounded by maxFailures, then it stops on this episode with an error)
         // instead of falling through to the next episode.
         guard !isLive, Self.endsEarly(at: at, of: end) else { return false }
-        earlyEnd = (i, at)
+        // A seek that has not landed yet leaves the engine clock at the OLD
+        // position; reopening there would undo the seek. Prefer the target.
+        let resumeAt = seekHold?.target ?? at
+        earlyEnd = (i, resumeAt)
+        if hasFirstFrame, current == i {
+            if let img = Self.snapshot(engine.surface) { heldFrame = (img, i) }
+            recoveringIndex = i
+        }
         attempts[i, default: Attempts()].failures += 1
         if attempts[i, default: Attempts()].failures > Self.maxFailures {
             fail(i, error: URLError(.networkConnectionLost), stalled: false)
         } else {
-            carryPosition = (i, at)
+            carryPosition = (i, resumeAt)
             activate(i)
         }
         return true
@@ -885,6 +893,13 @@ extension PlaybackCoordinator {
 
     func playbackFailed(_ i: Int, src: Source, container: MediaContainer, engine kind: PlayerEngineKind, error: Error?, stalled: Bool = false) {
         let hadFirstFrame = hasFirstFrame
+        // Seek stall / mid-playback failover reopens the SAME episode: freeze the
+        // last frame so the reopen shows it + buffering, never the black
+        // episode-load screen (正在载入分集).
+        if hadFirstFrame, !isLive, current == i {
+            if let img = Self.snapshot(engine.surface) { heldFrame = (img, i) }
+            recoveringIndex = i
+        }
         readyIndex = nil
         hasFirstFrame = false
         waitingForMedia = false
@@ -993,6 +1008,8 @@ extension PlaybackCoordinator {
     func fail(_ i: Int, error: Error?, stalled: Bool, lockedDecoderMismatch: Bool = false) {
         activation = UUID()   // whatever is still opening does not matter any more
         clearQueuedNextItem()
+        recoveringIndex = nil
+        heldFrame = nil
         readyIndex = nil
         hasFirstFrame = false
         waitingForMedia = false

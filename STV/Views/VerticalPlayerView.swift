@@ -726,7 +726,11 @@ struct PlayerScreen: View {
     private func stage(_ i: Int) -> some View {
         ZStack {
             if revealedIndex != i {
-                if let frame = co.firstFrames[i], co.errors[i] == nil {
+                if co.recoveringIndex == i {
+                    // Same-episode reopen after a seek stall: held last frame +
+                    // buffering spinner, never the black episode-load cover.
+                    Color.clear
+                } else if let frame = co.firstFrames[i], co.errors[i] == nil {
                     // Douyin-style: show the pre-decoded first video frame of episode `i` while swiping in
                     // and during the ~90 ms render handoff, so switching never flashes a poster cover or black.
                     Color.black
@@ -775,6 +779,7 @@ struct PlayerScreen: View {
                       !(co.isLive && controlsVisible && !centerSuppressed && co.readyIndex == i && !scrubbing && panel == nil) {
                 let loadingText: String = {
                     if co.isLive { return co.readyIndex != i ? "正在连接" : "正在缓冲…" }
+                    if co.recoveringIndex == i { return "正在缓冲…" }
                     if co.readyIndex != i { return "正在载入分集" }
                     return co.hasFirstFrame ? "正在缓冲…" : "正在加载视频…"
                 }()
