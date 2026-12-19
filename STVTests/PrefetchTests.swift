@@ -303,6 +303,15 @@ final class PrefetchTests: XCTestCase {
         XCTAssertTrue(UrgentGatePolicy.shouldRelease(
             elapsedSinceBegin: 120, elapsedSinceProgress: 0, noProgressWindow: 9, hasActiveRelay: true),
             "hard cap must still release")
+        // 1.0.45: commit-pending and tail-resume hold the gate too.
+        XCTAssertFalse(UrgentGatePolicy.shouldRelease(
+            elapsedSinceBegin: 13, elapsedSinceProgress: 13, noProgressWindow: 9,
+            hasActiveRelay: false, hasCommitPending: true),
+            "bulk released while a committed seek awaited its player request")
+        XCTAssertFalse(UrgentGatePolicy.shouldRelease(
+            elapsedSinceBegin: 13, elapsedSinceProgress: 13, noProgressWindow: 9,
+            hasActiveRelay: false, hasTailActive: true),
+            "bulk released during tail-resume")
     }
 
     /// A: a same-key retry renews the no-progress window instead of inheriting the
@@ -366,7 +375,11 @@ final class PrefetchTests: XCTestCase {
         XCTAssertEqual(pf.urgentChainKeySet, [], "chain started on first byte, splitting bandwidth")
         XCTAssertEqual(pf.urgentChainStageSnapshot, 0)
         XCTAssertTrue(pf.urgentActive, "first byte released the gate to bulk")
-        // Target complete: both chain segments may start now.
+        // First frame on screen: s+1 may start, s+2 still waits (1.0.45).
+        pf.noteUrgentFirstFrame()
+        XCTAssertEqual(pf.urgentChainKeySet, ["k6"], "s+1 did not start at first frame, or s+2 started early")
+        XCTAssertEqual(pf.urgentChainStageSnapshot, 1)
+        // Target complete: s+2 may start now.
         store.put("t", "k5", Data(count: 1000)); _ = pf.cached("k5")
         pf.noteUrgentFirstByte(for: "k5")
         XCTAssertEqual(pf.urgentChainKeySet, ["k6", "k7"])
@@ -376,20 +389,13 @@ final class PrefetchTests: XCTestCase {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    /// Chain thresholds: s+1 at >=50% of the target (or half a typical segment
-    /// when the length is unknown), s+2 only once the target is complete.
+    /// Chain thresholds (1.0.45): s+1 only at target completion or first
+    /// frame (no longer 50% in), s+2 only once the target is complete.
     func testSeekChainPolicyDefersSecondSegment() {
-        XCTAssertFalse(SeekChainPolicy.shouldStartNext(
-            received: 2_999_999, expected: 6_000_000, estimate: 6_000_000, completed: false))
-        XCTAssertTrue(SeekChainPolicy.shouldStartNext(
-            received: 3_000_000, expected: 6_000_000, estimate: 6_000_000, completed: false))
-        XCTAssertFalse(SeekChainPolicy.shouldStartNext(
-            received: 100_000, expected: -1, estimate: 2_000_000, completed: false),
-            "unknown length: first bytes must not open the chain")
-        XCTAssertTrue(SeekChainPolicy.shouldStartNext(
-            received: 1_000_000, expected: -1, estimate: 2_000_000, completed: false))
-        XCTAssertTrue(SeekChainPolicy.shouldStartNext(
-            received: 0, expected: -1, estimate: 2_000_000, completed: true))
+        XCTAssertFalse(SeekChainPolicy.shouldStartNext(completed: false, firstFrameSeen: false),
+                       "half-in target must not open the chain")
+        XCTAssertTrue(SeekChainPolicy.shouldStartNext(completed: false, firstFrameSeen: true))
+        XCTAssertTrue(SeekChainPolicy.shouldStartNext(completed: true, firstFrameSeen: false))
         XCTAssertFalse(SeekChainPolicy.shouldStartSecond(completed: false))
         XCTAssertTrue(SeekChainPolicy.shouldStartSecond(completed: true))
     }
@@ -480,21 +486,33 @@ final class PrefetchTests: XCTestCase {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    /// D: trickle = below segment bitrate for the whole window; near-complete and
-    /// short windows are exempt; fallback floor only for large segments.
+    /// D: trickle judged on the recent rate (1.0.45), not the cumulative
+    /// average; near-complete, short windows and zero-progress are exempt.
     func testRelayPacingTrickle() {
-        // 6 s segment of 6 MB needs 1 MB/s; 3 MB in 6 s is a trickle.
+        // 6 s segment of 6 MB needs 1 MB/s.
         let required = RelayPacing.requiredBytesPerSecond(segmentBytes: 6_000_000, segmentDuration: 6)
         XCTAssertEqual(required, 1_000_000)
-        XCTAssertTrue(RelayPacing.isTrickle(received: 3_000_000, expected: 6_000_000,
-                                            elapsed: 6, requiredBytesPerSecond: required))
-        XCTAssertFalse(RelayPacing.isTrickle(received: 6_000_000, expected: 6_000_000,
-                                             elapsed: 6, requiredBytesPerSecond: required))
-        XCTAssertFalse(RelayPacing.isTrickle(received: 100_000, expected: 6_000_000,
-                                             elapsed: 3, requiredBytesPerSecond: required),
+        // Recent 1 MB in 4 s = 250 KB/s: trickle.
+        XCTAssertTrue(RelayPacing.isTrickleRecent(received: 3_000_000, expected: 6_000_000,
+                                                  recentBytes: 1_000_000, recentElapsed: 4,
+                                                  requiredBytesPerSecond: required))
+        // Cumulative average is low (slow start) but recent rate recovered
+        // to 1.25 MB/s: NOT a trickle — the old average cancelled this.
+        XCTAssertFalse(RelayPacing.isTrickleRecent(received: 3_000_000, expected: 6_000_000,
+                                                   recentBytes: 5_000_000, recentElapsed: 4,
+                                                   requiredBytesPerSecond: required),
+                       "recovered download cancelled on cumulative average")
+        // Zero recent bytes is a stall, owned by the body-stall watchdog.
+        XCTAssertFalse(RelayPacing.isTrickleRecent(received: 3_000_000, expected: 6_000_000,
+                                                   recentBytes: 0, recentElapsed: 4,
+                                                   requiredBytesPerSecond: required))
+        XCTAssertFalse(RelayPacing.isTrickleRecent(received: 100_000, expected: 6_000_000,
+                                                   recentBytes: 100_000, recentElapsed: 2,
+                                                   requiredBytesPerSecond: required),
                        "window not yet sustained")
-        XCTAssertFalse(RelayPacing.isTrickle(received: 5_500_000, expected: 6_000_000,
-                                             elapsed: 30, requiredBytesPerSecond: required),
+        XCTAssertFalse(RelayPacing.isTrickleRecent(received: 5_500_000, expected: 6_000_000,
+                                                   recentBytes: 100_000, recentElapsed: 4,
+                                                   requiredBytesPerSecond: required),
                        "nearly complete must not restart")
         XCTAssertEqual(RelayPacing.requiredBytesPerSecond(bandwidthBitsPerSecond: 8_000_000,
                                                           segmentBytes: 0, segmentDuration: 0), 1_000_000)
@@ -503,6 +521,79 @@ final class PrefetchTests: XCTestCase {
         XCTAssertNil(RelayPacing.requiredBytesPerSecond(segmentBytes: 48_000, segmentDuration: 0),
                      "small audio segment exempt from fallback floor")
         XCTAssertEqual(RelayPacing.headDeadlineSeconds, 20)
+        XCTAssertEqual(RelayPacing.headFirstWindowSeconds, 9)
+        XCTAssertEqual(RelayPacing.maxHeadAttempts, 2)
+        XCTAssertEqual(RelayPacing.bodyStallSeconds, 8)
+        // Tracker: window opens only after the minimum span.
+        var tracker = RelayPacing.RecentRateTracker()
+        let t0 = Date()
+        XCTAssertNil(tracker.record(received: 0, now: t0))
+        XCTAssertNil(tracker.record(received: 1_000_000, now: t0.addingTimeInterval(2)))
+        let recent = tracker.record(received: 2_000_000, now: t0.addingTimeInterval(4))
+        XCTAssertEqual(recent?.bytes, 2_000_000)
+        XCTAssertEqual(recent?.elapsed ?? 0, 4, accuracy: 0.01)
+    }
+
+    /// Stall recovery order (1.0.45): same-token first; refresh only for
+    /// auth failure or zero target bytes.
+    func testStallRecoveryPolicy() {
+        XCTAssertEqual(StallRecoveryPolicy.decide(stalled: true, deadToken: false,
+                                                  targetBytes: 500_000, sameTokenReopensAtPosition: 0),
+                       .sameTokenReopen)
+        XCTAssertEqual(StallRecoveryPolicy.decide(stalled: true, deadToken: false,
+                                                  targetBytes: nil, sameTokenReopensAtPosition: 1),
+                       .sameTokenReopen)
+        XCTAssertEqual(StallRecoveryPolicy.decide(stalled: true, deadToken: false,
+                                                  targetBytes: 0, sameTokenReopensAtPosition: 0),
+                       .refreshAddress, "zero target bytes may refresh")
+        XCTAssertEqual(StallRecoveryPolicy.decide(stalled: true, deadToken: true,
+                                                  targetBytes: 500_000, sameTokenReopensAtPosition: 0),
+                       .refreshAddress, "auth failure may refresh")
+        XCTAssertEqual(StallRecoveryPolicy.decide(stalled: true, deadToken: false,
+                                                  targetBytes: 500_000, sameTokenReopensAtPosition: 2),
+                       .fallThrough, "budget spent: no refresh, fall through")
+        XCTAssertEqual(StallRecoveryPolicy.decide(stalled: false, deadToken: false,
+                                                  targetBytes: 500_000, sameTokenReopensAtPosition: 0),
+                       .fallThrough)
+    }
+
+    /// Partial retention + tail registration (1.0.45): progress sample sees
+    /// partial bytes, completed assembly lands in cache/sizes, and the
+    /// trickle budget survives gate release across relays.
+    func testPartialTailAndBudgetAcrossRelays() async {
+        let gate = FetchGate()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pf-\(UUID().uuidString)")
+        let store = PrefetchStore(root: dir)
+        let pf = Prefetcher(token: "t", budget: 100_000_000, headers: [:], store: store,
+                            urgentExclusiveSeconds: 30) { unit, _ in
+            await gate.wait(key: unit.key)
+            return Data(count: 1000)
+        }
+        let u = units(20)
+        pf.setUnits(u)
+        await waitUntil { gate.started.count == 2 }
+        _ = pf.follow(u[5], urgent: true)
+        gate.release(2)
+        pf.storePartial(key: "k5", data: Data(count: 400_000), expected: 1_000_000)
+        XCTAssertEqual(pf.partialSegment(key: "k5")?.data.count, 400_000)
+        XCTAssertTrue(pf.hasPartialOrTail(key: "k5"))
+        XCTAssertEqual(pf.progressSample().targetReceived, 400_000,
+                       "partial bytes invisible to watchdog sample")
+        XCTAssertNil(pf.follow(u[5], urgent: true),
+                     "whole-segment feed opened beside a retained partial")
+        pf.storeCompletedSegment(key: "k5", data: Data(count: 1_000_000), mime: "video/mp2t")
+        XCTAssertNil(pf.partialSegment(key: "k5"))
+        XCTAssertEqual(pf.cached("k5")?.count, 1_000_000)
+        // Budget not cleared across relays/gate episodes.
+        XCTAssertTrue(pf.claimTrickleCancel(for: "k6"))
+        XCTAssertTrue(pf.claimTrickleCancel(for: "k6"))
+        pf.endUrgentExclusive(for: "k5")
+        _ = pf.follow(u[6], urgent: true)
+        XCTAssertFalse(pf.claimTrickleCancel(for: "k6"),
+                       "trickle budget reset across relays")
+        XCTAssertEqual(pf.trickleCancelCount(for: "k6"), 2)
+        pf.stop(); gate.release(100)
+        try? FileManager.default.removeItem(at: dir)
     }
 
     /// E: dead-token codes and the per-position refresh budget.

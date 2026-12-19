@@ -177,7 +177,15 @@ struct PlayerScreen: View {
                     if let held = co.heldFrame {
                         // Previous episode's last frame, riding with the swipe until the next one is on screen.
                         FeedDrift(feed: feed, index: held.index, page: full.height, active: !feedSettled) {
-                            Image(uiImage: held.image).resizable().frame(width: area.width, height: area.height)
+                            // True frozen frame (decoded picture, 1.0.45):
+                            // keep its aspect, black bars like the video.
+                            ZStack {
+                                Color.black
+                                Image(uiImage: held.image).resizable()
+                                    .aspectRatio(contentMode: fillScreen ? .fill : .fit)
+                            }
+                            .frame(width: area.width, height: area.height)
+                            .clipped()
                         }
                         .offset(x: area.minX, y: area.minY)
                         .allowsHitTesting(false).accessibilityHidden(true)
@@ -727,15 +735,14 @@ struct PlayerScreen: View {
         ZStack {
             if revealedIndex != i {
                 if co.recoveringIndex == i {
-                    // Same-episode reopen after a seek stall: held last frame +
-                    // buffering spinner, never the black episode-load cover.
-                    // No usable frame captured: poster, still never black.
+                    // Same-episode recovery/buffering (1.0.45): frozen frame
+                    // (held overlay) + spinner. The poster is only for a
+                    // true episode-change first load — never here; with no
+                    // frozen frame yet, black + spinner, not the cover.
                     if co.heldFrame?.index == i {
                         Color.clear
-                    } else if !series.cover.isEmpty {
-                        PosterBackdrop(url: series.cover).allowsHitTesting(false)
                     } else {
-                        Color.clear
+                        Color.black.allowsHitTesting(false)
                     }
                 } else if let frame = co.firstFrames[i], co.errors[i] == nil {
                     // Douyin-style: show the pre-decoded first video frame of episode `i` while swiping in

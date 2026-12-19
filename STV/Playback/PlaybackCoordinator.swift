@@ -4,6 +4,58 @@ import MediaPlayer
 import Combine
 import UIKit
 
+/// True frozen frame (1.0.45): each engine caches the latest decoded frame
+/// while playing (AVPlayerItemVideoOutput / MPV screenshot, ~1 fps,
+/// downsampled), so seek / pause / reopen / buffering can show the actual
+/// paused picture. The old `snapshot(surface)` captured the compositor
+/// surface, which is black for AVPlayerLayer/Metal — the black check then
+/// discarded it and the view fell back to the episode poster.
+@MainActor
+protocol FrozenFrameProviding: AnyObject {
+    var latestFrozenFrame: UIImage? { get }
+    /// Throttled (~1 fps) cache refresh; called from the coordinator tick.
+    func refreshFrozenFrameCache()
+    /// Best frame available right now (fresh capture if cheap, else cache).
+    func captureFrozenFrameNow() -> UIImage?
+    func clearFrozenFrameCache()
+}
+
+enum FrozenFrameImage {
+    static let maxDimension: CGFloat = 960
+    /// Downsample for memory: a 4K frame held full-size is ~33 MB.
+    static func downsampled(_ image: UIImage) -> UIImage {
+        let size = image.size
+        let longest = max(size.width, size.height)
+        guard longest > maxDimension, longest > 0 else { return image }
+        let scale = maxDimension / longest
+        let target = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+    /// Mean-luminance black check over the whole frame (the old 1x1 centre
+    /// pixel discarded legitimately dark scenes and accepted black frames
+    /// with a bright centre). Threshold is near-zero: only a truly black
+    /// capture (compositor/VO failure) is rejected.
+    static func isNearBlack(_ image: UIImage) -> Bool {
+        guard let cg = image.cgImage else { return true }
+        let w = 16, h = 16
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var sum = 0
+        for i in stride(from: 0, to: px.count, by: 4) {
+            sum += Int(px[i]) + Int(px[i + 1]) + Int(px[i + 2])
+        }
+        return Double(sum) / Double(w * h * 3) < 1.5
+    }
+}
+
 /// Drives every player in the app (short drama, long video, TVBox 点播 / 直播, video books): one playback core at a time
 /// (picked per media, the other one as fallback: see `PlayerEngineSettings.order`), per-episode prepared sources,
 /// automatic failover across cores / streams / lines, neighbour preloading, resume and local progress persistence.
@@ -225,6 +277,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         /// Fresh-address refreshes per position bucket (10 s): a dead token gets a
         /// re-resolve, but the same spot may not loop refreshing forever (1.0.42).
         var addressRefreshes: [Int: Int] = [:]
+        /// Same-token stall reopens per position bucket (1.0.45): a stall
+        /// first reopens on the same proxy token/cache; only auth failure
+        /// or zero target bytes may refresh the address (deleting cache).
+        var sameTokenReopens: [Int: Int] = [:]
     }
     static let maxFailures = 6
     var attempts: [Int: Attempts] = [:]
@@ -355,8 +411,19 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// Episode most recently opened by activate(); a reopen of this same index
     /// is a recovery (keep frame + buffering), never an episode load.
     var openedIndex: Int?
+    /// Freeze the current picture for episode `i` from the engine's decoded
+    /// frame cache (never the compositor surface snapshot, 1.0.45).
+    func freezeFrame(for i: Int) {
+        if let img = (engine as? FrozenFrameProviding)?.captureFrozenFrameNow() {
+            heldFrame = (img, i)
+        }
+        recoveringIndex = i
+    }
     var backgroundedAt: Date?
     var midStallSeconds = 0.0
+    /// Total mid-playback waiting this episode segment, byte progress or not:
+    /// the absolute cap behind the byte-renewed stall watchdog (1.0.45).
+    var midStallTotalSeconds = 0.0
     var midStallSample: (bytes: Int, bufferedUntil: Double, time: Double)?
     @Published var firstFrames: [Int: UIImage] = [:]
 

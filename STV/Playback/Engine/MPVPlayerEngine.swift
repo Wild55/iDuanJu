@@ -75,7 +75,7 @@ final class MPVMetalView: UIView {
 /// MPVKit (`libmpv` + `FFmpeg` + `libdovi` + `libplacebo` + `libass`, LGPL, iOS 15+) playback core.
 /// Handles Dolby Vision (Profile 5/7/8 via libdovi + gpu-next), HDR10/HLG, DTS/DTS-HD/TrueHD/AC3/E-AC3
 /// software decoding, ASS subtitles, custom HTTP headers/cookies, and local loopback proxies (including `/tg/`).
-@MainActor final class MPVPlayerEngine: PlayerEngine {
+@MainActor final class MPVPlayerEngine: PlayerEngine, FrozenFrameProviding {
     let kind = PlayerEngineKind.mpv
     var onFailed: ((Error?) -> Void)?
     var onEnded: (() -> Void)?
@@ -113,6 +113,9 @@ final class MPVMetalView: UIView {
     private var savedVidForBackground = "auto"
     private var resumeAfterBackground = false
     private var detectedHDR = false
+    private(set) var latestFrozenFrame: UIImage?
+    private var lastFrozenCaptureAt = Date.distantPast
+    private var frozenCaptureInFlight = false
 
     private func syncEDR() {
         if hostView.metalLayer.wantsExtendedDynamicRangeContent != detectedHDR {
@@ -311,7 +314,7 @@ final class MPVMetalView: UIView {
             guard let self, !self.shuttingDown, !self.state.read({ $0.backgroundSuspended }) else { return }
             _ = mpv_set_property_string(handle, "vid", restoreVid)
             if let seekPos {
-                Self.runCommand(handle, ["seek", String(format: "%.3f", seekPos), "absolute+exact"])
+                Self.runCommand(handle, ["seek", String(format: "%.3f", seekPos), self.currentIsHLS ? "absolute+keyframes" : "absolute"])
             }
             if shouldResume {
                 var flag: Int32 = 0
@@ -358,8 +361,11 @@ final class MPVMetalView: UIView {
         setOpt("demuxer-lavf-analyzeduration", "5")
         setOpt("demuxer-lavf-o", "allowed_extensions=ALL")
         setOpt("cache-pause-initial", "no")
-        setOpt("cache-pause-wait", "1.5")
+        setOpt("cache-pause-wait", "0.5")   // 1.0.45: resume on 0.5 s cached, not 1.5 s
         setOpt("demuxer-readahead-secs", "12")
+        // Frozen-frame cache (1.0.45): screenshot-to-file at ~1 fps.
+        setOpt("screenshot-format", "jpg")
+        setOpt("screenshot-jpeg-quality", "70")
         setOpt("hls-bitrate", "max")
         // 30 s: the loopback relay may spend up to its 20 s head deadline retrying a
         // segment head with zero bytes reaching MPV; the old 10 s timeout made MPV
@@ -882,7 +888,51 @@ final class MPVMetalView: UIView {
         _ = mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &speed)
     }
 
+    // MARK: Frozen frame (1.0.45)
+
+    func refreshFrozenFrameCache() {
+        guard Date().timeIntervalSince(lastFrozenCaptureAt) >= 1 else { return }
+        _ = captureFrozenFrameNow()
+    }
+
+    /// Triggers an async screenshot-to-file and returns the current cache
+    /// (at most ~1 s old while playing). A black/failed screenshot never
+    /// replaces a good cached frame.
+    @discardableResult
+    func captureFrozenFrameNow() -> UIImage? {
+        guard mpv != nil, mounted, !suspendedForBackground, !frozenCaptureInFlight,
+              state.read({ $0.accepting && $0.playbackStarted }) else {
+            return latestFrozenFrame
+        }
+        frozenCaptureInFlight = true
+        lastFrozenCaptureAt = Date()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stv-frozen-\(UUID().uuidString).jpg")
+        commandAsync(["screenshot-to-file", url.path, "video"])
+        Task { @MainActor [weak self] in
+            defer { self?.frozenCaptureInFlight = false }
+            // Poll briefly for the file; screenshot is async in libmpv.
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, !self.shuttingDown else { break }
+                if let data = try? Data(contentsOf: url), data.count > 1024,
+                   let raw = UIImage(data: data) {
+                    let image = FrozenFrameImage.downsampled(raw)
+                    if !FrozenFrameImage.isNearBlack(image) {
+                        self.latestFrozenFrame = image
+                    }
+                    break
+                }
+            }
+            try? FileManager.default.removeItem(at: url)
+        }
+        return latestFrozenFrame
+    }
+
+    func clearFrozenFrameCache() { latestFrozenFrame = nil }
+
     func seek(to seconds: Double) async {
+        _ = captureFrozenFrameNow()
         let clamped = max(0, seconds)
         let now = CACurrentMediaTime()
         state.write {
@@ -1001,7 +1051,7 @@ final class MPVMetalView: UIView {
             guard !self.shuttingDown, !self.state.read({ $0.backgroundSuspended }) else { return }
             _ = mpv_set_property_string(handle, "vid", "auto")
             if let seekPos {
-                Self.runCommand(handle, ["seek", String(format: "%.3f", seekPos), "absolute+exact"])
+                Self.runCommand(handle, ["seek", String(format: "%.3f", seekPos), self.currentIsHLS ? "absolute+keyframes" : "absolute"])
             }
         }
     }
@@ -1032,7 +1082,9 @@ final class MPVMetalView: UIView {
     }
     var hasRenderedFrame: Bool {
         state.read { v in
-            guard v.accepting, !v.pausedForCache else { return false }
+            // No !pausedForCache requirement (1.0.45): a frame already on
+            // screen counts even while MPV is cache-paused over it.
+            guard v.accepting else { return false }
             if v.playbackStarted && !v.coreIdle { return true }
             return v.time > v.startTime + 0.08 && !v.coreIdle
         }

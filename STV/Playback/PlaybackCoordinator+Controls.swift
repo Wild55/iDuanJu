@@ -28,10 +28,13 @@ extension PlaybackCoordinator {
             continuePiP = false
         }
         if value {
+            // Freeze the paused picture before pausing (1.0.45).
+            if hasFirstFrame, let i = readyIndex ?? current, openedIndex == i { freezeFrame(for: i) }
             engine.pause()
             setPrefetchPaused(true)
             save(force: true)
         } else if readyIndex != nil {
+            if recoveringIndex == nil || !waitingForMedia { heldFrame = nil }
             startTimer()
             // An explicit play wins over a stale interruption: iOS does not promise an `.ended` (another app's
             // audio, PiP interrupted by another app), and waiting for it left ▶ dead until the player was reopened.
@@ -187,10 +190,8 @@ extension PlaybackCoordinator {
         let target = max(0, min(duration, duration * fraction))
         // Freeze the current frame NOW (1.0.44), while it is still on screen:
         // a snapshot taken after the stall watchdog fires captures black.
-        if hasFirstFrame, let i = readyIndex ?? current, openedIndex == i,
-           let img = Self.snapshot(engine.surface) {
-            heldFrame = (img, i)
-            recoveringIndex = i
+        if hasFirstFrame, let i = readyIndex ?? current, openedIndex == i {
+            freezeFrame(for: i)
         }
         clock.update { $0.time = target }
         seekHold = (target, now + 3.0, now + 10.0)
@@ -332,6 +333,18 @@ extension PlaybackCoordinator {
         let stopped = engine.isPaused && !waiting
         if stopped != transportPaused { transportPaused = stopped }
         if waiting != waitingForMedia { waitingForMedia = waiting }
+        // Keep the decoded-frame cache fresh while a frame is on screen
+        // (engine throttles to ~1 fps), and freeze it the moment buffering
+        // starts so the spinner sits over the actual picture, not a poster.
+        if hasFirstFrame {
+            (engine as? FrozenFrameProviding)?.refreshFrozenFrameCache()
+            if waiting, heldFrame == nil, let i = readyIndex, openedIndex == i {
+                freezeFrame(for: i)
+            } else if !waiting, seekHold == nil, recoveringIndex != nil, readyIndex == recoveringIndex {
+                recoveringIndex = nil
+                heldFrame = nil
+            }
+        }
         if stopped && !wantsPlayback && seekHold == nil && seekTask == nil {
             pauseTimer()
             return
@@ -343,13 +356,20 @@ extension PlaybackCoordinator {
             playbackFailed(i, src: src, container: openedContainer, engine: engine.kind, error: AVError(.decoderNotFound), stalled: false)
             return
         }
-        if !hasFirstFrame, (!waiting && !stopped && engine.hasRenderedFrame)
-            || (!waiting && !stopped && openedContainer == .audio && t > startPosition + 0.15) {
+        // First frame (1.0.45): a frame on screen reveals the video even if
+        // the engine is already waiting/stopped again — requiring
+        // !waiting && !stopped kept the cover up over a rendered frame.
+        if !hasFirstFrame, engine.hasRenderedFrame
+            || (openedContainer == .audio && t > startPosition + 0.15) {
             hasFirstFrame = true
             watchdog?.cancel()
             recoveringIndex = nil
             heldFrame = nil
-            if let i = readyIndex { attempts[i]?.engines = [] }
+            if let i = readyIndex {
+                attempts[i]?.engines = []
+                if let tok = prefetchTokens[i] { LocalHLSProxy.shared.noteFirstFrame(tok) }
+            }
+            (engine as? FrozenFrameProviding)?.refreshFrozenFrameCache()
         }
         // Mid-playback stall watchdog (1.0.44): waiting with no download /
         // buffer / clock progress for 15 s (e.g. MPV segment connection died
@@ -358,16 +378,23 @@ extension PlaybackCoordinator {
         if hasFirstFrame, waiting, wantsPlayback, !interrupted, !backgrounded,
            seekHold == nil, let i = readyIndex, let src = openedSource {
             let sample = downloadProgressSample(i)
-            if let last = midStallSample,
-               sample.bytes > last.bytes || sample.bufferedUntil > last.bufferedUntil + 0.5 || t > last.time + 0.5 {
+            midStallTotalSeconds += 0.25
+            // Any byte progress on any path (tail-resume included) renews
+            // (1.0.45); only a full no-progress window or the 120 s total
+            // cap fails over.
+            let byteProgress = sample.lastByteAge.map { $0 < 2 } ?? false
+            if byteProgress || (midStallSample.map {
+                sample.bytes > $0.bytes || sample.bufferedUntil > $0.bufferedUntil + 0.5 || t > $0.time + 0.5
+            } ?? false) {
                 midStallSeconds = 0
             } else {
                 midStallSeconds += 0.25
             }
             midStallSample = (max(midStallSample?.bytes ?? 0, sample.bytes),
                               max(midStallSample?.bufferedUntil ?? 0, sample.bufferedUntil), t)
-            if midStallSeconds >= 15 {
+            if midStallSeconds >= 15 || midStallTotalSeconds >= 120 {
                 midStallSeconds = 0
+                midStallTotalSeconds = 0
                 midStallSample = nil
                 playbackFailed(i, src: src, container: openedContainer, engine: engine.kind,
                                error: URLError(.timedOut), stalled: true)
@@ -375,6 +402,7 @@ extension PlaybackCoordinator {
             }
         } else if midStallSeconds > 0 || midStallSample != nil {
             midStallSeconds = 0
+            midStallTotalSeconds = 0
             midStallSample = nil
         }
         // Mid-playback black-screen watchdog (#87): if audio/clock keeps advancing while the inline video surface

@@ -76,6 +76,10 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     var failureCode: Int? { snapshot { (failure as? Status)?.code } }
     /// Seconds since the first body byte (nil until it lands): trickle-rate denominator.
     var firstByteAge: TimeInterval? { snapshot { firstByteAt.map { Date().timeIntervalSince($0) } } }
+    /// Seconds since this feed was created: the relay head deadline is
+    /// counted from feed creation, not from when the relay started waiting
+    /// (a commit-immediately feed may already be seconds old, 1.0.45).
+    var age: TimeInterval { Date().timeIntervalSince(createdAt) }
 
     /// One bounded GET of something a source points at (playlist, key, subtitle, 弹幕).
     static func fetch(_ request: URLRequest, session: URLSession = .shared, limit: Int, lan: Bool? = nil) async throws -> (data: Data, response: HTTPURLResponse) {

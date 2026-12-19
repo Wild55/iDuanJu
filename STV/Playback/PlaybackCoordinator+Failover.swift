@@ -7,6 +7,24 @@ import UIKit
 /// Fresh-address refresh policy (1.0.42): a dead segment token (401/403/404) or a stall
 /// may re-resolve the address (plugin play() again) at the same position at most twice;
 /// the ordinary path still requires the address to actually be old.
+/// Stall recovery order (1.0.45): a stall first reopens on the SAME proxy
+/// token (cache, partials and prefetcher survive); only an auth failure
+/// (dead token) or zero bytes for the target segment may refresh the
+/// address, which deletes the cache. The old order refreshed on any stall,
+/// so a slow-but-alive CDN lost its cache and restarted from zero.
+enum StallRecoveryPolicy {
+    static let maxSameTokenReopensPerPosition = 2
+    enum Action: Equatable { case sameTokenReopen, refreshAddress, fallThrough }
+    static func decide(stalled: Bool, deadToken: Bool, targetBytes: Int?,
+                       sameTokenReopensAtPosition: Int) -> Action {
+        if deadToken { return .refreshAddress }
+        guard stalled else { return .fallThrough }
+        if targetBytes == 0 { return .refreshAddress }
+        if sameTokenReopensAtPosition < maxSameTokenReopensPerPosition { return .sameTokenReopen }
+        return .fallThrough
+    }
+}
+
 enum AddressRefreshPolicy {
     static let maxRefreshesPerPosition = 2
     static func positionBucket(_ seconds: Double) -> Int { Int(max(0, seconds) / 10) }
@@ -344,10 +362,13 @@ extension PlaybackCoordinator {
         // hasFirstFrame, so black-screen-watchdog / retry / quality / line
         // reopens fell through to 正在载入分集.
         if !isLive, openedIndex == i {
-            if heldFrame?.index != i, let img = Self.snapshot(engine.surface) { heldFrame = (img, i) }
-            recoveringIndex = i
+            if heldFrame?.index != i { freezeFrame(for: i) } else { recoveringIndex = i }
         } else if recoveringIndex != i {
             recoveringIndex = nil; heldFrame = nil
+            // True episode change: the previous episode's frozen frame must
+            // never be labelled as this episode's (poster/first-frame cover
+            // is only for this first load).
+            (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
         }
         openedIndex = i
         startTimer()
@@ -534,9 +555,9 @@ extension PlaybackCoordinator {
 
     /// Download-progress sample for watchdog renewal: prefetcher bytes plus the
     /// engine's buffered-until. Either growing means the stream is alive.
-    func downloadProgressSample(_ i: Int) -> (bytes: Int, bufferedUntil: Double) {
-        let bytes = prefetchTokens[i].flatMap { LocalHLSProxy.shared.downloadProgress($0) } ?? 0
-        return (bytes, engine.bufferedUntil)
+    func downloadProgressSample(_ i: Int) -> (bytes: Int, bufferedUntil: Double, lastByteAge: TimeInterval?, targetReceived: Int?) {
+        let sample = prefetchTokens[i].flatMap { LocalHLSProxy.shared.progressSample($0) }
+        return (sample?.bytes ?? 0, engine.bufferedUntil, sample?.lastByteAge, sample?.targetReceived)
     }
 
     /// No frame after a while: move on instead of leaving a spinner. A user pause, an
@@ -549,16 +570,19 @@ extension PlaybackCoordinator {
         watchdog = Task { @MainActor [weak self] in
             var waited = 0.0
             var totalWaited = 0.0
-            var last: (bytes: Int, bufferedUntil: Double) = self?.downloadProgressSample(i) ?? (bytes: 0, bufferedUntil: 0)
+            var last = self?.downloadProgressSample(i) ?? (bytes: 0, bufferedUntil: 0, lastByteAge: nil, targetReceived: nil)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard let self, !Task.isCancelled, self.activation == token, !self.hasFirstFrame else { return }
                 guard self.wantsPlayback, !self.interrupted, !self.backgrounded else { continue }
                 let sample = self.downloadProgressSample(i)
-                if sample.bytes > last.bytes || sample.bufferedUntil > last.bufferedUntil + 0.5 {
+                // Byte progress on any path (tail-resume included) renews.
+                if (sample.lastByteAge.map { $0 < 2 } ?? false)
+                    || sample.bytes > last.bytes || sample.bufferedUntil > last.bufferedUntil + 0.5 {
                     waited = 0
                 }
-                last = (bytes: max(last.bytes, sample.bytes), bufferedUntil: max(last.bufferedUntil, sample.bufferedUntil))
+                last = (bytes: max(last.bytes, sample.bytes), bufferedUntil: max(last.bufferedUntil, sample.bufferedUntil),
+                        lastByteAge: sample.lastByteAge, targetReceived: sample.targetReceived)
                 waited += 0.5
                 totalWaited += 0.5
                 guard waited >= patience || totalWaited >= 120 else { continue }
@@ -580,7 +604,7 @@ extension PlaybackCoordinator {
         seekWatchdog = Task { @MainActor [weak self] in
             var waited = 0.0
             var totalWaited = 0.0
-            var last: (bytes: Int, bufferedUntil: Double) = self?.downloadProgressSample(i) ?? (bytes: 0, bufferedUntil: 0)
+            var last = self?.downloadProgressSample(i) ?? (bytes: 0, bufferedUntil: 0, lastByteAge: nil, targetReceived: nil)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard let self, !Task.isCancelled, self.activation == token else { return }
@@ -590,10 +614,13 @@ extension PlaybackCoordinator {
                 }
                 guard self.wantsPlayback, !self.interrupted, !self.backgrounded else { continue }
                 let sample = self.downloadProgressSample(i)
-                if sample.bytes > last.bytes || sample.bufferedUntil > last.bufferedUntil + 0.5 {
+                // Byte progress on any path (tail-resume included) renews.
+                if (sample.lastByteAge.map { $0 < 2 } ?? false)
+                    || sample.bytes > last.bytes || sample.bufferedUntil > last.bufferedUntil + 0.5 {
                     waited = 0
                 }
-                last = (bytes: max(last.bytes, sample.bytes), bufferedUntil: max(last.bufferedUntil, sample.bufferedUntil))
+                last = (bytes: max(last.bytes, sample.bytes), bufferedUntil: max(last.bufferedUntil, sample.bufferedUntil),
+                        lastByteAge: sample.lastByteAge, targetReceived: sample.targetReceived)
                 waited += 0.5
                 totalWaited += 0.5
                 if waited >= patience || totalWaited >= 120 {
@@ -660,8 +687,7 @@ extension PlaybackCoordinator {
         let resumeAt = seekHold?.target ?? at
         earlyEnd = (i, resumeAt)
         if current == i, openedIndex == i {
-            if heldFrame?.index != i, let img = Self.snapshot(engine.surface) { heldFrame = (img, i) }
-            recoveringIndex = i
+            if heldFrame?.index != i { freezeFrame(for: i) } else { recoveringIndex = i }
         }
         attempts[i, default: Attempts()].failures += 1
         if attempts[i, default: Attempts()].failures > Self.maxFailures {
@@ -877,6 +903,7 @@ extension PlaybackCoordinator {
 
     func switchEngine(to next: PlayerEngine) {
         if next !== engine {
+            (next as? FrozenFrameProviding)?.clearFrozenFrameCache()
             engine.onFailed = nil; engine.onEnded = nil
             engine.onSeamlessAdvance = nil
             engine.onPlaybackRequested = nil
@@ -909,8 +936,7 @@ extension PlaybackCoordinator {
         // last frame so the reopen shows it + buffering, never the black
         // episode-load screen (正在载入分集).
         if !isLive, current == i, openedIndex == i {
-            if heldFrame?.index != i, let img = Self.snapshot(engine.surface) { heldFrame = (img, i) }
-            recoveringIndex = i
+            if heldFrame?.index != i { freezeFrame(for: i) } else { recoveringIndex = i }
         }
         readyIndex = nil
         hasFirstFrame = false
@@ -940,6 +966,15 @@ extension PlaybackCoordinator {
             if connError || staleLocalHLS {
                 if case .direct(let u) = src, LocalHLSProxy.token(of: u.absoluteString) != nil {
                     _ = LocalHLSProxy.shared.ensureListening()
+                    // Heal + same-token reopen first (1.0.45): only a truly
+                    // stale route (dead port/token) is rebuilt, deleting cache.
+                    if !staleLocalHLS, LocalHLSProxy.shared.isLiveProxyURL(u) {
+                        attempts[i]?.engines = []
+                        let pos = failureResumePosition(i)
+                        if !isLive, pos > 0.05 { carryPosition = (i, pos) }
+                        activate(i)
+                        return
+                    }
                     if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
                     prepared[i] = nil
                     attempts[i]?.engines = []
@@ -976,10 +1011,32 @@ extension PlaybackCoordinator {
             activate(i)
             return
         }
-        // Stalled path may refresh too (1.0.42): a stall on an expired token looks
-        // exactly like a slow CDN until the address is re-resolved. Forced refresh is
-        // bounded per position, so this cannot loop.
-        if !decoderFailed, refreshAddress(i, force: stalled) { return }
+        // Stall recovery (1.0.45): same-token reopen first — prepared source,
+        // proxy route, segment cache and retained partials all survive.
+        // Address refresh (which deletes the cache) only for auth failure
+        // (handled above) or zero target bytes; after the same-token budget
+        // a stall falls through to bypass/stream/line instead of refreshing.
+        if stalled, !decoderFailed, !isLive {
+            let pos = failureResumePosition(i)
+            let bucket = AddressRefreshPolicy.positionBucket(pos)
+            let reopens = attempts[i]?.sameTokenReopens[bucket] ?? 0
+            let targetBytes = downloadProgressSample(i).targetReceived
+            switch StallRecoveryPolicy.decide(stalled: true, deadToken: false,
+                                              targetBytes: targetBytes,
+                                              sameTokenReopensAtPosition: reopens) {
+            case .sameTokenReopen:
+                attempts[i, default: Attempts()].sameTokenReopens[bucket] = reopens + 1
+                attempts[i]?.engines = []
+                if pos > 0.05 { carryPosition = (i, pos) }
+                stvDiag("stall same-token reopen bucket=\(bucket) attempt=\(reopens + 1) targetBytes=\(targetBytes ?? -1)")
+                activate(i)
+                return
+            case .refreshAddress:
+                if refreshAddress(i, force: true) { return }
+            case .fallThrough:
+                break
+            }
+        } else if !decoderFailed, refreshAddress(i, force: false) { return }
         // a dynamic source that is silent or gone is so without the proxy as well
         let hopeless = series.source.isDynamic && (stalled || sourceDead && hasAlternative(i, src: src))
         if !decoderFailed, !hopeless, Self.canBypassProxy(src, stream: chosen[i]), !bypassProxy.contains(i) {
@@ -1094,26 +1151,6 @@ extension PlaybackCoordinator {
         let pos = max(time, (earlyEnd?.index == i ? earlyEnd!.at : 0), startPosition)
         if !isLive, pos > 0.05 { carryPosition = (i, pos) }
         activate(i)
-    }
-
-    /// What the video surface shows right now (Metal / sample-buffer layers included).
-    static func snapshot(_ v: UIView) -> UIImage? {
-        guard v.bounds.width > 0, v.bounds.height > 0, v.window != nil else { return nil }
-        let f = UIGraphicsImageRendererFormat.preferred(); f.opaque = true
-        let img = UIGraphicsImageRenderer(bounds: v.bounds, format: f).image { _ in
-            _ = v.drawHierarchy(in: v.bounds, afterScreenUpdates: false)
-        }
-        // A stalled AVPlayerLayer snapshots as pure black; treat that as no
-        // frame so the view falls back to the poster instead of black.
-        guard let cg = img.cgImage else { return nil }
-        var px: [UInt8] = [0, 0, 0, 0]
-        let cs = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8,
-                                  bytesPerRow: 4, space: cs,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return img }
-        ctx.interpolationQuality = .low
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-        return (Int(px[0]) + Int(px[1]) + Int(px[2])) > 12 ? img : nil
     }
 
     /// Scrub thumbnails come from a separate AVURLAsset (any core): files and progressive MP4s only.

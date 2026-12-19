@@ -1,11 +1,12 @@
 import AVFoundation
+import CoreImage
 import AVKit
 import MediaPlayer
 import UIKit
 
 /// The system player: every source shape (incl. the resource-loader AES path and CENC files), the
 /// fallback when AetherEngine cannot open an episode.
-@MainActor final class AVPlayerEngine: PlayerEngine {
+@MainActor final class AVPlayerEngine: PlayerEngine, FrozenFrameProviding {
     let kind = PlayerEngineKind.avplayer
     var onFailed: ((Error?) -> Void)?
     var onEnded: (() -> Void)?
@@ -23,7 +24,9 @@ import UIKit
         p.actionAtItemEnd = .pause
         p.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         // Never start early into a stutter; keep filling the forward buffer while paused/stalled.
-        p.automaticallyWaitsToMinimizeStalling = true
+        // 1.0.45: start on first decodable data; the stall-minimising wait
+        // kept the cover up over frames already decoded.
+        p.automaticallyWaitsToMinimizeStalling = false
         return p
     }()
     /// Live channels keep AVPlayer's default low-latency buffering; VOD buffers ahead (#110).
@@ -54,6 +57,12 @@ import UIKit
     private(set) var subtitleTracks: [MediaTrack] = []
     private(set) var selectedAudio: Int?
     private(set) var selectedSubtitle: Int?
+    /// Decoded-frame output for the frozen-frame cache (1.0.45).
+    private var videoOutput: AVPlayerItemVideoOutput?
+    private weak var videoOutputItem: AVPlayerItem?
+    private(set) var latestFrozenFrame: UIImage?
+    private var lastFrozenCaptureAt = Date.distantPast
+    private let frozenCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
     init() {
         view.backgroundColor = .black
@@ -97,11 +106,11 @@ import UIKit
         } else if prefersLowLatency {
             item.preferredForwardBufferDuration = 0
         } else {
-            // Start low (1.0.42): 12 s of forward buffer plus
-            // automaticallyWaitsToMinimizeStalling raised the first-frame bar after
-            // every seek/resume on a slow CDN. Restored to 12 s once playing
-            // (`restoreForwardBufferWhenPlaying`), where it guards against jitter.
-            item.preferredForwardBufferDuration = 2
+            // Start low (1.0.42, 1 s in 1.0.45): a large forward buffer
+            // raised the first-frame bar after every seek/resume on a slow
+            // CDN. Restored to 12 s only after playback has actually
+            // advanced (`restoreForwardBufferWhenPlaying`).
+            item.preferredForwardBufferDuration = 1
         }
         let itemURL: URL? = {
             switch src {
@@ -118,6 +127,7 @@ import UIKit
     }
 
     private func attachItemObservers(_ item: AVPlayerItem, gen: Int) {
+        attachVideoOutput(to: item)
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self, self.generation == gen, item.status == .failed else { return }
@@ -167,6 +177,7 @@ import UIKit
         queuedItem = nil
         queuedIndex = nil
         queuedStatusObservation = nil
+        latestFrozenFrame = nil
         player.actionAtItemEnd = .pause
         generation += 1
         let gen = generation
@@ -338,6 +349,50 @@ import UIKit
         return Float(rate)
     }
 
+    // MARK: Frozen frame (1.0.45)
+
+    private func attachVideoOutput(to item: AVPlayerItem) {
+        guard expectsVideo else { return }
+        if videoOutputItem === item, videoOutput != nil { return }
+        if let old = videoOutput, let oldItem = videoOutputItem { oldItem.remove(old) }
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        ])
+        item.add(output)
+        videoOutput = output
+        videoOutputItem = item
+    }
+
+    func refreshFrozenFrameCache() {
+        guard Date().timeIntervalSince(lastFrozenCaptureAt) >= 1 else { return }
+        _ = captureFrozenFrameNow()
+    }
+
+    @discardableResult
+    func captureFrozenFrameNow() -> UIImage? {
+        guard expectsVideo, let output = videoOutput,
+              let item = player.currentItem, item === videoOutputItem,
+              item.status == .readyToPlay, item.presentationSize.width > 0 else {
+            return latestFrozenFrame
+        }
+        let hostTime = CACurrentMediaTime()
+        let itemTime = output.itemTime(forHostTime: hostTime)
+        guard itemTime.isNumeric,
+              output.hasNewPixelBuffer(forItemTime: itemTime),
+              let buffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) else {
+            return latestFrozenFrame
+        }
+        lastFrozenCaptureAt = Date()
+        let ci = CIImage(cvPixelBuffer: buffer)
+        guard let cg = frozenCIContext.createCGImage(ci, from: ci.extent) else { return latestFrozenFrame }
+        let image = FrozenFrameImage.downsampled(UIImage(cgImage: cg))
+        guard !FrozenFrameImage.isNearBlack(image) else { return latestFrozenFrame }
+        latestFrozenFrame = image
+        return image
+    }
+
+    func clearFrozenFrameCache() { latestFrozenFrame = nil }
+
     func play(rate: Double) {
         let r = safeAVRate(rate)
         transport.expectPaused(false)
@@ -356,10 +411,12 @@ import UIKit
     private func restoreForwardBufferWhenPlaying(gen: Int) {
         guard !prefersLowLatency else { return }
         Task { @MainActor [weak self] in
-            for _ in 0..<120 {
+            for _ in 0..<240 {
                 guard let self, self.generation == gen, let item = self.player.currentItem else { return }
                 if item.preferredForwardBufferDuration >= 12 { return }
-                if self.hasRenderedFrame || self.currentTime > self.loadedStart + 0.5 {
+                // Delayed (1.0.45): raising to 12 s at first frame made
+                // AVPlayer re-buffer right after reveal on a slow CDN.
+                if self.hasRenderedFrame, self.currentTime > self.loadedStart + 3 {
                     item.preferredForwardBufferDuration = 12
                     return
                 }
@@ -389,6 +446,7 @@ import UIKit
 
     func seek(to seconds: Double) async {
         guard let item = player.currentItem, item.status != .failed else { return }
+        _ = captureFrozenFrameNow()
         let gen = generation
         seekSerial += 1
         let serial = seekSerial
@@ -398,7 +456,7 @@ import UIKit
         // Lower the forward-buffer bar until the seek target renders, then restore
         // 12 s (1.0.42); awaitingFirstPlay makes the coordinator's next play() use
         // playImmediately instead of the stall-minimising wait.
-        if !prefersLowLatency { item.preferredForwardBufferDuration = 2 }
+        if !prefersLowLatency { item.preferredForwardBufferDuration = 1 }
         awaitingFirstPlay = true
         loadedStart = max(0, seconds)
         let wasPlaying = player.timeControlStatus != .paused
@@ -477,7 +535,8 @@ import UIKit
     var presentationSize: CGSize { player.currentItem?.presentationSize ?? .zero }
     var hasRenderedFrame: Bool {
         guard let item = player.currentItem, item.status == .readyToPlay else { return false }
-        guard player.timeControlStatus == .playing else { return false }
+        // No timeControlStatus == .playing requirement (1.0.45): a paused /
+        // waiting player with a decoded frame on screen has rendered.
         if expectsVideo, item.presentationSize.width <= 0 { return false }
         if requiresVisibleVideoFrame {
             return view.playerLayer.isReadyForDisplay && item.presentationSize.width > 0

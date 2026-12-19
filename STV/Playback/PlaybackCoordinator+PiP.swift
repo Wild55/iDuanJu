@@ -171,40 +171,25 @@ extension PlaybackCoordinator {
 
     func didBecomeActive() {
         clockAnchor = nil
+        // Heal the loopback listener and resume in place (1.0.45). The old
+        // path fully reopened the episode after >30 s background OR whenever
+        // waitingForMedia was set — that alone turned every foreground
+        // return into a tens-of-seconds rebuffer. Now: no activate() here
+        // for either core. A user-paused AVPlayer is never reopened or
+        // played; MPV recovers through its own foreground restoration
+        // (vid restore + keyframe seek in the engine). If the connection
+        // really died, the mid-stall/seek watchdog (byte-renewed) is the
+        // fallback and reopens on the same token first.
         LocalHLSProxy.shared.ensureListeningAsync()
         let shouldResumeFromBackground = pausedByBackground
         pausedByBackground = false
         guard backgrounded else { return }
         backgrounded = false
-        let bgSeconds = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         backgroundedAt = nil
         midStallSeconds = 0
+        midStallTotalSeconds = 0
         midStallSample = nil
-        // Prefetch must resume with playback intent regardless of engine
-        // pause state (background-audio branch left it paused forever).
         if wantsPlayback { setPrefetchPaused(false) }
-        // Long background / was buffering: loopback connections are dead.
-        // Heal the listener off-main, then reopen the same episode at the
-        // carried position instead of trusting the suspended demuxer.
-        if !pipActive, !isLive, let i = readyIndex ?? current, openedIndex == i,
-           errors[i] == nil, bgSeconds > 30 || waitingForMedia {
-            let pos = max(time, startPosition)
-            if pos > 0.05 { carryPosition = (i, pos) }
-            if shouldResumeFromBackground, !interrupted {
-                wantsPlayback = true
-                transportPaused = false
-            }
-            let token = activation
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                _ = LocalHLSProxy.shared.ensureListening()
-                Task { @MainActor [weak self] in
-                    guard let self, self.activation == token, !self.backgrounded,
-                          self.current == i else { return }
-                    self.activate(i)
-                }
-            }
-            return
-        }
         audioSessionActive = false
         continuePiP = false
         if !pipActive {
@@ -226,11 +211,7 @@ extension PlaybackCoordinator {
         if !pipActive, !restoringPiP, readyIndex != nil, !engine.isVideoSurfaceHealthy {
             engine.recoverVideoSurface()
         }
-        // Keep `restoringPiP` intact if `willEnterForeground` / `restoreUserInterface` already started
-        // stopping PiP; `pictureInPictureControllerDidStopPictureInPicture` will consume and clear it.
         resumeIfRequested()
-        // Engine foreground restoration may itself be asynchronous. Reconcile once afterwards,
-        // re-reading intent so a pause pressed in the meantime always wins.
         let token = activation
         Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
