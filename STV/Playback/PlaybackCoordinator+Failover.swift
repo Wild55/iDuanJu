@@ -4,6 +4,21 @@ import MediaPlayer
 import Combine
 import UIKit
 
+/// Fresh-address refresh policy (1.0.42): a dead segment token (401/403/404) or a stall
+/// may re-resolve the address (plugin play() again) at the same position at most twice;
+/// the ordinary path still requires the address to actually be old.
+enum AddressRefreshPolicy {
+    static let maxRefreshesPerPosition = 2
+    static func positionBucket(_ seconds: Double) -> Int { Int(max(0, seconds) / 10) }
+    static func shouldRefresh(force: Bool, refreshesAtPosition: Int,
+                              addressAge: TimeInterval?, openedBeforeResolve: Bool) -> Bool {
+        guard refreshesAtPosition < maxRefreshesPerPosition else { return false }
+        if force { return true }
+        guard let addressAge else { return false }
+        return openedBeforeResolve || addressAge > 60
+    }
+}
+
 @MainActor
 extension PlaybackCoordinator {
     // MARK: Rate
@@ -177,6 +192,7 @@ extension PlaybackCoordinator {
         seekTaskID = nil
         pendingSeekTarget = nil
         watchdog?.cancel()
+        seekWatchdog?.cancel()
         let nextSrc = queuedNextSource ?? prepared[nextIndex]
         let nextContainer = queuedNextContainer
         queuedNextIndex = nil
@@ -330,6 +346,7 @@ extension PlaybackCoordinator {
         seekTaskID = nil
         pendingSeekTarget = nil
         watchdog?.cancel()
+        seekWatchdog?.cancel()
         hasFirstFrame = false
         waitingForMedia = wantsPlayback
         steady = 0
@@ -502,20 +519,71 @@ extension PlaybackCoordinator {
     /// Seconds to the first frame. Short for dynamic short-drama/TVBox sources; long-video overseas CDNs get 15 s.
     var patience: Double { isLive ? 6 : (series.source.isLongVideo ? 15 : (series.source.isDynamic ? 8 : 15)) }
 
-    /// No frame after a while: move on instead of leaving a spinner. A user pause, an interruption or background time never
-    /// counts as a stall.
+    /// Download-progress sample for watchdog renewal: prefetcher bytes plus the
+    /// engine's buffered-until. Either growing means the stream is alive.
+    func downloadProgressSample(_ i: Int) -> (bytes: Int, bufferedUntil: Double) {
+        let bytes = prefetchTokens[i].flatMap { LocalHLSProxy.shared.downloadProgress($0) } ?? 0
+        return (bytes, engine.bufferedUntil)
+    }
+
+    /// No frame after a while: move on instead of leaving a spinner. A user pause, an
+    /// interruption or background time never counts as a stall, and neither does a
+    /// download that is still making progress — the watchdog renews while bytes keep
+    /// arriving and only fails over on a genuine no-progress window (1.0.42).
     func armWatchdog(_ i: Int, src: Source, token: UUID) {
         watchdog?.cancel()
         let patience = startPosition > 0.05 ? max(patience, 30) : patience
         watchdog = Task { @MainActor [weak self] in
             var waited = 0.0
+            var totalWaited = 0.0
+            var last = self?.downloadProgressSample(i) ?? (0, 0)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard let self, !Task.isCancelled, self.activation == token, !self.hasFirstFrame else { return }
                 guard self.wantsPlayback, !self.interrupted, !self.backgrounded else { continue }
+                let sample = self.downloadProgressSample(i)
+                if sample.bytes > last.bytes || sample.bufferedUntil > last.bufferedUntil + 0.5 {
+                    waited = 0
+                }
+                last = (max(last.bytes, sample.bytes), max(last.bufferedUntil, sample.bufferedUntil))
                 waited += 0.5
-                guard waited >= patience else { continue }
-                if waited >= 30 || self.hasAlternative(i, src: src) {
+                totalWaited += 0.5
+                guard waited >= patience || totalWaited >= 120 else { continue }
+                if waited >= 30 || totalWaited >= 120 || self.hasAlternative(i, src: src) {
+                    self.playbackFailed(i, src: src, container: self.openedContainer, engine: self.engine.kind, error: URLError(.timedOut), stalled: true)
+                    return
+                }
+            }
+        }
+    }
+
+    /// Seek watchdog (1.0.42): armed on every seek, not just on load. While download
+    /// bytes / buffered range keep growing toward the target it renews and never
+    /// interrupts; only a full no-progress window at the target fails over (stalled
+    /// path, which may now refresh a dead address first).
+    func armSeekWatchdog(_ i: Int, src: Source, target: Double, token: UUID) {
+        seekWatchdog?.cancel()
+        let patience = max(patience, 15)
+        seekWatchdog = Task { @MainActor [weak self] in
+            var waited = 0.0
+            var totalWaited = 0.0
+            var last = self?.downloadProgressSample(i) ?? (0, 0)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, !Task.isCancelled, self.activation == token else { return }
+                // Arrived and playing: done. A newer seek re-arms with its own target.
+                if abs(self.engine.currentTime - target) < 1.5, !self.engine.isWaiting, !self.engine.isSeeking {
+                    return
+                }
+                guard self.wantsPlayback, !self.interrupted, !self.backgrounded else { continue }
+                let sample = self.downloadProgressSample(i)
+                if sample.bytes > last.bytes || sample.bufferedUntil > last.bufferedUntil + 0.5 {
+                    waited = 0
+                }
+                last = (max(last.bytes, sample.bytes), max(last.bufferedUntil, sample.bufferedUntil))
+                waited += 0.5
+                totalWaited += 0.5
+                if waited >= patience || totalWaited >= 120 {
                     self.playbackFailed(i, src: src, container: self.openedContainer, engine: self.engine.kind, error: URLError(.timedOut), stalled: true)
                     return
                 }
@@ -530,11 +598,25 @@ extension PlaybackCoordinator {
         return nextStream(i) != nil || nextLine(i) != nil || !series.source.isDynamic && Self.canBypassProxy(src, stream: chosen[i]) && !bypassProxy.contains(i)
     }
 
-    /// The address is older than this opening (prepared ahead, another 画质) or than a minute: it may simply have expired, and a
-    /// fresh one is worth a try before anything else is given up.
-    func refreshAddress(_ i: Int) -> Bool {
-        guard series.source.isDynamic, sourceResolver == nil, replay == nil, let at = resolvedAt[i],
-              at < openedAt || Date().timeIntervalSince(at) > 60 else { return false }
+    /// Re-resolve the address (plugin play() again → fresh token) and reopen at the
+    /// same position. Ordinary path: the address is older than this opening or than a
+    /// minute, so it may simply have expired. Forced path (1.0.42): a segment
+    /// 401/403/404 proved the baked-in token dead, or playback stalled on it — age no
+    /// longer matters, but the same position may refresh at most twice so a genuinely
+    /// dead source still falls through to stream/line switching.
+    func refreshAddress(_ i: Int, force: Bool = false) -> Bool {
+        guard sourceResolver == nil, replay == nil else { return false }
+        if !force { guard series.source.isDynamic else { return false } }
+        let pos = failureResumePosition(i)
+        let bucket = AddressRefreshPolicy.positionBucket(pos)
+        let refreshes = attempts[i]?.addressRefreshes[bucket] ?? 0
+        let at = resolvedAt[i]
+        guard AddressRefreshPolicy.shouldRefresh(
+            force: force, refreshesAtPosition: refreshes,
+            addressAge: at.map { Date().timeIntervalSince($0) },
+            openedBeforeResolve: at.map { $0 < openedAt } ?? false) else { return false }
+        attempts[i, default: Attempts()].addressRefreshes[bucket] = refreshes + 1
+        if !isLive, pos > 0.05 { carryPosition = (i, pos) }
         dropAddress(i)
         attempts[i]?.engines = []
         activate(i)
@@ -807,6 +889,7 @@ extension PlaybackCoordinator {
         hasFirstFrame = false
         waitingForMedia = false
         watchdog?.cancel()
+        seekWatchdog?.cancel()
         var a = attempts[i] ?? Attempts()
         a.engines.insert(kind)
         a.failures += 1
@@ -842,6 +925,14 @@ extension PlaybackCoordinator {
         }
         let preferred = PlayerEngineSettings.preferred
         let locked = PlayerEngineSettings.isLocked(preferred)
+        // Dead baked-in token: the proxy recorded an upstream segment 401/403/404, or
+        // the player error itself says so (loopback included — the old `!loopback`
+        // exclusion meant a proxied dead token never refreshed). Another core would
+        // ask the same dead URL, so re-resolve first, position kept, twice per spot.
+        let authFailure = prefetchTokens[i].flatMap { LocalHLSProxy.shared.segmentAuthFailure($0) }
+        let deadToken = Self.sourceIsDead(error)
+            || authFailure.map { Date().timeIntervalSince($0.at) < 180 } == true
+        if deadToken, !isLive, refreshAddress(i, force: true) { return }
         let sourceDead = !loopback && Self.sourceIsDead(error)
         let decoderFailed = !sourceDead && Self.isDecoderFailure(error)
         let avStalledBeforeFirstFrame = stalled && kind == .avplayer && !hadFirstFrame
@@ -858,7 +949,10 @@ extension PlaybackCoordinator {
             activate(i)
             return
         }
-        if !stalled && !decoderFailed, refreshAddress(i) { return }
+        // Stalled path may refresh too (1.0.42): a stall on an expired token looks
+        // exactly like a slow CDN until the address is re-resolved. Forced refresh is
+        // bounded per position, so this cannot loop.
+        if !decoderFailed, refreshAddress(i, force: stalled) { return }
         // a dynamic source that is silent or gone is so without the proxy as well
         let hopeless = series.source.isDynamic && (stalled || sourceDead && hasAlternative(i, src: src))
         if !decoderFailed, !hopeless, Self.canBypassProxy(src, stream: chosen[i]), !bypassProxy.contains(i) {

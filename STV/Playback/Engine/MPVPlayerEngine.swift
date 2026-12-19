@@ -360,7 +360,10 @@ final class MPVMetalView: UIView {
         setOpt("cache-pause-wait", "1.5")
         setOpt("demuxer-readahead-secs", "30")
         setOpt("hls-bitrate", "max")
-        setOpt("network-timeout", "10")
+        // 30 s: the loopback relay may spend up to its 20 s head deadline retrying a
+        // segment head with zero bytes reaching MPV; the old 10 s timeout made MPV
+        // reconnect the same segment mid-retry and loop (1.0.42).
+        setOpt("network-timeout", "30")
         setOpt("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3")
         #if DEBUG
         setOpt("terminal", "no")

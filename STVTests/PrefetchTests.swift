@@ -288,6 +288,157 @@ final class PrefetchTests: XCTestCase {
         pf1.stop(); pf2.stop(); gate1.release(100); gate2.release(100)
     }
 
+    // MARK: 1.0.42 decisive seek fixes
+
+    /// A: gate held while a relay is active even with no progress (head retry 5 s + 8 s
+    /// outlasts the old 9 s window); released only with no relay + no progress, or 120 s cap.
+    func testUrgentGatePolicyHoldsDuringActiveRelay() {
+        XCTAssertFalse(UrgentGatePolicy.shouldRelease(
+            elapsedSinceBegin: 13, elapsedSinceProgress: 13, noProgressWindow: 9, hasActiveRelay: true),
+            "bulk released mid head-retry")
+        XCTAssertTrue(UrgentGatePolicy.shouldRelease(
+            elapsedSinceBegin: 13, elapsedSinceProgress: 9, noProgressWindow: 9, hasActiveRelay: false))
+        XCTAssertFalse(UrgentGatePolicy.shouldRelease(
+            elapsedSinceBegin: 13, elapsedSinceProgress: 3, noProgressWindow: 9, hasActiveRelay: false))
+        XCTAssertTrue(UrgentGatePolicy.shouldRelease(
+            elapsedSinceBegin: 120, elapsedSinceProgress: 0, noProgressWindow: 9, hasActiveRelay: true),
+            "hard cap must still release")
+    }
+
+    /// A: a same-key retry renews the no-progress window instead of inheriting the
+    /// original begin time.
+    func testUrgentRetrySameKeyRenewsWindow() async {
+        let gate = FetchGate()
+        let pf = gatedPrefetcher(gate, exclusive: 0.4)
+        let u = units(10)
+        pf.setUnits(u)
+        await waitUntil { gate.started.count == 2 }
+        _ = pf.follow(u[5], urgent: true)
+        gate.release(2)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        _ = pf.follow(u[5], urgent: true)   // head retry, same key
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertTrue(pf.urgentActive, "same-key retry did not renew the urgent window")
+        await waitUntil(3) { !pf.urgentActive }
+        XCTAssertFalse(pf.urgentActive, "gate never released with no active relay")
+        pf.stop(); gate.release(100)
+    }
+
+    /// B: a seek jump cancels bulk inside the old [s, s+2) window too, and stale
+    /// finishes do not restart it while the gate is held.
+    func testSeekJumpCancelsWindowBulk() async {
+        let gate = FetchGate()
+        let pf = gatedPrefetcher(gate)
+        pf.setUnits(units(20))
+        await waitUntil { gate.started.count == 2 }
+        XCTAssertEqual(gate.started, ["k0", "k1"])
+        pf.setPosition(36)                  // jump to unit 6
+        XCTAssertTrue(pf.urgentActive)
+        XCTAssertEqual(pf.urgentTargetKey, "k6")
+        XCTAssertEqual(pf.inFlightCount, 0, "window bulk survived the seek jump")
+        gate.release(2)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(gate.started.count, 2, "bulk restarted during urgent-exclusive")
+        pf.endUrgentExclusive(for: "k6")    // not completed: plain release, pump at new start
+        await waitUntil { gate.started.count == 4 }
+        XCTAssertEqual(Array(gate.started.suffix(2)), ["k6", "k7"])
+        pf.stop(); gate.release(100)
+    }
+
+    /// C: first byte opens the +1/+2 chain without releasing the gate; completing the
+    /// target hands the gate to the next segment, and it only releases once the buffer
+    /// is two segments ahead.
+    func testUrgentChainAndGateHandover() async {
+        let gate = FetchGate()
+        let pf = gatedPrefetcher(gate)
+        let u = units(20)
+        pf.setUnits(u)
+        await waitUntil { gate.started.count == 2 }
+        _ = pf.follow(u[5], urgent: true)
+        gate.release(2)
+        pf.noteUrgentFirstByte(for: "k5")
+        XCTAssertEqual(pf.urgentChainKeySet, ["k6", "k7"])
+        XCTAssertTrue(pf.urgentActive, "first byte released the gate to bulk")
+        pf.stop(); gate.release(100)
+    }
+
+    func testGateHandoverUntilBufferAhead() async {
+        let gate = FetchGate()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pf-\(UUID().uuidString)")
+        let store = PrefetchStore(root: dir)
+        let pf = Prefetcher(token: "t", budget: 100_000_000, headers: [:], store: store,
+                            urgentExclusiveSeconds: 30) { unit, _ in
+            await gate.wait(key: unit.key)
+            return Data(count: 1000)
+        }
+        let u = units(20)
+        pf.setUnits(u)
+        await waitUntil { gate.started.count == 2 }
+        _ = pf.follow(u[5], urgent: true)
+        gate.release(2)
+        store.put("t", "k5", Data(count: 1000)); _ = pf.cached("k5")
+        pf.endUrgentExclusive(for: "k5")
+        XCTAssertTrue(pf.urgentActive, "gate released instead of handing over")
+        XCTAssertEqual(pf.urgentTargetKey, "k6")
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(gate.started.count, 2, "bulk pump restarted during handover")
+        // Buffer two ahead of k6 (k7+k8 cached): completing k6 releases the gate.
+        for k in ["k6", "k7", "k8"] { store.put("t", k, Data(count: 1000)); _ = pf.cached(k) }
+        pf.endUrgentExclusive(for: "k6")
+        XCTAssertFalse(pf.urgentActive, "gate held after buffer ran ahead")
+        pf.stop(); gate.release(100)
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    /// D: trickle = below segment bitrate for the whole window; near-complete and
+    /// short windows are exempt; fallback floor only for large segments.
+    func testRelayPacingTrickle() {
+        // 6 s segment of 6 MB needs 1 MB/s; 3 MB in 6 s is a trickle.
+        let required = RelayPacing.requiredBytesPerSecond(segmentBytes: 6_000_000, segmentDuration: 6)
+        XCTAssertEqual(required, 1_000_000)
+        XCTAssertTrue(RelayPacing.isTrickle(received: 3_000_000, expected: 6_000_000,
+                                            elapsed: 6, requiredBytesPerSecond: required))
+        XCTAssertFalse(RelayPacing.isTrickle(received: 6_000_000, expected: 6_000_000,
+                                             elapsed: 6, requiredBytesPerSecond: required))
+        XCTAssertFalse(RelayPacing.isTrickle(received: 100_000, expected: 6_000_000,
+                                             elapsed: 3, requiredBytesPerSecond: required),
+                       "window not yet sustained")
+        XCTAssertFalse(RelayPacing.isTrickle(received: 5_500_000, expected: 6_000_000,
+                                             elapsed: 30, requiredBytesPerSecond: required),
+                       "nearly complete must not restart")
+        XCTAssertEqual(RelayPacing.requiredBytesPerSecond(bandwidthBitsPerSecond: 8_000_000,
+                                                          segmentBytes: 0, segmentDuration: 0), 1_000_000)
+        XCTAssertEqual(RelayPacing.requiredBytesPerSecond(segmentBytes: 4_000_000, segmentDuration: 0),
+                       RelayPacing.fallbackBytesPerSecond)
+        XCTAssertNil(RelayPacing.requiredBytesPerSecond(segmentBytes: 48_000, segmentDuration: 0),
+                     "small audio segment exempt from fallback floor")
+        XCTAssertEqual(RelayPacing.headDeadlineSeconds, 20)
+    }
+
+    /// E: dead-token codes and the per-position refresh budget.
+    func testSegmentAuthFailureAndRefreshPolicy() {
+        XCTAssertTrue(SegmentAuthFailure.isAuthCode(401))
+        XCTAssertTrue(SegmentAuthFailure.isAuthCode(403))
+        XCTAssertTrue(SegmentAuthFailure.isAuthCode(404))
+        XCTAssertFalse(SegmentAuthFailure.isAuthCode(500))
+        XCTAssertFalse(SegmentAuthFailure.isAuthCode(200))
+        // Forced (dead token / stalled): refresh regardless of address age, twice per spot.
+        XCTAssertTrue(AddressRefreshPolicy.shouldRefresh(
+            force: true, refreshesAtPosition: 0, addressAge: 1, openedBeforeResolve: false))
+        XCTAssertTrue(AddressRefreshPolicy.shouldRefresh(
+            force: true, refreshesAtPosition: 1, addressAge: 1, openedBeforeResolve: false))
+        XCTAssertFalse(AddressRefreshPolicy.shouldRefresh(
+            force: true, refreshesAtPosition: 2, addressAge: 999, openedBeforeResolve: true),
+            "same position must not refresh forever")
+        // Ordinary path still needs an old address.
+        XCTAssertFalse(AddressRefreshPolicy.shouldRefresh(
+            force: false, refreshesAtPosition: 0, addressAge: 10, openedBeforeResolve: false))
+        XCTAssertTrue(AddressRefreshPolicy.shouldRefresh(
+            force: false, refreshesAtPosition: 0, addressAge: 61, openedBeforeResolve: false))
+        XCTAssertEqual(AddressRefreshPolicy.positionBucket(95), 9)
+        XCTAssertEqual(AddressRefreshPolicy.positionBucket(101), 10)
+    }
+
     func testContentRangeStartParsing() {
         XCTAssertEqual(LocalHLSProxy.contentRangeStart("bytes 100-199/1000"), 100)
         XCTAssertEqual(LocalHLSProxy.contentRangeStart("bytes 0-99/*"), 0)

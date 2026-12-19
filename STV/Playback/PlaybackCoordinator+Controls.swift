@@ -158,6 +158,11 @@ extension PlaybackCoordinator {
         clock.update { $0.time = target }
         seekHold = (target, now + 3.0, now + 10.0)
         clockAnchor = (target, now, engine.currentTime)
+        // Re-arm the stall watchdog for this seek (it previously only armed on load):
+        // renews while download bytes keep arriving, fails over only on no progress.
+        if let i = readyIndex ?? current, let src = openedSource ?? prepared[i] {
+            armSeekWatchdog(i, src: src, target: target, token: activation)
+        }
         enqueueSeek(to: target)
         updatePrefetch(at: target, force: true)
     }

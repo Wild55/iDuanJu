@@ -222,6 +222,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         var switches = 0
         /// Every failure counts, so a source that plays a frame and dies again cannot loop between cores forever.
         var failures = 0
+        /// Fresh-address refreshes per position bucket (10 s): a dead token gets a
+        /// re-resolve, but the same spot may not loop refreshing forever (1.0.42).
+        var addressRefreshes: [Int: Int] = [:]
     }
     static let maxFailures = 6
     var attempts: [Int: Attempts] = [:]
@@ -231,6 +234,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var openedSource: Source?
     var openedContainer: MediaContainer = .unknown
     var watchdog: Task<Void, Never>?
+    /// Seek watchdog: re-armed on every seek, renews while bytes keep arriving.
+    var seekWatchdog: Task<Void, Never>?
     /// True once the current item has actually rendered a frame or begun advancing playback
     /// (not merely loaded playlist metadata / duration).
     @Published var hasFirstFrame = false
@@ -472,6 +477,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pendingSeekTarget = nil
         watchdog?.cancel()
         watchdog = nil
+        seekWatchdog?.cancel()
+        seekWatchdog = nil
         sleepTimerTask?.cancel()
         sleepTimerTask = nil
         mediaPrefetchTask?.cancel()

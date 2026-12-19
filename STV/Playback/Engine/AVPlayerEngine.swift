@@ -97,8 +97,11 @@ import UIKit
         } else if prefersLowLatency {
             item.preferredForwardBufferDuration = 0
         } else {
-            // AVPlayer otherwise buffers only what it predicts it needs, which stalls on jittery CDNs.
-            item.preferredForwardBufferDuration = 12
+            // Start low (1.0.42): 12 s of forward buffer plus
+            // automaticallyWaitsToMinimizeStalling raised the first-frame bar after
+            // every seek/resume on a slow CDN. Restored to 12 s once playing
+            // (`restoreForwardBufferWhenPlaying`), where it guards against jitter.
+            item.preferredForwardBufferDuration = 2
         }
         let itemURL: URL? = {
             switch src {
@@ -173,6 +176,7 @@ import UIKit
         awaitingFirstPlay = false
         audioGroup = nil; legibleGroup = nil; audioTracks = []; subtitleTracks = []; selectedAudio = nil; selectedSubtitle = nil
         attachItemObservers(item, gen: gen)
+        restoreForwardBufferWhenPlaying(gen: gen)
         Task { [weak self] in await self?.refreshTracks(item) }
         if notify {
             onSeamlessAdvance?(nextIndex)
@@ -255,19 +259,20 @@ import UIKit
         isHLSItem = built.isHLS
         let resumeStart = start ?? 0
         let isLocalFile = built.isLocalFile
-        // Only bypass buffering prediction when starting a network stream fresh at 0; local files and
-        // `start > 0` resumes prime `readyToPlay` first so audio and video timebases start locked together.
         loadedStart = resumeStart
-        awaitingFirstPlay = !isLocalFile && resumeStart <= 0
+        // First play of any network item (fresh or resume) starts on first decodable
+        // data via playImmediately instead of waiting out the stall prediction.
+        awaitingFirstPlay = !isLocalFile
         player.volume = 1.0
         audioGroup = nil; legibleGroup = nil; audioTracks = []; subtitleTracks = []; selectedAudio = nil; selectedSubtitle = nil
         player.replaceCurrentItem(with: item)
         ignoreCurrentItemChange = false
         attachItemObservers(item, gen: gen)
         if resumeStart > 0 {
-            await waitForReady(item, gen: gen, timeout: 10.0)
-            guard generation == gen else { throw CancellationError() }
-            if item.status == .failed { throw item.error ?? URLError(.cannotOpenFile) }
+            // Seek straight away, before readyToPlay (1.0.42): waiting for ready first
+            // made AVPlayer fetch segment 0, which then competed with the resume
+            // segment for the CDN. A pre-ready seek is queued by AVPlayer and loads
+            // around the target instead.
             let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
             let target = CMTime(seconds: resumeStart, preferredTimescale: 600)
             if !(await item.seek(to: target, toleranceBefore: tol, toleranceAfter: tol)) {
@@ -283,6 +288,7 @@ import UIKit
         }
         guard generation == gen else { throw CancellationError() }
         if item.status == .failed { throw item.error ?? URLError(.cannotOpenFile) }
+        restoreForwardBufferWhenPlaying(gen: gen)
         transport.suppress(for: 0.35)
         transport.acceptingRequests = true
         Task { [weak self] in await self?.refreshTracks(item) }
@@ -345,6 +351,23 @@ import UIKit
         }
     }
 
+    /// Restore the 12 s forward buffer once the item is actually rendering; until then
+    /// the low initial value keeps the first-frame bar down after load/seek/resume.
+    private func restoreForwardBufferWhenPlaying(gen: Int) {
+        guard !prefersLowLatency else { return }
+        Task { @MainActor [weak self] in
+            for _ in 0..<120 {
+                guard let self, self.generation == gen, let item = self.player.currentItem else { return }
+                if item.preferredForwardBufferDuration >= 12 { return }
+                if self.hasRenderedFrame || self.currentTime > self.loadedStart + 0.5 {
+                    item.preferredForwardBufferDuration = 12
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
+
     func pause() {
         transport.expectPaused(true)
         transport.suppress()
@@ -367,11 +390,26 @@ import UIKit
         defer { seekingCount = max(0, seekingCount - 1) }
         transport.suppress(for: 0.4)
         player.volume = 1.0
+        // Lower the forward-buffer bar until the seek target renders, then restore
+        // 12 s (1.0.42); awaitingFirstPlay makes the coordinator's next play() use
+        // playImmediately instead of the stall-minimising wait.
+        if !prefersLowLatency { item.preferredForwardBufferDuration = 2 }
+        awaitingFirstPlay = true
+        loadedStart = max(0, seconds)
         // 0.75 s tolerance: frame-exact seeks force AVPlayer to fetch/decode from a precise
         // point on a slow CDN; landing within a GOP of the target starts far sooner.
         let tol = CMTime(seconds: 0.75, preferredTimescale: 600)
         _ = await item.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
-        if generation == gen { transport.suppress(for: 0.25) }
+        if generation == gen {
+            transport.suppress(for: 0.25)
+            restoreForwardBufferWhenPlaying(gen: gen)
+            // Still meant to be playing: start on the first decodable data at the
+            // target rather than waiting to accumulate the forward buffer.
+            if player.timeControlStatus != .paused {
+                awaitingFirstPlay = false
+                player.playImmediately(atRate: player.defaultRate > 0 ? player.defaultRate : 1)
+            }
+        }
     }
 
     func stop() {

@@ -35,6 +35,7 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let createdAt = Date()
     private var headAt: Date?
     private var lastByteAt: Date?
+    private var firstByteAt: Date?
     private var received = 0
     private var expected: Int64 = -1
     private var mimeType: String?
@@ -70,6 +71,11 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     /// Seconds since the last body byte (nil until the first byte).
     var lastByteAge: TimeInterval? { snapshot { lastByteAt.map { Date().timeIntervalSince($0) } } }
     var progress: (received: Int, expected: Int64) { snapshot { (received, expected) } }
+    var isFinished: Bool { snapshot { finished } }
+    /// Upstream HTTP status when the head failed with one (401/403/404 = dead token).
+    var failureCode: Int? { snapshot { (failure as? Status)?.code } }
+    /// Seconds since the first body byte (nil until it lands): trickle-rate denominator.
+    var firstByteAge: TimeInterval? { snapshot { firstByteAt.map { Date().timeIntervalSince($0) } } }
 
     /// One bounded GET of something a source points at (playlist, key, subtitle, 弹幕).
     static func fetch(_ request: URLRequest, session: URLSession = .shared, limit: Int, lan: Bool? = nil) async throws -> (data: Data, response: HTTPURLResponse) {
@@ -219,6 +225,7 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         var full = false
         notify {
             received += data.count
+            if firstByteAt == nil { firstByteAt = Date() }
             lastByteAt = Date()
             buffer.append(data)
             if keep, buffer.count > limit, failure == nil {

@@ -49,6 +49,10 @@ final class LocalHLSProxy: @unchecked Sendable {
         var direct: Bool = false
         /// Insertion order for bounded FIFO eviction (never wipes active routes wholesale).
         var seq: UInt64 = 0
+        /// Last upstream segment 401/403/404 on this route: the baked-in token is dead and
+        /// only a fresh resolve can fix it. The coordinator reads this on stall/failure —
+        /// the player error for a proxied segment rarely carries the upstream code.
+        var lastSegmentAuthFailure: (code: Int, at: Date)? = nil
     }
     struct InlineSubPlaylist {
         let text: String
@@ -390,6 +394,22 @@ final class LocalHLSProxy: @unchecked Sendable {
     /// Any stream's seek target currently owns the CDN (global urgent gate).
     var urgentGateActive: Bool { Prefetcher.urgentGateActive }
 
+    /// Record an upstream segment auth failure (401/403/404) against its route.
+    func recordSegmentAuthFailure(token: String, code: Int) {
+        guard SegmentAuthFailure.isAuthCode(code) else { return }
+        lock.lock(); routes[token]?.lastSegmentAuthFailure = (code, Date()); lock.unlock()
+        stvDiag("segment auth failure code=\(code) token=\(token.prefix(4))")
+    }
+
+    func segmentAuthFailure(_ token: String) -> (code: Int, at: Date)? {
+        route(token)?.lastSegmentAuthFailure
+    }
+
+    /// Bytes downloaded for a route so far (watchdog progress signal; nil without prefetcher).
+    func downloadProgress(_ token: String) -> Int? {
+        route(token)?.prefetcher?.downloadProgressBytes
+    }
+
     func setPaused(_ token: String, _ paused: Bool) { route(token)?.prefetcher?.setPaused(paused) }
 
     func status(_ token: String) -> (bytes: Int, until: Double, total: Int, lowStorage: Bool)? {
@@ -661,7 +681,8 @@ final class LocalHLSProxy: @unchecked Sendable {
                                            onHeadFail: { pf.dropFeed(for: unit.key, $0) },
                                            onClientAbort: { pf.releaseFollow(unit, $0) },
                                            onRelayEnd: { pf.endUrgentExclusive(for: unit.key) },
-                                           headTimeout: 5,
+                                           onFirstByte: { pf.noteUrgentFirstByte(for: unit.key) },
+                                           headTimeout: 5, token: segs[0], segmentDuration: unit.duration,
                                            retry: { pf.follow(unit, urgent: true) })
                     }
                 }
@@ -680,7 +701,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             func open() -> SegmentFeed { SegmentFeed(session: isRenditionSeg ? controlSession : session, request: sliced, keep: false, lan: lan, priority: 1.0) }
             return await relay(c, open(), slice: slice, type: segs[1] == "s.ts" ? "video/mp2t" : "application/octet-stream", own: true, head: isHead,
                                onRelayEnd: { if noteUrgent { rt.prefetcher?.endUrgentExclusive(for: sliceKey) } },
-                               headTimeout: 5, retry: open)
+                               headTimeout: 5, token: segs[0], retry: open)
         }
         if segs[1] == "s.ts", !isRenditionSeg, !needsImageNormalize, let pf = rt.prefetcher {
             let unit = pf.resolveUnit(upstream: url)
@@ -693,7 +714,8 @@ final class LocalHLSProxy: @unchecked Sendable {
                                    onHeadFail: { pf.dropFeed(for: unit.key, $0) },
                                    onClientAbort: { pf.releaseFollow(unit, $0) },
                                    onRelayEnd: { pf.endUrgentExclusive(for: unit.key) },
-                                   headTimeout: 5,
+                                   onFirstByte: { pf.noteUrgentFirstByte(for: unit.key) },
+                                   headTimeout: 5, token: segs[0], segmentDuration: unit.duration,
                                    retry: { pf.follow(unit, urgent: true) })
             }
             // No feed (strip sites serve complete, HEAD): urgent bookkeeping in `follow` still
@@ -703,6 +725,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                 pf.endUrgentExclusive(for: unit.key)
                 return reply(c, 200, "video/mp2t", d, head: isHead)
             } catch {
+                if let st = error as? SegmentFeed.Status { recordSegmentAuthFailure(token: segs[0], code: st.code) }
                 pf.endUrgentExclusive(for: unit.key)
                 return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
             }
@@ -713,7 +736,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             let urgentReq = req
             // Rendition segments use the control session, isolated from bulk/urgent video.
             func open() -> SegmentFeed { SegmentFeed(session: isRenditionSeg ? controlSession : session, request: urgentReq, keep: false, lan: lan, priority: 1.0) }
-            return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), headTimeout: 5, retry: open)
+            return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), headTimeout: 5, token: segs[0], retry: open)
         }
         if segs[1] == "r" {
             if let cached = route(segs[0])?.resources[upstream] {
@@ -1155,7 +1178,8 @@ final class LocalHLSProxy: @unchecked Sendable {
     private func relay(_ c: NWConnection, _ first: SegmentFeed, slice: Slice? = nil, type: String = "video/mp2t",
                        own: Bool = false, head isHead: Bool = false, resume: (url: URL, headers: [String: String], lan: Bool?, direct: Bool)? = nil,
                        onHeadFail: (@Sendable (SegmentFeed) -> Void)? = nil, onClientAbort: (@Sendable (SegmentFeed) -> Void)? = nil,
-                       onRelayEnd: (@Sendable () -> Void)? = nil, headTimeout: TimeInterval? = nil,
+                       onRelayEnd: (@Sendable () -> Void)? = nil, onFirstByte: (@Sendable () -> Void)? = nil,
+                       headTimeout: TimeInterval? = nil, token: String? = nil, segmentDuration: Double = 0,
                        retry: @escaping @Sendable () -> SegmentFeed?) async {
         let body = Task<RelayOutcome, Never> {
             var feed = first
@@ -1182,11 +1206,15 @@ final class LocalHLSProxy: @unchecked Sendable {
                 }
                 feed.beginRead()
                 reading = true
-                // Head watchdog, player relays only: 5 s, then 8 s, then unwatched — a stuck
-                // connection is retried fresh quickly, but a consistently slow CDN still gets
-                // its full session timeout on the last attempt instead of a hard 502.
-                let watchdog: TimeInterval? = headTimeout.map { attempt == 0 ? $0 : attempt == 1 ? $0 + 3 : -1 }
-                    .flatMap { $0 > 0 ? $0 : nil }
+                // Head watchdog, player relays only: 5 s, then 8 s, then whatever is left
+                // of the 20 s total head deadline (1.0.42) — a head that never arrives
+                // fails into failover instead of waiting out session timeouts while both
+                // player cores spin on a loopback socket with zero bytes.
+                let elapsed = Date().timeIntervalSince(relayStart)
+                let watchdog: TimeInterval? = headTimeout.map { base in
+                    let window = attempt == 0 ? base : attempt == 1 ? base + 3 : RelayPacing.headDeadlineSeconds
+                    return max(0.5, min(window, RelayPacing.headDeadlineSeconds - elapsed))
+                }
                 do {
                     resp = try await self.head(feed, timeout: watchdog)
                     stvDiag("relay head attempt=\(attempt) wait=\(String(format: "%.2f", feed.headWait ?? -1))s")
@@ -1203,6 +1231,11 @@ final class LocalHLSProxy: @unchecked Sendable {
                         feed.cancel()   // stuck socket: drop it so the retry opens a fresh connection
                     }
                     onHeadFail?(feed)
+                    if let st = error as? SegmentFeed.Status, let token {
+                        // 401/403/404: dead baked-in token. Record it for the coordinator
+                        // (fresh resolve) and do not retry the same URL here.
+                        self.recordSegmentAuthFailure(token: token, code: st.code)
+                    }
                     let retriable = error is HeadWatchdogTimeout
                         || !(error is SegmentFeed.Status) || ((error as? SegmentFeed.Status)?.code ?? 0) >= 500
                     guard attempt < 2, retriable else {
@@ -1258,6 +1291,10 @@ final class LocalHLSProxy: @unchecked Sendable {
             if isHead { return .completed(truncated: false) }
             var offset = 0
             var dropped = false
+            var trickleRetries = 0
+            var trickleExhausted = false
+            let requiredRate = RelayPacing.requiredBytesPerSecond(
+                segmentBytes: Int64(known), segmentDuration: segmentDuration)
             while left > 0 {
                 if Task.isCancelled { return .clientCancelled }
                 let chunk: Data
@@ -1295,32 +1332,130 @@ final class LocalHLSProxy: @unchecked Sendable {
                 }   // player hung up (seek)
                 if !firstByteSent, !out.isEmpty {
                     firstByteSent = true
+                    onFirstByte?()
                     stvDiag("relay first byte attempt-elapsed=\(String(format: "%.2f", Date().timeIntervalSince(relayStart)))s")
+                }
+                // Trickle watchdog (1.0.42): bytes keep arriving so the stall watchdog
+                // never fires, but below segment bitrate the player can never catch up.
+                // Cancel and Range-resume on a fresh connection, at most
+                // `maxTrickleRetries` times; after that fail into coordinator failover
+                // (refresh/other line) instead of trickling forever.
+                if let age = feed.firstByteAge,
+                   RelayPacing.isTrickle(received: feed.progress.received,
+                                         expected: Int64(known), elapsed: age,
+                                         requiredBytesPerSecond: requiredRate) {
+                    stvDiag("relay trickle received=\(feed.progress.received)/\(known) elapsed=\(Int(age))s retries=\(trickleRetries)")
+                    feed.cancel()
+                    onHeadFail?(feed)
+                    if trickleRetries < RelayPacing.maxTrickleRetries {
+                        trickleRetries += 1
+                    } else {
+                        trickleExhausted = true
+                    }
+                    dropped = true
+                    break
                 }
             }
             // A seek force-cancelled this feed: close the client socket, do not resume the old
             // segment in the background competing with the seek target.
             if feed.wasSeekCancelled { return .clientCancelled }
-            // Recover mid-body drops/stalls via HTTP Range continuation (fetchRange validates
-            // the 206/Content-Range). Works for slices too once the skip prefix is consumed;
-            // `left` bounds how much of the tail the client still expects.
-            if dropped, !Task.isCancelled, skip == 0, let resume, known > 0, offset < known, left > 0 {
-                for attempt in 0..<2 where offset < known && left > 0 {
+            // Recover mid-body drops/stalls/trickles via HTTP Range continuation on a
+            // fresh connection, streamed (not whole-tail buffered) with the same stall
+            // and trickle watchdogs, so a resumed tail cannot trickle forever either.
+            // Works for slices too once the skip prefix is consumed; `left` bounds how
+            // much of the tail the client still expects.
+            if dropped, !trickleExhausted, !Task.isCancelled, skip == 0, let resume, known > 0, offset < known, left > 0 {
+                let resumeBase = (slice != nil && resp.statusCode == 206) ? (slice?.from ?? 0) : 0
+                var resumeAttempts = 0
+                while offset < known, left > 0, resumeAttempts < 4, !Task.isCancelled {
+                    resumeAttempts += 1
+                    try? await Task.sleep(nanoseconds: UInt64(resumeAttempts) * 250_000_000)
                     if Task.isCancelled { return .clientCancelled }
-                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 250_000_000)
-                    if Task.isCancelled { return .clientCancelled }
-                    let wantEnd = min(known - 1, offset + left - 1)
-                    guard wantEnd >= offset,
-                          let tail = try? await self.fetchRange(resume.url, offset...wantEnd, resume.headers, direct: resume.direct), !tail.isEmpty else { continue }
-                    let out = tail.count > left ? Data(tail.prefix(left)) : tail
-                    guard await self.send(c, out) else {
-                        clientHungUp = true
-                        return .clientCancelled
+                    let rangeStart = resumeBase + offset
+                    let wantEnd = resumeBase + min(known - 1, offset + left - 1)
+                    guard wantEnd >= rangeStart else { break }
+                    var req = Self.request(resume.url, resume.headers)
+                    req.timeoutInterval = 8
+                    req.setValue("bytes=\(rangeStart)-\(wantEnd)", forHTTPHeaderField: "Range")
+                    let tailFeed = SegmentFeed(session: self.upstreamSession(direct: resume.direct),
+                                               request: req, keep: false, lan: resume.lan, priority: 1.0)
+                    tailFeed.beginRead()
+                    defer { tailFeed.endRead() }
+                    let tailResp: HTTPURLResponse
+                    do {
+                        tailResp = try await self.head(tailFeed, timeout: 5)
+                    } catch {
+                        if let st = error as? SegmentFeed.Status, let token {
+                            self.recordSegmentAuthFailure(token: token, code: st.code)
+                        }
+                        tailFeed.cancel()
+                        continue
                     }
-                    offset += out.count
-                    left -= out.count
-                    if out.count >= wantEnd - (offset - out.count) + 1 { dropped = false }
+                    // A resume is only valid if the CDN really continued at the requested
+                    // offset; a mismatched Content-Range spliced in corrupts the segment.
+                    // A 200 means Range was ignored: skip the prefix we already sent.
+                    var tailSkip = 0
+                    if tailResp.statusCode == 206 {
+                        guard Self.contentRangeStart(tailResp.value(forHTTPHeaderField: "Content-Range")) == rangeStart else {
+                            stvDiag("range resume rejected: Content-Range=\(tailResp.value(forHTTPHeaderField: "Content-Range") ?? "-") want start \(rangeStart)")
+                            tailFeed.cancel()
+                            continue
+                        }
+                    } else {
+                        tailSkip = rangeStart
+                    }
+                    var tailOffset = 0
+                    var tailDropped = false
+                    while left > 0, offset < known {
+                        if Task.isCancelled { tailFeed.cancel(); return .clientCancelled }
+                        let chunk: Data
+                        do {
+                            chunk = try await Self.bytesWithStallTimeout(tailFeed, from: tailOffset, stall: 4)
+                        } catch is CancellationError {
+                            tailFeed.cancel()
+                            return .clientCancelled
+                        } catch {
+                            tailDropped = true
+                            break
+                        }
+                        if chunk.isEmpty { break }
+                        tailOffset += chunk.count
+                        var out = chunk
+                        if tailSkip > 0 {
+                            let n = min(tailSkip, out.count)
+                            tailSkip -= n
+                            out = Data(out.dropFirst(n))
+                            if out.isEmpty { continue }
+                        }
+                        if out.count > left { out = Data(out.prefix(left)) }
+                        if out.count > known - offset { out = Data(out.prefix(known - offset)) }
+                        guard await self.send(c, out) else {
+                            clientHungUp = true
+                            tailFeed.cancel()
+                            return .clientCancelled
+                        }
+                        offset += out.count
+                        left -= out.count
+                        if let age = tailFeed.firstByteAge,
+                           RelayPacing.isTrickle(received: tailFeed.progress.received,
+                                                 expected: Int64(wantEnd - rangeStart + 1), elapsed: age,
+                                                 requiredBytesPerSecond: requiredRate) {
+                            stvDiag("relay resume trickle received=\(tailFeed.progress.received) elapsed=\(Int(age))s retries=\(trickleRetries)")
+                            tailDropped = true
+                            if trickleRetries < RelayPacing.maxTrickleRetries {
+                                trickleRetries += 1
+                            } else {
+                                trickleExhausted = true
+                            }
+                            break
+                        }
+                    }
+                    tailFeed.cancel()
+                    if offset >= known || left <= 0 { dropped = false; break }
+                    if trickleExhausted { break }
+                    if !tailDropped && tailOffset == 0 { break }   // no progress: do not loop
                 }
+                if offset >= known || left <= 0 { dropped = false }
             }
             let truncated = dropped && left > 0 && (known <= 0 || offset < known)
             return .completed(truncated: truncated)
