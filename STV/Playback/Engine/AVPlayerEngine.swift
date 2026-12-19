@@ -426,6 +426,7 @@ import UIKit
     }
 
     func pause() {
+        seekResumeIntent = false
         transport.expectPaused(true)
         transport.suppress()
         player.pause()
@@ -443,6 +444,9 @@ import UIKit
     /// no longer awaits completion.
     private var outstandingSeeks: Set<Int> = []
     private var seekSerial = 0
+    /// A seek issued while playing must land playing (1.0.46). Cleared by an
+    /// explicit pause()/stop() so a user pause during the seek still wins.
+    private var seekResumeIntent = false
 
     func seek(to seconds: Double) async {
         guard let item = player.currentItem, item.status != .failed else { return }
@@ -460,6 +464,7 @@ import UIKit
         awaitingFirstPlay = true
         loadedStart = max(0, seconds)
         let wasPlaying = player.timeControlStatus != .paused
+        if wasPlaying { seekResumeIntent = true }
         // Latest target wins now (1.0.43): cancel any pending seek and issue this
         // one immediately instead of queueing behind a seek still waiting for its
         // segment; do not await completion before playImmediately, or the player
@@ -477,7 +482,12 @@ import UIKit
                       self.player.currentItem === item else { return }
                 self.transport.suppress(for: 0.25)
                 self.restoreForwardBufferWhenPlaying(gen: gen)
-                if self.player.timeControlStatus != .paused {
+                // Resume on intent, not current status (1.0.46): after a
+                // long seek stall AVPlayer may already have dropped to
+                // .paused by completion time, and gating on
+                // timeControlStatus left it paused for good.
+                if self.seekResumeIntent || self.player.timeControlStatus != .paused {
+                    self.seekResumeIntent = false
                     self.awaitingFirstPlay = false
                     self.player.playImmediately(atRate: self.player.defaultRate > 0 ? self.player.defaultRate : 1)
                 }
@@ -494,6 +504,7 @@ import UIKit
     func stop() {
         outstandingSeeks = []
         seekSerial += 1
+        seekResumeIntent = false
         transport.acceptingRequests = false
         transport.suppress(for: 0.5)
         generation += 1

@@ -947,6 +947,14 @@ final class MPVMetalView: UIView {
         // repeated fast-forwards never queue behind a sync mpv_command.
         commandAsync(["seek", String(format: "%.3f", clamped),
                       currentIsHLS ? "absolute+keyframes" : "absolute"])
+        // A seek issued while playing must land playing (1.0.46): cache
+        // pause around a long seek stall could leave `pause` set when the
+        // target segment arrived. Re-assert unpaused; a user-paused seek
+        // (cachedPaused) stays paused.
+        if !cachedPaused, let handle = mpv {
+            var flag: Int32 = 0
+            _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
+        }
     }
 
     func stop() {

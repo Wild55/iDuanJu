@@ -319,6 +319,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// latest target is issued immediately, not after the old seek completes.
     var seekTask: Task<Void, Never>?
     var seekTaskID: UUID?
+    /// Seconds the engine has sat stopped while playback is wanted (1.0.46
+    /// auto-resume debounce in tick()).
+    var autoResumeStoppedSeconds = 0.0
     var pendingSeekTarget: Double?
     /// Debounced scrub warm-up (1.0.43): drag target segment pre-download.
     var scrubWarmTask: Task<Void, Never>?

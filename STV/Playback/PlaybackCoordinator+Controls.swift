@@ -238,9 +238,14 @@ extension PlaybackCoordinator {
                 if self.pendingSeekTarget == nil, self.wantsPlayback, !self.interrupted {
                     self.activateAudioSession()
                     eng.muted = self.muted
-                    if eng.isPaused && !eng.isWaiting {
-                        self.play()
-                    }
+                    // Always re-assert play after a seek (1.0.46), even while
+                    // the engine is still waiting for the target segment: the
+                    // old `isPaused && !isWaiting` gate skipped exactly the
+                    // buffering case, and when the segment finally arrived
+                    // the engine had settled into paused with nobody left to
+                    // resume it — seek, buffer, self-pause. Originally-paused
+                    // seeks keep wantsPlayback == false and stay paused.
+                    self.play()
                 }
             }
         }
@@ -333,6 +338,25 @@ extension PlaybackCoordinator {
         let stopped = engine.isPaused && !waiting
         if stopped != transportPaused { transportPaused = stopped }
         if waiting != waitingForMedia { waitingForMedia = waiting }
+        // Auto-resume (1.0.46): playback is wanted but the engine settled
+        // into paused on its own — the seek-buffering path above, a stall
+        // that ended paused, MPV cache-pause landing as pause. Nothing else
+        // re-asserted play once waiting flipped to stopped, so the picture
+        // froze until the user tapped ▶. Debounced 1 s so a transient
+        // stopped sample mid-transition does not fight the engine; user
+        // pause (wantsPlayback == false), interruption, background and
+        // end-of-episode are all excluded.
+        if wantsPlayback, !interrupted, !backgrounded, hasFirstFrame, stopped,
+           current.flatMap({ errors[$0] }) == nil,
+           isLive || duration <= 0 || t < duration - 0.5 {
+            autoResumeStoppedSeconds += 0.25
+            if autoResumeStoppedSeconds >= 1.0 {
+                autoResumeStoppedSeconds = 0
+                play()
+            }
+        } else {
+            autoResumeStoppedSeconds = 0
+        }
         // Keep the decoded-frame cache fresh while a frame is on screen
         // (engine throttles to ~1 fps), and freeze it the moment buffering
         // starts so the spinner sits over the actual picture, not a poster.
