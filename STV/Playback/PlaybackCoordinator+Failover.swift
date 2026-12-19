@@ -536,7 +536,7 @@ extension PlaybackCoordinator {
         watchdog = Task { @MainActor [weak self] in
             var waited = 0.0
             var totalWaited = 0.0
-            var last = self?.downloadProgressSample(i) ?? (0, 0)
+            var last: (bytes: Int, bufferedUntil: Double) = self?.downloadProgressSample(i) ?? (bytes: 0, bufferedUntil: 0)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard let self, !Task.isCancelled, self.activation == token, !self.hasFirstFrame else { return }
@@ -545,7 +545,7 @@ extension PlaybackCoordinator {
                 if sample.bytes > last.bytes || sample.bufferedUntil > last.bufferedUntil + 0.5 {
                     waited = 0
                 }
-                last = (max(last.bytes, sample.bytes), max(last.bufferedUntil, sample.bufferedUntil))
+                last = (bytes: max(last.bytes, sample.bytes), bufferedUntil: max(last.bufferedUntil, sample.bufferedUntil))
                 waited += 0.5
                 totalWaited += 0.5
                 guard waited >= patience || totalWaited >= 120 else { continue }
@@ -567,7 +567,7 @@ extension PlaybackCoordinator {
         seekWatchdog = Task { @MainActor [weak self] in
             var waited = 0.0
             var totalWaited = 0.0
-            var last = self?.downloadProgressSample(i) ?? (0, 0)
+            var last: (bytes: Int, bufferedUntil: Double) = self?.downloadProgressSample(i) ?? (bytes: 0, bufferedUntil: 0)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard let self, !Task.isCancelled, self.activation == token else { return }
@@ -580,7 +580,7 @@ extension PlaybackCoordinator {
                 if sample.bytes > last.bytes || sample.bufferedUntil > last.bufferedUntil + 0.5 {
                     waited = 0
                 }
-                last = (max(last.bytes, sample.bytes), max(last.bufferedUntil, sample.bufferedUntil))
+                last = (bytes: max(last.bytes, sample.bytes), bufferedUntil: max(last.bufferedUntil, sample.bufferedUntil))
                 waited += 0.5
                 totalWaited += 0.5
                 if waited >= patience || totalWaited >= 120 {
