@@ -190,7 +190,11 @@ extension PlaybackCoordinator {
         midStallSeconds = 0
         midStallTotalSeconds = 0
         midStallSample = nil
-        if wantsPlayback || shouldResumeFromBackground { setPrefetchPaused(false) }
+        // Prewarm on every foreground return (1.0.49), paused intent too:
+        // connections die in background, so restart segment downloads at
+        // the current position now — the engine stays paused, but tapping
+        // play then starts from warm segments instead of a cold route.
+        setPrefetchPaused(false)
         audioSessionActive = false
         continuePiP = false
         if !pipActive {
@@ -212,14 +216,20 @@ extension PlaybackCoordinator {
         if !pipActive, !restoringPiP, readyIndex != nil, !engine.isVideoSurfaceHealthy {
             engine.recoverVideoSurface()
         }
-        // Long background (1.0.46): the loopback listener may have been
-        // rebound on a new port, the baked-in segment token / plugin play()
-        // address may have expired, and MPV's surface was torn down. The
-        // in-place resume then buffers forever on a dead route (video 1).
+        // Background return (1.0.46, widened 1.0.49): the loopback
+        // listener may have been rebound on a new port, the baked-in
+        // segment token / plugin play() address may have expired, and
+        // MPV's surface was torn down. The in-place resume then buffers
+        // on a dead route — MPV waits out its slow connection timeout,
+        // AVPlayer recovers sooner but still cannot play at once.
         // Heal + fresh play() address + reopen at the same position with
         // the frozen frame up, instead of waiting for a stall watchdog.
-        if backgroundDuration >= 45, !isLive, !pipActive, !restoringPiP,
-           wantsPlayback || shouldResumeFromBackground,
+        // Paused intent included (1.0.49): activate() only plays when
+        // wantsPlayback, so a user-paused return reopens paused at the
+        // same frame with segments prewarming — tap play, plays at once,
+        // never auto-plays. Threshold 20 s: connections are already
+        // reaped by then, and shorter returns keep the in-place path.
+        if backgroundDuration >= 20, !isLive, !pipActive, !restoringPiP,
            let i = current, readyIndex == i || openedIndex == i {
             if shouldResumeFromBackground, !interrupted {
                 wantsPlayback = true
