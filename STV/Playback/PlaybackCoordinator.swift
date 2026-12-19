@@ -352,6 +352,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// Same episode being reopened after a seek stall / failover: the view keeps
     /// the last frame plus a buffering spinner instead of the episode-load screen.
     @Published var recoveringIndex: Int?
+    /// Episode most recently opened by activate(); a reopen of this same index
+    /// is a recovery (keep frame + buffering), never an episode load.
+    var openedIndex: Int?
+    var backgroundedAt: Date?
+    var midStallSeconds = 0.0
+    var midStallSample: (bytes: Int, bufferedUntil: Double, time: Double)?
     @Published var firstFrames: [Int: UIImage] = [:]
 
     init(series: HGSeries, engine: PlayerEngine? = nil, resolve: ((Int) async throws -> Source)? = nil) {

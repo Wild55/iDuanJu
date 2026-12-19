@@ -729,7 +729,14 @@ struct PlayerScreen: View {
                 if co.recoveringIndex == i {
                     // Same-episode reopen after a seek stall: held last frame +
                     // buffering spinner, never the black episode-load cover.
-                    Color.clear
+                    // No usable frame captured: poster, still never black.
+                    if co.heldFrame?.index == i {
+                        Color.clear
+                    } else if !series.cover.isEmpty {
+                        PosterBackdrop(url: series.cover).allowsHitTesting(false)
+                    } else {
+                        Color.clear
+                    }
                 } else if let frame = co.firstFrames[i], co.errors[i] == nil {
                     // Douyin-style: show the pre-decoded first video frame of episode `i` while swiping in
                     // and during the ~90 ms render handoff, so switching never flashes a poster cover or black.

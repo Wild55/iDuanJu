@@ -185,6 +185,13 @@ extension PlaybackCoordinator {
         startTimer()
         let now = CACurrentMediaTime()
         let target = max(0, min(duration, duration * fraction))
+        // Freeze the current frame NOW (1.0.44), while it is still on screen:
+        // a snapshot taken after the stall watchdog fires captures black.
+        if hasFirstFrame, let i = readyIndex ?? current, openedIndex == i,
+           let img = Self.snapshot(engine.surface) {
+            heldFrame = (img, i)
+            recoveringIndex = i
+        }
         clock.update { $0.time = target }
         seekHold = (target, now + 3.0, now + 10.0)
         clockAnchor = (target, now, engine.currentTime)
@@ -300,6 +307,7 @@ extension PlaybackCoordinator {
             // not seeking, not waiting, soft window passed, still far from the target.
             if !inFlightSeek && !waiting && abs(t - hold.target) < 1.5 {
                 seekHold = nil
+                if hasFirstFrame { recoveringIndex = nil; heldFrame = nil }
             } else if !inFlightSeek && !waiting && now > hold.until && !wantsPlayback {
                 // Paused seek that never landed: release. While playback is
                 // wanted, keep the target — dropping it here made the clock,
@@ -342,6 +350,32 @@ extension PlaybackCoordinator {
             recoveringIndex = nil
             heldFrame = nil
             if let i = readyIndex { attempts[i]?.engines = [] }
+        }
+        // Mid-playback stall watchdog (1.0.44): waiting with no download /
+        // buffer / clock progress for 15 s (e.g. MPV segment connection died
+        // across backgrounding) reopens at the same position instead of
+        // buffering forever. Seek stalls have their own watchdog.
+        if hasFirstFrame, waiting, wantsPlayback, !interrupted, !backgrounded,
+           seekHold == nil, let i = readyIndex, let src = openedSource {
+            let sample = downloadProgressSample(i)
+            if let last = midStallSample,
+               sample.bytes > last.bytes || sample.bufferedUntil > last.bufferedUntil + 0.5 || t > last.time + 0.5 {
+                midStallSeconds = 0
+            } else {
+                midStallSeconds += 0.25
+            }
+            midStallSample = (max(midStallSample?.bytes ?? 0, sample.bytes),
+                              max(midStallSample?.bufferedUntil ?? 0, sample.bufferedUntil), t)
+            if midStallSeconds >= 15 {
+                midStallSeconds = 0
+                midStallSample = nil
+                playbackFailed(i, src: src, container: openedContainer, engine: engine.kind,
+                               error: URLError(.timedOut), stalled: true)
+                return
+            }
+        } else if midStallSeconds > 0 || midStallSample != nil {
+            midStallSeconds = 0
+            midStallSample = nil
         }
         // Mid-playback black-screen watchdog (#87): if audio/clock keeps advancing while the inline video surface
         // lost its compositor or video track, rebuild the surface in-place first, then failover at the same timestamp.

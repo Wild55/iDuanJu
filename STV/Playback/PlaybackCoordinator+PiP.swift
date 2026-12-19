@@ -135,6 +135,7 @@ extension PlaybackCoordinator {
 
     func didEnterBackground() {
         backgrounded = true
+        backgroundedAt = Date()
         save(force: true)
         LibraryStore.shared.flush()
         let allowBackgroundAudio = UserDefaults.standard.bool(forKey: "stv.player.backgroundPlay")
@@ -175,6 +176,35 @@ extension PlaybackCoordinator {
         pausedByBackground = false
         guard backgrounded else { return }
         backgrounded = false
+        let bgSeconds = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundedAt = nil
+        midStallSeconds = 0
+        midStallSample = nil
+        // Prefetch must resume with playback intent regardless of engine
+        // pause state (background-audio branch left it paused forever).
+        if wantsPlayback { setPrefetchPaused(false) }
+        // Long background / was buffering: loopback connections are dead.
+        // Heal the listener off-main, then reopen the same episode at the
+        // carried position instead of trusting the suspended demuxer.
+        if !pipActive, !isLive, let i = readyIndex ?? current, openedIndex == i,
+           errors[i] == nil, bgSeconds > 30 || waitingForMedia {
+            let pos = max(time, startPosition)
+            if pos > 0.05 { carryPosition = (i, pos) }
+            if shouldResumeFromBackground, !interrupted {
+                wantsPlayback = true
+                transportPaused = false
+            }
+            let token = activation
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                _ = LocalHLSProxy.shared.ensureListening()
+                Task { @MainActor [weak self] in
+                    guard let self, self.activation == token, !self.backgrounded,
+                          self.current == i else { return }
+                    self.activate(i)
+                }
+            }
+            return
+        }
         audioSessionActive = false
         continuePiP = false
         if !pipActive {

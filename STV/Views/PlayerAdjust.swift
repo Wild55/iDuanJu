@@ -11,31 +11,20 @@ enum AdjustSide { case brightness, volume }
 @MainActor
 final class PlayerAdjuster: ObservableObject {
     @Published var hud: (side: AdjustSide, value: Double)?
-    /// The hidden MPVolumeView swallows the system volume HUD while mounted.
-    /// It stays mounted for the whole player session (user request): hardware
-    /// volume buttons show the in-app HUD below, never the system one.
-    @Published var volumeBridgeMounted = true
-    private var volumeObservation: NSKeyValueObservation?
+    /// The hidden MPVolumeView swallows the system volume HUD while mounted,
+    /// so it is mounted ONLY during a volume swipe (1.0.44, user request):
+    /// hardware volume buttons show the system HUD, the swipe adjusts the
+    /// same system volume and shows the in-app HUD with the same percentage.
+    /// Player gain stays 1.0 (AVPlayer volume / MPV volume=100) — one volume.
+    @Published var volumeBridgeMounted = false
     private var adjustingVolume = false
+    private var pendingVolume: Float?
+    private var unmountTask: Task<Void, Never>?
 
-    init() {
-        volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) { [weak self] session, _ in
-            let v = Double(session.outputVolume)
-            Task { @MainActor [weak self] in self?.hardwareVolumeChanged(v) }
-        }
-    }
-
-    /// Hardware volume buttons (or Control Center): same in-app HUD as the
-    /// swipe gesture. Gesture-driven changes already draw the HUD in change().
-    private func hardwareVolumeChanged(_ v: Double) {
-        guard !adjustingVolume, v.isFinite else { return }
-        hud = (.volume, min(1, max(0, v)))
-        hideTask?.cancel()
-        hideTask = Task {
-            try? await Task.sleep(for: .seconds(1.2))
-            guard !Task.isCancelled else { return }
-            withAnimation(DS.motion(DS.continuityDrawer, reduce: UIAccessibility.isReduceMotionEnabled)) { hud = nil }
-        }
+    /// Slider became available after mount: apply any gesture value queued
+    /// while the bridge was still attaching.
+    func sliderBound() {
+        if let v = pendingVolume { pendingVolume = nil; applySystemVolume(v) }
     }
     private var originalBrightness: CGFloat?
     private var startValue: Double = 0
@@ -82,6 +71,8 @@ final class PlayerAdjuster: ObservableObject {
             startValue = Double(UIScreen.main.brightness)
         case .volume:
             adjustingVolume = true
+            unmountTask?.cancel()
+            volumeBridgeMounted = true
             let session = AVAudioSession.sharedInstance()
             try? session.setActive(true)
             let sysVol = Double(session.outputVolume)
@@ -117,6 +108,16 @@ final class PlayerAdjuster: ObservableObject {
             applySystemVolume(Float(current.value))
         }
         adjustingVolume = false
+        // Unmount shortly after the gesture so hardware keys get the system
+        // HUD again; keep it long enough for the final value to land.
+        unmountTask?.cancel()
+        unmountTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled, let self, !self.adjustingVolume else { return }
+            self.volumeBridgeMounted = false
+            self.volumeView = nil
+            self.volumeSlider = nil
+        }
         hideTask = Task {
             try? await Task.sleep(for: .seconds(0.8))
             guard !Task.isCancelled else { return }
@@ -125,7 +126,7 @@ final class PlayerAdjuster: ObservableObject {
     }
 
     private func applySystemVolume(_ v: Float) {
-        guard let slider = resolveSlider() else { return }
+        guard let slider = resolveSlider() else { pendingVolume = v; return }
         slider.setValue(v, animated: false)
         slider.sendActions(for: .valueChanged)
         slider.sendActions(for: .touchUpInside)
@@ -186,6 +187,7 @@ struct HiddenVolumeView: UIViewRepresentable {
             adjuster.volumeView = volumeView
             if let slider = PlayerAdjuster.findSlider(in: volumeView) {
                 adjuster.volumeSlider = slider
+                adjuster.sliderBound()
             }
         }
     }

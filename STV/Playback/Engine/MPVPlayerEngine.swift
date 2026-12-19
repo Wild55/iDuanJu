@@ -95,6 +95,7 @@ final class MPVMetalView: UIView {
     private var generation = 0
     private var loadContinuation: CheckedContinuation<Void, Error>?
     private var lastURL: URL?
+    private var currentIsHLS = false
     private var queuedIndex: Int?
     private var queuedURL: URL?
     private var refitTask: Task<Void, Never>?
@@ -346,7 +347,7 @@ final class MPVMetalView: UIView {
         setOpt("audio-stream-silence", "yes")
         setOpt("framedrop", "vo")
         setOpt("keep-open", "yes")
-        setOpt("prefetch-playlist", "yes")
+        setOpt("prefetch-playlist", "no")
         setOpt("pause", "yes")
         setOpt("sub-auto", "fuzzy")
         setOpt("demuxer-max-bytes", "64MiB")
@@ -358,7 +359,7 @@ final class MPVMetalView: UIView {
         setOpt("demuxer-lavf-o", "allowed_extensions=ALL")
         setOpt("cache-pause-initial", "no")
         setOpt("cache-pause-wait", "1.5")
-        setOpt("demuxer-readahead-secs", "30")
+        setOpt("demuxer-readahead-secs", "12")
         setOpt("hls-bitrate", "max")
         // 30 s: the loopback relay may spend up to its 20 s head deadline retrying a
         // segment head with zero bytes reaching MPV; the old 10 s timeout made MPV
@@ -711,7 +712,8 @@ final class MPVMetalView: UIView {
 
     func load(_ src: PlaybackCoordinator.Source, stream: HGStream?, start: Double?, title: String) async throws {
         guard let handle = mpv else { throw Failure.initFailed }
-        guard case .url(let u, let rawHeaders, _) = Self.input(for: src) else { throw Failure.unsupported }
+        guard case .url(let u, let rawHeaders, let isHLS) = Self.input(for: src) else { throw Failure.unsupported }
+        currentIsHLS = isHLS
         #if DEBUG
         if ProcessInfo.processInfo.environment["STV_MPV_FAIL"] == "1" || ProcessInfo.processInfo.environment["STV_AETHER_FAIL"] == "1" {
             throw Failure.engine("forced (STV_MPV_FAIL)")
@@ -890,7 +892,11 @@ final class MPVMetalView: UIView {
             $0.time = clamped
             $0.eofReached = false
         }
-        command(["seek", String(format: "%.3f", clamped), "absolute"])
+        // HLS: keyframe seek (like AVPlayer tolerance) — exact seek waits for
+        // bytes up to the precise target point inside the segment. Async so
+        // repeated fast-forwards never queue behind a sync mpv_command.
+        commandAsync(["seek", String(format: "%.3f", clamped),
+                      currentIsHLS ? "absolute+keyframes" : "absolute"])
     }
 
     func stop() {

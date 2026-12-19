@@ -337,7 +337,19 @@ extension PlaybackCoordinator {
 
     func activate(_ i: Int) {
         guard i == current, episodes.indices.contains(i), observer != nil else { return }
-        if recoveringIndex != i { recoveringIndex = nil; heldFrame = nil }
+        // Same-episode reopen funnel (1.0.44): EVERY reopen of the opened
+        // episode is a recovery — keep the last frame (or poster fallback in
+        // the view) plus buffering, never the black episode-load screen.
+        // Previously only two call sites opted in, both gated on
+        // hasFirstFrame, so black-screen-watchdog / retry / quality / line
+        // reopens fell through to 正在载入分集.
+        if !isLive, openedIndex == i {
+            if heldFrame?.index != i, let img = Self.snapshot(engine.surface) { heldFrame = (img, i) }
+            recoveringIndex = i
+        } else if recoveringIndex != i {
+            recoveringIndex = nil; heldFrame = nil
+        }
+        openedIndex = i
         startTimer()
         save(force: true)
         let token = UUID()
@@ -647,8 +659,8 @@ extension PlaybackCoordinator {
         // position; reopening there would undo the seek. Prefer the target.
         let resumeAt = seekHold?.target ?? at
         earlyEnd = (i, resumeAt)
-        if hasFirstFrame, current == i {
-            if let img = Self.snapshot(engine.surface) { heldFrame = (img, i) }
+        if current == i, openedIndex == i {
+            if heldFrame?.index != i, let img = Self.snapshot(engine.surface) { heldFrame = (img, i) }
             recoveringIndex = i
         }
         attempts[i, default: Attempts()].failures += 1
@@ -896,8 +908,8 @@ extension PlaybackCoordinator {
         // Seek stall / mid-playback failover reopens the SAME episode: freeze the
         // last frame so the reopen shows it + buffering, never the black
         // episode-load screen (正在载入分集).
-        if hadFirstFrame, !isLive, current == i {
-            if let img = Self.snapshot(engine.surface) { heldFrame = (img, i) }
+        if !isLive, current == i, openedIndex == i {
+            if heldFrame?.index != i, let img = Self.snapshot(engine.surface) { heldFrame = (img, i) }
             recoveringIndex = i
         }
         readyIndex = nil
@@ -1008,8 +1020,8 @@ extension PlaybackCoordinator {
     func fail(_ i: Int, error: Error?, stalled: Bool, lockedDecoderMismatch: Bool = false) {
         activation = UUID()   // whatever is still opening does not matter any more
         clearQueuedNextItem()
-        recoveringIndex = nil
-        heldFrame = nil
+        // Keep recovering/held frame under the error card (1.0.44): retry
+        // reopens the same episode and must not flash the load screen.
         readyIndex = nil
         hasFirstFrame = false
         waitingForMedia = false
@@ -1088,9 +1100,20 @@ extension PlaybackCoordinator {
     static func snapshot(_ v: UIView) -> UIImage? {
         guard v.bounds.width > 0, v.bounds.height > 0, v.window != nil else { return nil }
         let f = UIGraphicsImageRendererFormat.preferred(); f.opaque = true
-        return UIGraphicsImageRenderer(bounds: v.bounds, format: f).image { _ in
+        let img = UIGraphicsImageRenderer(bounds: v.bounds, format: f).image { _ in
             _ = v.drawHierarchy(in: v.bounds, afterScreenUpdates: false)
         }
+        // A stalled AVPlayerLayer snapshots as pure black; treat that as no
+        // frame so the view falls back to the poster instead of black.
+        guard let cg = img.cgImage else { return nil }
+        var px: [UInt8] = [0, 0, 0, 0]
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8,
+                                  bytesPerRow: 4, space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return img }
+        ctx.interpolationQuality = .low
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return (Int(px[0]) + Int(px[1]) + Int(px[2])) > 12 ? img : nil
     }
 
     /// Scrub thumbnails come from a separate AVURLAsset (any core): files and progressive MP4s only.
