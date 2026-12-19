@@ -346,7 +346,7 @@ extension PlaybackCoordinator {
         // stopped sample mid-transition does not fight the engine; user
         // pause (wantsPlayback == false), interruption, background and
         // end-of-episode are all excluded.
-        if wantsPlayback, !interrupted, !backgrounded, hasFirstFrame, stopped,
+        if wantsPlayback, !interrupted, !backgrounded, readyIndex != nil, readyIndex == current, stopped,
            current.flatMap({ errors[$0] }) == nil,
            isLive || duration <= 0 || t < duration - 0.5 {
             autoResumeStoppedSeconds += 0.25
