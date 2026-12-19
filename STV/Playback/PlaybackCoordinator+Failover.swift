@@ -445,7 +445,7 @@ extension PlaybackCoordinator {
                 startPosition = start ?? 0
                 // Resuming: buffer from the resume point, not from the start of the file.
                 if let start, let tok = prefetchTokens[i], chosen[i]?.kind.isProgressiveMP4 != true {
-                    LocalHLSProxy.shared.setPosition(tok, start)
+                    LocalHLSProxy.shared.setPosition(tok, start, seek: true)
                 }
                 let title = detail?.title ?? series.title
                 bindEngineLifecycleCallbacks(for: i, src: src, container: container, engine: next, token: token)

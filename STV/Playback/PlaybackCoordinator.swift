@@ -259,10 +259,13 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var nextPrepared = false
     /// A seek in flight: ticks keep showing the target until the core settles there, so the knob never snaps back to 0.
     var seekHold: (target: Double, until: CFTimeInterval, hardUntil: CFTimeInterval)?
-    /// Serialized seek loop so rapid scrubber taps coalesce cleanly instead of firing overlapping core seeks.
+    /// Seek loop: a newer seek supersedes (cancels) the in-flight one so the
+    /// latest target is issued immediately, not after the old seek completes.
     var seekTask: Task<Void, Never>?
     var seekTaskID: UUID?
     var pendingSeekTarget: Double?
+    /// Debounced scrub warm-up (1.0.43): drag target segment pre-download.
+    var scrubWarmTask: Task<Void, Never>?
     var pipIdentity: ObjectIdentifier?
     var timer: Timer?
     var sharedCommandsRegistered = false
@@ -475,6 +478,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         seekTask = nil
         seekTaskID = nil
         pendingSeekTarget = nil
+        scrubWarmTask?.cancel()
+        scrubWarmTask = nil
         watchdog?.cancel()
         watchdog = nil
         seekWatchdog?.cancel()

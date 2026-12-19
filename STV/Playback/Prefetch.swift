@@ -73,6 +73,30 @@ enum RelayPacing {
     }
 }
 
+/// Chain deferral (1.0.43): after a seek, s+1 used to start on the target segment's
+/// first byte and s+2 with it, so three downloads split one slow CDN and the first
+/// frame starved. Now s+1 waits until the target is at least half in (or complete),
+/// and s+2 waits until the target is complete.
+enum SeekChainPolicy {
+    static func shouldStartNext(received: Int, expected: Int64, estimate: Int, completed: Bool) -> Bool {
+        if completed { return true }
+        if expected > 0 { return Double(received) >= Double(expected) * 0.5 }
+        // Unknown length: half of a typical segment (average known size) is the bar.
+        return received >= max(1, estimate) / 2
+    }
+    static func shouldStartSecond(completed: Bool) -> Bool { completed }
+}
+
+/// Shared trickle-cancel budget (1.0.43): the prefetcher watchdog and the player
+/// relay used to each allow `maxTrickleRetries` cancels of the same segment, so a
+/// slow segment could be cancelled/Range-resumed up to twice that often, each
+/// restart re-splitting bandwidth with the chain. One budget per segment per
+/// urgent episode now: total trickle cancels <= `maxCancels`, whoever asks.
+enum TrickleCancelBudgetPolicy {
+    static let maxCancels = RelayPacing.maxTrickleRetries
+    static func canCancel(used: Int) -> Bool { used < maxCancels }
+}
+
 /// Upstream segment answers that mean the baked-in token/address is dead: retrying the same
 /// URL can never succeed, only a fresh resolve (plugin play()) can.
 enum SegmentAuthFailure {
@@ -345,7 +369,18 @@ final class Prefetcher: @unchecked Sendable {
     /// parallel (chain) without releasing the gate to bulk work (1.0.42).
     private var urgentFirstByteSeen = false
     private var urgentChainKeys: Set<String> = []
+    /// 0 = no chain yet, 1 = s+1 started, 2 = s+2 started (`SeekChainPolicy`).
+    private var urgentChainStage = 0
+    /// Shared trickle-cancel budget per segment key (prefetcher watchdog + relay).
     private var urgentTrickleRetries: [String: Int] = [:]
+    /// Speculative scrub warm-up target (1.0.43): low-priority follow started while
+    /// the user is still dragging, boosted to urgent on release, cancelled when the
+    /// drag target moves or the scrub is abandoned.
+    private var speculativeKey: String?
+    /// Seek/speculation asked for before the media playlist units were known;
+    /// honoured as soon as `setUnits` lands instead of waiting for the player.
+    private var pendingSeekPosition: Double?
+    private var pendingSpeculativePosition: Double?
     /// Set when urgent begins under `lock`; the cross-instance gate effects run after unlock.
     private var gateNotifyPending = false
     private let urgentExclusiveSeconds: TimeInterval
@@ -410,6 +445,7 @@ final class Prefetcher: @unchecked Sendable {
         // Chain downloads are not pump tasks; cancel those too (player relays keep
         // reading: cancelIfUnread only drops feeds nobody is reading).
         for (key, feed) in feeds where key != urgentKey { feed.cancelIfUnread() }
+        if speculativeKey != urgentKey { speculativeKey = nil }
         lock.unlock()
         if had { stvDiag("urgent gate: bulk prefetch cancelled token=\(token.prefix(4))") }
     }
@@ -439,6 +475,9 @@ final class Prefetcher: @unchecked Sendable {
     var urgentActive: Bool { lock.withLock { urgentUntil.map { $0 > Date() } ?? false } }
     var urgentTargetKey: String? { lock.withLock { urgentKey } }
     var urgentChainKeySet: Set<String> { lock.withLock { urgentChainKeys } }
+    var urgentChainStageSnapshot: Int { lock.withLock { urgentChainStage } }
+    var speculativeTargetKey: String? { lock.withLock { speculativeKey } }
+    func trickleCancelCount(for key: String) -> Int { lock.withLock { urgentTrickleRetries[key] ?? 0 } }
     /// Bytes downloaded so far (cached + in-flight feeds): the coordinator watchdog renews
     /// instead of failing over while this keeps growing.
     var downloadProgressBytes: Int {
@@ -485,6 +524,7 @@ final class Prefetcher: @unchecked Sendable {
                 if let n = oldSizes[oldIndex] { sizes[ni] = n }
                 if let f = oldFailures[oldIndex] { failures[ni] = f }
             }
+            if let sk = speculativeKey, index[sk] == nil { speculativeKey = nil }
             for key in Array(feeds.keys) where index[key] == nil && key != urgentKey {
                 // Keep feeds a relay is still reading: dropping the record loses de-duplication
                 // and the retry path would open a second download of the same segment.
@@ -500,7 +540,26 @@ final class Prefetcher: @unchecked Sendable {
         } else {
             units = new   // same identity, fresher tokenised URLs for future requests
         }
+        // A seek/speculation that arrived before the playlist: start its download
+        // now, ahead of the player's own request (1.0.43 commit-immediately).
+        var pendingSeekUnit: PrefetchUnit?
+        var pendingSpecPos: Double?
+        if !units.isEmpty, units.allSatisfy({ $0.range == nil }) {
+            if pendingSeekPosition != nil {
+                pendingSeekUnit = units[PrefetchPlanner.startIndex(units, time: position)]
+                pendingSeekPosition = nil
+                pendingSpeculativePosition = nil
+            } else if let pos = pendingSpeculativePosition {
+                pendingSpecPos = pos
+                pendingSpeculativePosition = nil
+            }
+        }
         lock.unlock()
+        if let pendingSeekUnit {
+            _ = follow(pendingSeekUnit, urgent: true)
+        } else if let pendingSpecPos {
+            _ = speculatePosition(pendingSpecPos)
+        }
         pump()
     }
 
@@ -517,13 +576,26 @@ final class Prefetcher: @unchecked Sendable {
         return PrefetchUnit(key: key, url: upstream, range: nil, start: 0, duration: 0)
     }
 
-    func setPosition(_ seconds: Double) {
+    func setPosition(_ seconds: Double, seek: Bool = false) {
         lock.lock()
         position = seconds
         let s = PrefetchPlanner.startIndex(units, time: seconds)
         let old = start
         let changed = s != start
         start = s
+        // Commit-immediately (1.0.43): a seek starts the target segment's urgent
+        // download right here instead of waiting for the player to ask the proxy
+        // for it (that serial wait was seconds on a slow CDN). `follow` de-dupes:
+        // a speculative/bulk feed already running is joined and boosted.
+        var targetUnit: PrefetchUnit?
+        if seek {
+            pendingSpeculativePosition = nil
+            if units.isEmpty {
+                pendingSeekPosition = seconds
+            } else if units.allSatisfy({ $0.range == nil }), units.indices.contains(s) {
+                targetUnit = units[s]
+            }
+        }
         if changed { // seek: drop downloads outside the new playhead window (both backward and forward jumps)
             let jump = s < old || s > old + 1
             if jump {
@@ -549,7 +621,14 @@ final class Prefetcher: @unchecked Sendable {
                 cancelStaleRelaysLocked(around: s)
                 stvDiag("seek pos=\(Int(seconds))s unit \(old)->\(s) exclusive pumpInFlight=\(inFlight.count)")
             }
+        } else if seek, let targetUnit, urgentKey != targetUnit.key {
+            // Same/next-segment seek: no jump, but the player is about to wait on
+            // this segment — same absolute priority as a jump target.
+            cancelBulkLocked(exceptKey: targetUnit.key)
+            beginUrgentLocked(key: targetUnit.key)
+            cancelStaleRelaysLocked(around: s)
         }
+        if seek { cancelSpeculationLocked(except: targetUnit?.key) }
         // Playhead moved past the urgent segment: it is buffered and playing, release.
         var released = false
         if let key = urgentKey, let ui = index[key], s > ui {
@@ -558,7 +637,72 @@ final class Prefetcher: @unchecked Sendable {
         }
         lock.unlock()
         flushGateNotify()
+        if let targetUnit {
+            if cached(targetUnit.key) != nil {
+                endUrgentExclusive(for: targetUnit.key)
+            } else {
+                _ = follow(targetUnit, urgent: true)
+            }
+        }
         if released { Self.pumpAll() } else { pump() }
+    }
+
+    /// Scrub warm-up (1.0.43): while the user drags, start the would-be target
+    /// segment at bulk priority so release joins a download already in flight
+    /// instead of opening one cold. Moving the drag cancels the old speculation;
+    /// committing boosts it via `setPosition(seek:)`/`follow(urgent:)`.
+    @discardableResult
+    func speculatePosition(_ seconds: Double) -> Bool {
+        lock.lock()
+        guard !stopped else { lock.unlock(); return false }
+        guard !units.isEmpty else {
+            pendingSpeculativePosition = seconds
+            lock.unlock()
+            return false
+        }
+        guard units.allSatisfy({ $0.range == nil }) else { lock.unlock(); return false }
+        let unit = units[PrefetchPlanner.startIndex(units, time: seconds)]
+        if speculativeKey == unit.key, let f = feeds[unit.key], !f.hasFailed, !f.isAbandoned {
+            lock.unlock()
+            return true
+        }
+        // Already the urgent target or a chain segment: nothing to warm up.
+        if urgentKey == unit.key || urgentChainKeys.contains(unit.key) {
+            lock.unlock()
+            return true
+        }
+        cancelSpeculationLocked(except: unit.key)
+        speculativeKey = unit.key
+        lock.unlock()
+        // Low priority (`open`, not `openUrgent`); blocked (nil) while another
+        // seek target owns the CDN — speculation must never steal from it.
+        if cached(unit.key) != nil {
+            lock.withLock { if speculativeKey == unit.key { speculativeKey = nil } }
+            return true
+        }
+        guard follow(unit) != nil else {
+            lock.withLock { if speculativeKey == unit.key { speculativeKey = nil } }
+            return false
+        }
+        stvDiag("scrub speculate \(stvDiagTarget(unit.url))")
+        return true
+    }
+
+    /// Scrub abandoned (interrupted gesture / episode change): drop the warm-up.
+    func cancelSpeculation() {
+        lock.lock()
+        pendingSpeculativePosition = nil
+        cancelSpeculationLocked(except: nil)
+        lock.unlock()
+    }
+
+    /// `lock` is held. Cancel the speculative feed unless it is `except` (being
+    /// boosted to urgent), already urgent/chain, or being read by a relay.
+    private func cancelSpeculationLocked(except: String?) {
+        guard let key = speculativeKey else { return }
+        speculativeKey = nil
+        guard key != except, key != urgentKey, !urgentChainKeys.contains(key) else { return }
+        feeds[key]?.cancelIfUnread()
     }
 
     /// `lock` is held. Force-cancel feeds a relay is still reading outside `[s, s+2]`
@@ -590,8 +734,15 @@ final class Prefetcher: @unchecked Sendable {
             urgentBeganAt = now
             urgentLastReceived = 0
             urgentFirstByteSeen = false
+            if newTarget {
+                // New urgent episode: fresh trickle budget, except the new target
+                // and the old chain keep theirs — a handover/player request for
+                // s+1 must not reset the cancels already spent on it.
+                let keep = Set([key].compactMap { $0 }).union(urgentChainKeys)
+                urgentTrickleRetries = urgentTrickleRetries.filter { keep.contains($0.key) }
+            }
             urgentChainKeys = []
-            if newTarget { urgentTrickleRetries = [:] }
+            urgentChainStage = 0
         }
         // Every begin — including a same-key head retry — is progress: the relay is still
         // actively trying to land this segment, so the no-progress clock restarts.
@@ -608,7 +759,8 @@ final class Prefetcher: @unchecked Sendable {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
                 guard let self, !Task.isCancelled else { return }
-                // 0 = superseded, 1 = hold, 2 = release, 3 = first byte: start chain.
+                // 0 = superseded, 1 = hold, 2 = release, 3 = first byte,
+                // 4 = chain may be due (target progress crossed a threshold).
                 let outcome: Int = self.lock.withLock {
                     guard self.urgentGeneration == generation, self.urgentUntil != nil else { return 0 }
                     let now = Date()
@@ -633,10 +785,12 @@ final class Prefetcher: @unchecked Sendable {
                         self.urgentKey = nil; self.urgentUntil = nil; self.urgentTimer = nil
                         self.urgentBeganAt = nil; self.urgentLastProgressAt = nil
                         self.urgentFirstByteSeen = false; self.urgentChainKeys = []
+                        self.urgentChainStage = 0; self.urgentTrickleRetries = [:]
                         return 2
                     }
                     self.urgentUntil = now.addingTimeInterval(max(self.urgentExclusiveSeconds, 15))
-                    return firstByte ? 3 : 1
+                    if firstByte { return 3 }
+                    return (self.urgentFirstByteSeen && self.urgentChainStage < 2) ? 4 : 1
                 }
                 if outcome == 0 { return }
                 if outcome == 2 {
@@ -647,6 +801,7 @@ final class Prefetcher: @unchecked Sendable {
                 }
                 self.gateRegister(until: Date().addingTimeInterval(max(self.urgentExclusiveSeconds, 15)))
                 if outcome == 3, let key = self.urgentTargetKey { self.noteUrgentFirstByte(for: key) }
+                if outcome == 4, let key = self.urgentTargetKey { self.evaluateChain(for: key) }
             }
         }
     }
@@ -660,32 +815,85 @@ final class Prefetcher: @unchecked Sendable {
         urgentLastReceived = 0
         urgentFirstByteSeen = false
         urgentChainKeys = []
+        urgentChainStage = 0
+        urgentTrickleRetries = [:]
         urgentGeneration += 1
         urgentTimer?.cancel()
         urgentTimer = nil
         gateUnregister()
     }
 
-    /// Target segment's first byte reached the player: the next two segments may now
-    /// prefetch in parallel (chain) while the gate stays closed to all other bulk work.
-    /// Before the first byte they would only compete with the segment being waited on.
+    /// Target segment's first byte reached the player. Chain segments no longer
+    /// start here (1.0.43): s+1 waits for the target to be half in, s+2 for it
+    /// to complete (`SeekChainPolicy`), so the first frame gets the CDN alone.
+    /// Idempotent: later calls re-evaluate the chain against current progress.
     func noteUrgentFirstByte(for key: String) {
-        let chain: [PrefetchUnit] = lock.withLock {
-            guard urgentUntil != nil, urgentKey == key, !urgentFirstByteSeen else { return [] }
+        let ok: Bool = lock.withLock {
+            guard urgentUntil != nil, urgentKey == key else { return false }
             urgentFirstByteSeen = true
             urgentLastProgressAt = Date()
-            guard let i = index[key] else { return [] }
-            let next = [i + 1, i + 2].filter { units.indices.contains($0) }.map { units[$0] }
-            urgentChainKeys = Set(next.map(\.key))
-            return next.filter { unit in
-                guard let j = index[unit.key] else { return true }
-                return sizes[j] == nil && (failures[j] ?? 0) < 2
-            }
+            return true
         }
-        for unit in chain {
+        if ok { evaluateChain(for: key) }
+    }
+
+    /// Start whichever chain segments the target's progress now allows.
+    func evaluateChain(for key: String) {
+        let toStart: [PrefetchUnit] = lock.withLock {
+            guard urgentUntil != nil, urgentKey == key, let i = index[key] else { return [] }
+            let feed = feeds[key]
+            let received = feed?.progress.received ?? 0
+            let expected = feed?.progress.expected ?? -1
+            let completed = sizes[i] != nil || (expected > 0 && Int64(received) >= expected)
+            guard urgentFirstByteSeen || completed else { return [] }
+            let estimate = sizes.isEmpty ? 1_500_000 : sizes.values.reduce(0, +) / sizes.count
+            var out: [PrefetchUnit] = []
+            if urgentChainStage < 1,
+               SeekChainPolicy.shouldStartNext(received: received, expected: expected,
+                                               estimate: estimate, completed: completed) {
+                urgentChainStage = 1
+                if units.indices.contains(i + 1), sizes[i + 1] == nil, (failures[i + 1] ?? 0) < 2 {
+                    urgentChainKeys.insert(units[i + 1].key)
+                    out.append(units[i + 1])
+                }
+            }
+            if urgentChainStage < 2, SeekChainPolicy.shouldStartSecond(completed: completed) {
+                urgentChainStage = 2
+                if units.indices.contains(i + 2), sizes[i + 2] == nil, (failures[i + 2] ?? 0) < 2 {
+                    urgentChainKeys.insert(units[i + 2].key)
+                    out.append(units[i + 2])
+                }
+            }
+            return out
+        }
+        for unit in toStart where cached(unit.key) == nil {
             stvDiag("urgent chain prefetch \(stvDiagTarget(unit.url))")
             _ = follow(unit)   // chain keys are exempt from the urgent block in `follow`
         }
+    }
+
+    /// Claim one trickle cancel from the shared per-segment budget (1.0.43).
+    /// Both the prefetcher watchdog and the player relay ask here, so the same
+    /// segment is cancelled at most `TrickleCancelBudgetPolicy.maxCancels`
+    /// times per urgent episode in total. Cancelling the urgent target first
+    /// pauses the chain (its feeds are dropped unread) so the retry/Range
+    /// resume is observed without chain downloads splitting the bandwidth;
+    /// the chain re-arms only when the new attempt passes the old progress.
+    func claimTrickleCancel(for key: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let used = urgentTrickleRetries[key] ?? 0
+        guard TrickleCancelBudgetPolicy.canCancel(used: used) else { return false }
+        urgentTrickleRetries[key] = used + 1
+        if key == urgentKey { pauseChainLocked() }
+        return true
+    }
+
+    /// `lock` is held.
+    private func pauseChainLocked() {
+        for key in urgentChainKeys { feeds[key]?.cancelIfUnread() }
+        urgentChainKeys = []
+        urgentChainStage = 0
+        urgentFirstByteSeen = false
     }
 
     /// The player is waiting on this segment now. Also used for player requests that bypass
@@ -697,6 +905,7 @@ final class Prefetcher: @unchecked Sendable {
         beginUrgentLocked(key: key)
         let target = index[key]
         cancelBulkLocked(exceptKey: key)
+        cancelSpeculationLocked(except: key)
         lock.unlock()
         flushGateNotify()
         stvDiag("urgent player request key=\(key.prefix(8)) index=\(target.map(String.init) ?? "miss")")
@@ -769,6 +978,9 @@ final class Prefetcher: @unchecked Sendable {
     func stop() {
         lock.lock()
         stopped = true
+        speculativeKey = nil
+        pendingSeekPosition = nil
+        pendingSpeculativePosition = nil
         clearUrgentLocked()
         inFlight.values.forEach { $0.task.cancel() }; inFlight = [:]
         let running = feeds.values
@@ -817,6 +1029,7 @@ final class Prefetcher: @unchecked Sendable {
             // download inside the old window no longer survives a seek (1.0.42). Chain
             // segments of a *previous* target are bulk now too and go with it.
             cancelBulkLocked(exceptKey: unit.key)
+            cancelSpeculationLocked(except: unit.key)
             for key in Array(feeds.keys) where key != unit.key && !urgentChainKeys.contains(key) {
                 if let j = index[key], let t = target, j < t || j > t + 2 {
                     feeds[key]?.cancelIfUnread()
@@ -857,16 +1070,23 @@ final class Prefetcher: @unchecked Sendable {
             if let d, cacheable { store.put(token, unit.key, d) }
             self.lock.withLock {
                 if self.feeds[unit.key] === feed { self.feeds[unit.key] = nil }
-                if let d, cacheable, let i { self.sizes[i] = d.count }
+                if self.speculativeKey == unit.key { self.speculativeKey = nil }
+                if let d, cacheable, let i {
+                    self.sizes[i] = d.count
+                    self.urgentTrickleRetries[unit.key] = nil   // complete: budget spent is moot
+                }
                 if d != nil, !cacheable, let i { self.failures[i, default: 0] += 1 }
             }
             if d != nil, !cacheable {
                 stvDiag("segment not cached (mime=\(feed.mime ?? "-") bytes=\(d?.count ?? 0)) \(stvDiagTarget(unit.url))")
             }
             if d != nil {
-                // Chain target finished without a player relay: hand the gate on (or
-                // release it) instead of leaving it held until the watchdog.
-                if self.urgentTargetKey == unit.key { self.endUrgentExclusive(for: unit.key) }
+                // Target complete: s+2 may start now (chain deferral), then hand
+                // the gate on (or release it) instead of leaving it held.
+                if self.urgentTargetKey == unit.key {
+                    self.evaluateChain(for: unit.key)
+                    self.endUrgentExclusive(for: unit.key)
+                }
                 self.pump()
             }
         }
@@ -877,7 +1097,7 @@ final class Prefetcher: @unchecked Sendable {
     /// Trickle watchdog for urgent/chain feeds (1.0.42): a download sustaining less than
     /// the segment bitrate for the whole window is cancelled so the relay retries on a
     /// fresh connection (Range resume) instead of trickling forever below playback rate.
-    /// Bounded per urgent target; after the budget the relay's own pacing decides.
+    /// Bounded by the shared per-segment budget (`claimTrickleCancel`).
     private func watchTrickle(_ unit: PrefetchUnit, _ feed: SegmentFeed) {
         Task { [weak self] in
             while !Task.isCancelled {
@@ -893,13 +1113,9 @@ final class Prefetcher: @unchecked Sendable {
                     segmentBytes: progress.expected, segmentDuration: unit.duration)
                 guard RelayPacing.isTrickle(received: progress.received, expected: progress.expected,
                                             elapsed: firstByteAge, requiredBytesPerSecond: required) else { continue }
-                let allowed: Bool = self.lock.withLock {
-                    let n = self.urgentTrickleRetries[unit.key, default: 0]
-                    guard n < RelayPacing.maxTrickleRetries else { return false }
-                    self.urgentTrickleRetries[unit.key] = n + 1
-                    return true
-                }
-                guard allowed else { return }
+                // Shared budget with the relay (1.0.43): whoever claims first
+                // cancels; once spent, nobody cancels this segment again.
+                guard self.claimTrickleCancel(for: unit.key) else { return }
                 stvDiag("trickle cancel \(stvDiagTarget(unit.url)) received=\(progress.received)/\(progress.expected) elapsed=\(Int(firstByteAge))s")
                 self.dropFeed(for: unit.key, feed)
                 feed.cancel()

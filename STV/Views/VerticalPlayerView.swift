@@ -277,10 +277,12 @@ struct PlayerScreen: View {
                             .position(x: full.width / 2, y: (landscape ? 24 : ins.top + 10) + 18)
                             .transition(.opacity).allowsHitTesting(false)
                     }
-                    HiddenVolumeView(adjuster: adjuster)
-                        .frame(width: 160, height: 36)
-                        .offset(x: -3000, y: -3000)
-                        .allowsHitTesting(false)
+                    if adjuster.volumeBridgeMounted {
+                        HiddenVolumeView(adjuster: adjuster)
+                            .frame(width: 160, height: 36)
+                            .offset(x: -3000, y: -3000)
+                            .allowsHitTesting(false)
+                    }
                     if speedMode {
                         PlayerSpeedHUD(rate: previewRate, pendingLock: pendingLock, pendingCancel: pendingCancel,
                                        hasLockedRate: co.lockedRate != nil)

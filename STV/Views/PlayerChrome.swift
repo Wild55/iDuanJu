@@ -214,6 +214,7 @@ struct PlayerProgressBar: View {
         }
         clock.scrubPreview = nil
         scrubbing = false
+        co.cancelScrubPreview()
     }
 
     private func scrubGesture(width w: CGFloat, duration: Double, played: Double) -> some Gesture {
@@ -227,6 +228,7 @@ struct PlayerProgressBar: View {
                 let next = min(1, max(0, v.location.x / max(1, w)))
                 drag = next
                 clock.scrubPreview = next * duration
+                co.scrubPreview(fraction: next)   // debounced warm-up of the drag target
                 onInteract()
             }
             .onEnded { v in

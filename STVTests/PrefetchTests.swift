@@ -345,20 +345,110 @@ final class PrefetchTests: XCTestCase {
         pf.stop(); gate.release(100)
     }
 
-    /// C: first byte opens the +1/+2 chain without releasing the gate; completing the
-    /// target hands the gate to the next segment, and it only releases once the buffer
-    /// is two segments ahead.
+    /// C (deferred chain, 1.0.43): the target's first byte alone opens no chain —
+    /// s+1 waits for the target to be half in, s+2 for it to complete — and the
+    /// gate is not released to bulk meanwhile.
     func testUrgentChainAndGateHandover() async {
         let gate = FetchGate()
-        let pf = gatedPrefetcher(gate)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pf-\(UUID().uuidString)")
+        let store = PrefetchStore(root: dir)
+        let pf = Prefetcher(token: "t", budget: 100_000_000, headers: [:], store: store,
+                            urgentExclusiveSeconds: 30) { unit, _ in
+            await gate.wait(key: unit.key)
+            return Data(count: 1000)
+        }
         let u = units(20)
         pf.setUnits(u)
         await waitUntil { gate.started.count == 2 }
         _ = pf.follow(u[5], urgent: true)
         gate.release(2)
         pf.noteUrgentFirstByte(for: "k5")
-        XCTAssertEqual(pf.urgentChainKeySet, ["k6", "k7"])
+        XCTAssertEqual(pf.urgentChainKeySet, [], "chain started on first byte, splitting bandwidth")
+        XCTAssertEqual(pf.urgentChainStageSnapshot, 0)
         XCTAssertTrue(pf.urgentActive, "first byte released the gate to bulk")
+        // Target complete: both chain segments may start now.
+        store.put("t", "k5", Data(count: 1000)); _ = pf.cached("k5")
+        pf.noteUrgentFirstByte(for: "k5")
+        XCTAssertEqual(pf.urgentChainKeySet, ["k6", "k7"])
+        XCTAssertEqual(pf.urgentChainStageSnapshot, 2)
+        XCTAssertTrue(pf.urgentActive, "chain completion released the gate to bulk")
+        pf.stop(); gate.release(100)
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    /// Chain thresholds: s+1 at >=50% of the target (or half a typical segment
+    /// when the length is unknown), s+2 only once the target is complete.
+    func testSeekChainPolicyDefersSecondSegment() {
+        XCTAssertFalse(SeekChainPolicy.shouldStartNext(
+            received: 2_999_999, expected: 6_000_000, estimate: 6_000_000, completed: false))
+        XCTAssertTrue(SeekChainPolicy.shouldStartNext(
+            received: 3_000_000, expected: 6_000_000, estimate: 6_000_000, completed: false))
+        XCTAssertFalse(SeekChainPolicy.shouldStartNext(
+            received: 100_000, expected: -1, estimate: 2_000_000, completed: false),
+            "unknown length: first bytes must not open the chain")
+        XCTAssertTrue(SeekChainPolicy.shouldStartNext(
+            received: 1_000_000, expected: -1, estimate: 2_000_000, completed: false))
+        XCTAssertTrue(SeekChainPolicy.shouldStartNext(
+            received: 0, expected: -1, estimate: 2_000_000, completed: true))
+        XCTAssertFalse(SeekChainPolicy.shouldStartSecond(completed: false))
+        XCTAssertTrue(SeekChainPolicy.shouldStartSecond(completed: true))
+    }
+
+    /// Shared trickle budget (1.0.43): prefetcher watchdog + relay together may
+    /// cancel a segment at most twice per urgent episode; claiming a cancel of
+    /// the urgent target pauses the chain so the retry is observed alone.
+    func testTrickleCancelBudgetSharedAndPausesChain() async {
+        XCTAssertTrue(TrickleCancelBudgetPolicy.canCancel(used: 0))
+        XCTAssertTrue(TrickleCancelBudgetPolicy.canCancel(used: 1))
+        XCTAssertFalse(TrickleCancelBudgetPolicy.canCancel(used: 2))
+        XCTAssertEqual(TrickleCancelBudgetPolicy.maxCancels, RelayPacing.maxTrickleRetries)
+
+        let gate = FetchGate()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pf-\(UUID().uuidString)")
+        let store = PrefetchStore(root: dir)
+        let pf = Prefetcher(token: "t", budget: 100_000_000, headers: [:], store: store,
+                            urgentExclusiveSeconds: 30) { unit, _ in
+            await gate.wait(key: unit.key)
+            return Data(count: 1000)
+        }
+        let u = units(20)
+        pf.setUnits(u)
+        await waitUntil { gate.started.count == 2 }
+        _ = pf.follow(u[5], urgent: true)
+        gate.release(2)
+        store.put("t", "k5", Data(count: 1000)); _ = pf.cached("k5")
+        pf.noteUrgentFirstByte(for: "k5")
+        XCTAssertEqual(pf.urgentChainKeySet, ["k6", "k7"])
+        XCTAssertTrue(pf.claimTrickleCancel(for: "k5"), "first claim (either watchdog) must succeed")
+        XCTAssertEqual(pf.urgentChainKeySet, [], "chain not paused before cancelling the target")
+        XCTAssertEqual(pf.urgentChainStageSnapshot, 0)
+        XCTAssertTrue(pf.claimTrickleCancel(for: "k5"), "second claim must succeed")
+        XCTAssertFalse(pf.claimTrickleCancel(for: "k5"), "third cancel exceeds the shared budget")
+        XCTAssertEqual(pf.trickleCancelCount(for: "k5"), 2)
+        // A different segment has its own budget.
+        XCTAssertTrue(pf.claimTrickleCancel(for: "k6"))
+        pf.stop(); gate.release(100)
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    /// Commit-immediately + speculation bookkeeping (1.0.43): a seek names its
+    /// urgent target synchronously (download starts in setPosition, not on the
+    /// player's later request); speculation without a feed opener is a no-op.
+    func testSetPositionSeekTargetsUrgentImmediately() async {
+        let gate = FetchGate()
+        let pf = gatedPrefetcher(gate)
+        pf.setUnits(units(20))
+        await waitUntil { gate.started.count == 2 }
+        XCTAssertFalse(pf.speculatePosition(36), "no feed opener: speculation must not pretend")
+        XCTAssertNil(pf.speculativeTargetKey)
+        pf.cancelSpeculation()
+        pf.setPosition(36, seek: true)      // jump to unit 6
+        XCTAssertTrue(pf.urgentActive)
+        XCTAssertEqual(pf.urgentTargetKey, "k6")
+        XCTAssertEqual(pf.inFlightCount, 0, "bulk survived the seek commit")
+        gate.release(2)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(gate.started.count, 2, "bulk restarted during urgent-exclusive")
         pf.stop(); gate.release(100)
     }
 

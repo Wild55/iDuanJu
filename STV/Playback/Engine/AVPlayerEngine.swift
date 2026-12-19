@@ -381,13 +381,18 @@ import UIKit
         if player.rate != 0 { player.rate = r }
     }
 
-    private var seekingCount = 0
+    /// Outstanding seek ids: `isSeeking` stays true until each seek's completion
+    /// fires (a cancelled seek completes with false), even though `seek` itself
+    /// no longer awaits completion.
+    private var outstandingSeeks: Set<Int> = []
+    private var seekSerial = 0
 
     func seek(to seconds: Double) async {
         guard let item = player.currentItem, item.status != .failed else { return }
         let gen = generation
-        seekingCount += 1
-        defer { seekingCount = max(0, seekingCount - 1) }
+        seekSerial += 1
+        let serial = seekSerial
+        outstandingSeeks.insert(serial)
         transport.suppress(for: 0.4)
         player.volume = 1.0
         // Lower the forward-buffer bar until the seek target renders, then restore
@@ -396,24 +401,41 @@ import UIKit
         if !prefersLowLatency { item.preferredForwardBufferDuration = 2 }
         awaitingFirstPlay = true
         loadedStart = max(0, seconds)
+        let wasPlaying = player.timeControlStatus != .paused
+        // Latest target wins now (1.0.43): cancel any pending seek and issue this
+        // one immediately instead of queueing behind a seek still waiting for its
+        // segment; do not await completion before playImmediately, or the player
+        // sits paused until the whole seek lands.
+        item.cancelPendingSeeks()
         // 0.75 s tolerance: frame-exact seeks force AVPlayer to fetch/decode from a precise
         // point on a slow CDN; landing within a GOP of the target starts far sooner.
         let tol = CMTime(seconds: 0.75, preferredTimescale: 600)
-        _ = await item.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
-        if generation == gen {
-            transport.suppress(for: 0.25)
-            restoreForwardBufferWhenPlaying(gen: gen)
-            // Still meant to be playing: start on the first decodable data at the
-            // target rather than waiting to accumulate the forward buffer.
-            if player.timeControlStatus != .paused {
-                awaitingFirstPlay = false
-                player.playImmediately(atRate: player.defaultRate > 0 ? player.defaultRate : 1)
+        item.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600),
+                  toleranceBefore: tol, toleranceAfter: tol) { [weak self] finished in
+            Task { @MainActor in
+                guard let self else { return }
+                self.outstandingSeeks.remove(serial)
+                guard finished, self.generation == gen, serial == self.seekSerial,
+                      self.player.currentItem === item else { return }
+                self.transport.suppress(for: 0.25)
+                self.restoreForwardBufferWhenPlaying(gen: gen)
+                if self.player.timeControlStatus != .paused {
+                    self.awaitingFirstPlay = false
+                    self.player.playImmediately(atRate: self.player.defaultRate > 0 ? self.player.defaultRate : 1)
+                }
             }
+        }
+        if wasPlaying {
+            // Start on the first decodable data at the target rather than waiting
+            // for the seek to complete / the forward buffer to accumulate.
+            awaitingFirstPlay = false
+            player.playImmediately(atRate: player.defaultRate > 0 ? player.defaultRate : 1)
         }
     }
 
     func stop() {
-        seekingCount = 0
+        outstandingSeeks = []
+        seekSerial += 1
         transport.acceptingRequests = false
         transport.suppress(for: 0.5)
         generation += 1
@@ -508,7 +530,7 @@ import UIKit
             }
         }
     }
-    var isSeeking: Bool { seekingCount > 0 }
+    var isSeeking: Bool { !outstandingSeeks.isEmpty }
     var isWaiting: Bool { player.timeControlStatus == .waitingToPlayAtSpecifiedRate }
     var isPaused: Bool { player.timeControlStatus == .paused }
     var muted: Bool { get { player.isMuted } set { player.isMuted = newValue } }

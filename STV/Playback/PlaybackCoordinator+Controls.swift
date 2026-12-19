@@ -150,8 +150,38 @@ extension PlaybackCoordinator {
         subtitleSelected = id
     }
 
+    /// Scrub warm-up (1.0.43): dragging used to download nothing until release,
+    /// then the target segment started cold. Debounce ~200 ms of drag stillness,
+    /// then pre-download the would-be target segment at low priority; moving on
+    /// cancels the old speculation, releasing boosts it to urgent (seek below).
+    func scrubPreview(fraction: Double) {
+        guard duration > 0, !isLive else { return }
+        let target = max(0, min(duration, duration * fraction))
+        scrubWarmTask?.cancel()
+        let token = activation
+        scrubWarmTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled, let self, self.activation == token else { return }
+            guard let i = self.readyIndex ?? self.current, let tok = self.prefetchTokens[i],
+                  self.chosen[i]?.kind.isProgressiveMP4 != true,
+                  LocalHLSProxy.shared.tdSession(tok) == nil else { return }
+            LocalHLSProxy.shared.speculatePosition(tok, target)
+        }
+    }
+
+    /// Scrub abandoned without a seek: drop any warm-up download.
+    func cancelScrubPreview() {
+        scrubWarmTask?.cancel()
+        scrubWarmTask = nil
+        if let i = readyIndex ?? current, let tok = prefetchTokens[i] {
+            LocalHLSProxy.shared.cancelSpeculation(tok)
+        }
+    }
+
     func seek(fraction: Double) {
         guard duration > 0, !isLive else { return }
+        scrubWarmTask?.cancel()
+        scrubWarmTask = nil
         startTimer()
         let now = CACurrentMediaTime()
         let target = max(0, min(duration, duration * fraction))
@@ -163,15 +193,24 @@ extension PlaybackCoordinator {
         if let i = readyIndex ?? current, let src = openedSource ?? prepared[i] {
             armSeekWatchdog(i, src: src, target: target, token: activation)
         }
-        enqueueSeek(to: target)
+        // Download first, player second (1.0.43): the target segment's urgent
+        // download starts now (joining/boosting any scrub warm-up), instead of
+        // waiting for the engine seek to make the player ask the proxy for it.
         updatePrefetch(at: target, force: true)
+        enqueueSeek(to: target)
     }
 
-    /// Coalesces rapid scrubber taps so at most one engine seek is in flight at a time, preventing
-    /// CoreMedia / AudioUnit audio-renderer drops caused by overlapping cancelled seeks.
+    /// Latest seek wins immediately (1.0.43): a new target cancels the in-flight
+    /// seek loop instead of queueing behind a seek that may wait tens of seconds
+    /// for its segment; the engine cancels its pending seek and issues the new
+    /// target at once (AVPlayer `cancelPendingSeeks`, MPV seek is fire-and-forget).
     func enqueueSeek(to target: Double) {
         pendingSeekTarget = target
-        guard seekTask == nil else { return }
+        if seekTask != nil {
+            seekTask?.cancel()
+            seekTask = nil
+            seekTaskID = nil
+        }
         let token = activation
         let taskID = UUID()
         seekTaskID = taskID
@@ -227,7 +266,7 @@ extension PlaybackCoordinator {
         if chosen[i]?.kind.isProgressiveMP4 == true, duration > 0, let st = LocalHLSProxy.shared.status(tok), st.total >= 0 {
             pos = (t / duration) * Double(LocalHLSProxy.shared.mp4Chunks(tok))
         } else { pos = t }
-        LocalHLSProxy.shared.setPosition(tok, pos)
+        LocalHLSProxy.shared.setPosition(tok, pos, seek: force)
         if let st = LocalHLSProxy.shared.status(tok) {
             let until = chosen[i]?.kind.isProgressiveMP4 == true
                 ? min(duration, st.until / Double(max(1, LocalHLSProxy.shared.mp4Chunks(tok))) * duration) : st.until

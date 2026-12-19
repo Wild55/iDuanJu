@@ -389,7 +389,16 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
-    func setPosition(_ token: String, _ seconds: Double) { route(token)?.prefetcher?.setPosition(seconds) }
+    func setPosition(_ token: String, _ seconds: Double, seek: Bool = false) {
+        route(token)?.prefetcher?.setPosition(seconds, seek: seek)
+    }
+
+    /// Scrub warm-up (1.0.43): low-priority download of the drag target segment.
+    func speculatePosition(_ token: String, _ seconds: Double) {
+        route(token)?.prefetcher?.speculatePosition(seconds)
+    }
+
+    func cancelSpeculation(_ token: String) { route(token)?.prefetcher?.cancelSpeculation() }
 
     /// Any stream's seek target currently owns the CDN (global urgent gate).
     var urgentGateActive: Bool { Prefetcher.urgentGateActive }
@@ -683,6 +692,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                                            onRelayEnd: { pf.endUrgentExclusive(for: unit.key) },
                                            onFirstByte: { pf.noteUrgentFirstByte(for: unit.key) },
                                            headTimeout: 5, token: segs[0], segmentDuration: unit.duration,
+                                           claimTrickleCancel: { pf.claimTrickleCancel(for: unit.key) },
                                            retry: { pf.follow(unit, urgent: true) })
                     }
                 }
@@ -716,6 +726,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                                    onRelayEnd: { pf.endUrgentExclusive(for: unit.key) },
                                    onFirstByte: { pf.noteUrgentFirstByte(for: unit.key) },
                                    headTimeout: 5, token: segs[0], segmentDuration: unit.duration,
+                                   claimTrickleCancel: { pf.claimTrickleCancel(for: unit.key) },
                                    retry: { pf.follow(unit, urgent: true) })
             }
             // No feed (strip sites serve complete, HEAD): urgent bookkeeping in `follow` still
@@ -1180,6 +1191,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                        onHeadFail: (@Sendable (SegmentFeed) -> Void)? = nil, onClientAbort: (@Sendable (SegmentFeed) -> Void)? = nil,
                        onRelayEnd: (@Sendable () -> Void)? = nil, onFirstByte: (@Sendable () -> Void)? = nil,
                        headTimeout: TimeInterval? = nil, token: String? = nil, segmentDuration: Double = 0,
+                       claimTrickleCancel: (@Sendable () -> Bool)? = nil,
                        retry: @escaping @Sendable () -> SegmentFeed?) async {
         let body = Task<RelayOutcome, Never> {
             var feed = first
@@ -1291,8 +1303,17 @@ final class LocalHLSProxy: @unchecked Sendable {
             if isHead { return .completed(truncated: false) }
             var offset = 0
             var dropped = false
-            var trickleRetries = 0
             var trickleExhausted = false
+            // Shared trickle-cancel budget (1.0.43): prefetcher watchdog and this
+            // relay claim from the same per-segment pool (total cancels <= 2).
+            // Relays without a prefetcher fall back to a local pool of the same size.
+            var localTrickleCancels = 0
+            func claimTrickle() -> Bool {
+                if let claimTrickleCancel { return claimTrickleCancel() }
+                guard TrickleCancelBudgetPolicy.canCancel(used: localTrickleCancels) else { return false }
+                localTrickleCancels += 1
+                return true
+            }
             let requiredRate = RelayPacing.requiredBytesPerSecond(
                 segmentBytes: Int64(known), segmentDuration: segmentDuration)
             while left > 0 {
@@ -1335,20 +1356,21 @@ final class LocalHLSProxy: @unchecked Sendable {
                     onFirstByte?()
                     stvDiag("relay first byte attempt-elapsed=\(String(format: "%.2f", Date().timeIntervalSince(relayStart)))s")
                 }
-                // Trickle watchdog (1.0.42): bytes keep arriving so the stall watchdog
-                // never fires, but below segment bitrate the player can never catch up.
-                // Cancel and Range-resume on a fresh connection, at most
-                // `maxTrickleRetries` times; after that fail into coordinator failover
-                // (refresh/other line) instead of trickling forever.
+                // Trickle watchdog (1.0.42, shared budget 1.0.43): bytes keep
+                // arriving so the stall watchdog never fires, but below segment
+                // bitrate the player can never catch up. Claim a cancel from the
+                // shared budget and Range-resume on a fresh connection; once the
+                // budget is spent, do not cancel again — close this relay
+                // truncated (coordinator failover) and let the feed keep caching
+                // in the background instead of restarting it yet again.
                 if let age = feed.firstByteAge,
                    RelayPacing.isTrickle(received: feed.progress.received,
                                          expected: Int64(known), elapsed: age,
                                          requiredBytesPerSecond: requiredRate) {
-                    stvDiag("relay trickle received=\(feed.progress.received)/\(known) elapsed=\(Int(age))s retries=\(trickleRetries)")
-                    feed.cancel()
-                    onHeadFail?(feed)
-                    if trickleRetries < RelayPacing.maxTrickleRetries {
-                        trickleRetries += 1
+                    stvDiag("relay trickle received=\(feed.progress.received)/\(known) elapsed=\(Int(age))s")
+                    if claimTrickle() {
+                        feed.cancel()
+                        onHeadFail?(feed)
                     } else {
                         trickleExhausted = true
                     }
@@ -1440,13 +1462,9 @@ final class LocalHLSProxy: @unchecked Sendable {
                            RelayPacing.isTrickle(received: tailFeed.progress.received,
                                                  expected: Int64(wantEnd - rangeStart + 1), elapsed: age,
                                                  requiredBytesPerSecond: requiredRate) {
-                            stvDiag("relay resume trickle received=\(tailFeed.progress.received) elapsed=\(Int(age))s retries=\(trickleRetries)")
+                            stvDiag("relay resume trickle received=\(tailFeed.progress.received) elapsed=\(Int(age))s")
                             tailDropped = true
-                            if trickleRetries < RelayPacing.maxTrickleRetries {
-                                trickleRetries += 1
-                            } else {
-                                trickleExhausted = true
-                            }
+                            if !claimTrickle() { trickleExhausted = true }
                             break
                         }
                     }

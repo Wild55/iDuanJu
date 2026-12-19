@@ -11,6 +11,10 @@ enum AdjustSide { case brightness, volume }
 @MainActor
 final class PlayerAdjuster: ObservableObject {
     @Published var hud: (side: AdjustSide, value: Double)?
+    /// The hidden MPVolumeView swallows the system volume HUD for as long as it
+    /// is mounted, so it is mounted only during a volume gesture (1.0.43);
+    /// hardware-button volume changes outside the gesture show the system HUD.
+    @Published var volumeBridgeMounted = false
     private var originalBrightness: CGFloat?
     private var startValue: Double = 0
     private var lastAppliedVolume: Double = -1
@@ -52,9 +56,11 @@ final class PlayerAdjuster: ObservableObject {
         hideTask?.cancel()
         switch side {
         case .brightness:
+            volumeBridgeMounted = false
             if originalBrightness == nil { originalBrightness = UIScreen.main.brightness }
             startValue = Double(UIScreen.main.brightness)
         case .volume:
+            volumeBridgeMounted = true
             let session = AVAudioSession.sharedInstance()
             try? session.setActive(true)
             let sysVol = Double(session.outputVolume)
@@ -89,6 +95,7 @@ final class PlayerAdjuster: ObservableObject {
         if let current = hud, current.side == .volume {
             applySystemVolume(Float(current.value))
         }
+        volumeBridgeMounted = false
         hideTask = Task {
             try? await Task.sleep(for: .seconds(0.8))
             guard !Task.isCancelled else { return }
@@ -106,6 +113,7 @@ final class PlayerAdjuster: ObservableObject {
     func restoreBrightness() {
         if let b = originalBrightness { UIScreen.main.brightness = b }
         originalBrightness = nil
+        volumeBridgeMounted = false
     }
 }
 
