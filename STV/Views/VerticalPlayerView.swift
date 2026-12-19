@@ -695,7 +695,7 @@ struct PlayerScreen: View {
 
     /// Drop the previous episode's still once the new one has rendered frame 0 and the page has stopped moving.
     private func releaseHeldIfSettled() {
-        guard co.heldFrame != nil, let r = revealedIndex, r == co.current, feedSettled else { return }
+        guard co.heldFrame != nil, co.hasFirstFrame, let r = revealedIndex, r == co.current, feedSettled else { return }
         co.releaseHeldFrame()
     }
     @State private var feedSettled = true

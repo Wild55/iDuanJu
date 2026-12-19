@@ -364,7 +364,7 @@ extension PlaybackCoordinator {
             (engine as? FrozenFrameProviding)?.refreshFrozenFrameCache()
             if waiting, heldFrame == nil, let i = readyIndex, openedIndex == i {
                 freezeFrame(for: i)
-            } else if !waiting, seekHold == nil, recoveringIndex != nil, readyIndex == recoveringIndex {
+            } else if !waiting, engine.hasRenderedFrame, seekHold == nil, recoveringIndex != nil, readyIndex == recoveringIndex {
                 recoveringIndex = nil
                 heldFrame = nil
             }

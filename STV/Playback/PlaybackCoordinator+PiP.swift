@@ -219,13 +219,21 @@ extension PlaybackCoordinator {
         // Heal + fresh play() address + reopen at the same position with
         // the frozen frame up, instead of waiting for a stall watchdog.
         if backgroundDuration >= 45, !isLive, !pipActive, !restoringPiP,
+           wantsPlayback || shouldResumeFromBackground,
            let i = current, readyIndex == i || openedIndex == i {
             if shouldResumeFromBackground, !interrupted {
                 wantsPlayback = true
                 transportPaused = false
             }
             if heldFrame?.index != i { freezeFrame(for: i) } else { recoveringIndex = i }
-            reopenAfterLongBackground(i)
+            // Heal first and WAIT: registering the fresh route before the
+            // listener probe/rebind finishes can bake a dead port into it.
+            let token = activation
+            Task { [weak self] in
+                await Task.detached(priority: .userInitiated) { _ = LocalHLSProxy.shared.ensureListening() }.value
+                guard let self, self.activation == token, !self.backgrounded, self.current == i else { return }
+                self.reopenAfterLongBackground(i)
+            }
             return
         }
         resumeIfRequested()
