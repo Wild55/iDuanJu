@@ -184,6 +184,7 @@ extension PlaybackCoordinator {
         let shouldResumeFromBackground = pausedByBackground
         pausedByBackground = false
         guard backgrounded else { return }
+        let backgroundDuration = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         backgrounded = false
         backgroundedAt = nil
         midStallSeconds = 0
@@ -210,6 +211,22 @@ extension PlaybackCoordinator {
         surfaceRecoveryAttempted = false
         if !pipActive, !restoringPiP, readyIndex != nil, !engine.isVideoSurfaceHealthy {
             engine.recoverVideoSurface()
+        }
+        // Long background (1.0.46): the loopback listener may have been
+        // rebound on a new port, the baked-in segment token / plugin play()
+        // address may have expired, and MPV's surface was torn down. The
+        // in-place resume then buffers forever on a dead route (video 1).
+        // Heal + fresh play() address + reopen at the same position with
+        // the frozen frame up, instead of waiting for a stall watchdog.
+        if backgroundDuration >= 45, !isLive, !pipActive, !restoringPiP,
+           let i = current, readyIndex == i || openedIndex == i {
+            if shouldResumeFromBackground, !interrupted {
+                wantsPlayback = true
+                transportPaused = false
+            }
+            if heldFrame?.index != i { freezeFrame(for: i) } else { recoveringIndex = i }
+            reopenAfterLongBackground(i)
+            return
         }
         resumeIfRequested()
         let token = activation

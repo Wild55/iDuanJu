@@ -361,8 +361,18 @@ extension PlaybackCoordinator {
         // Previously only two call sites opted in, both gated on
         // hasFirstFrame, so black-screen-watchdog / retry / quality / line
         // reopens fell through to 正在载入分集.
+        // Resume entry (继续观看/详情继续播放, 1.0.46): first open of this
+        // episode but at a saved position — present as recovery (poster +
+        // buffering, clock at the resume point), never black 正在载入分集 0:00.
+        let resumeProgress = (!isLive && !channelList) ? LibraryStore.shared.progress(for: series) : nil
+        let resumeStart: Double? = resumeProgress.flatMap { pr in
+            (pr.episodeIndex == i && pr.seconds > 3 && (pr.duration <= 0 || pr.seconds < pr.duration - 5)) ? pr.seconds : nil
+        }
         if !isLive, openedIndex == i {
             if heldFrame?.index != i { freezeFrame(for: i) } else { recoveringIndex = i }
+        } else if resumeStart != nil {
+            recoveringIndex = i
+            heldFrame = nil
         } else if recoveringIndex != i {
             recoveringIndex = nil; heldFrame = nil
             // True episode change: the previous episode's frozen frame must
@@ -406,9 +416,9 @@ extension PlaybackCoordinator {
         }
         // Reopening the same episode (early-end / failover carry): keep showing where it
         // stopped instead of flashing back to 0:00 while the new item seeks there.
-        let carry = (!isLive && carryPosition?.index == i) ? (carryPosition?.seconds ?? 0) : 0
+        let carry = (!isLive && carryPosition?.index == i) ? (carryPosition?.seconds ?? 0) : (resumeStart ?? 0)
         startPosition = carry
-        let keptDuration = carry > 0.05 ? duration : 0
+        let keptDuration = carry > 0.05 ? max(duration, resumeProgress?.duration ?? 0) : 0
         clock.update { $0 = PlaybackSample(time: carry, duration: isLive ? 0 : max(Double(episodes[i].duration), keptDuration)) }
         for k in tasks.keys where isLive ? k != i : (k != i && k != i + 1) {
             tasks.removeValue(forKey: k)?.cancel()
@@ -661,6 +671,19 @@ extension PlaybackCoordinator {
         attempts[i]?.engines = []
         activate(i)
         return true
+    }
+
+    /// Long-background reopen (1.0.46): unconditional fresh play() address
+    /// (proxy heal happens in didBecomeActive/prepare), bypassing the
+    /// per-position refresh bucket — expiry after minutes in background is
+    /// expected, not a dead source. Position and playback intent preserved
+    /// by activate(); frozen frame already set by the caller.
+    func reopenAfterLongBackground(_ i: Int) {
+        let pos = failureResumePosition(i)
+        if !isLive, pos > 0.05 { carryPosition = (i, pos) }
+        dropAddress(i)
+        attempts[i]?.engines = []
+        activate(i)
     }
 
     /// Forgets where an episode was found, but not which of its streams was playing.
@@ -1170,7 +1193,7 @@ extension PlaybackCoordinator {
     }
 
     func prepare(_ i: Int) async throws -> Source {
-        if series.source.isDynamic, sourceResolver == nil, replay == nil, let at = resolvedAt[i], Date().timeIntervalSince(at) > Self.addressLifetime { dropAddress(i) }
+        if sourceResolver == nil, replay == nil, let at = resolvedAt[i], Date().timeIntervalSince(at) > Self.addressLifetime { dropAddress(i) }
         if let source = prepared[i] {
             if case .file(let url) = source, !FileManager.default.fileExists(atPath: url.path) {
                 prepared[i] = nil

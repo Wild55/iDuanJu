@@ -742,7 +742,9 @@ struct PlayerScreen: View {
                     if co.heldFrame?.index == i {
                         Color.clear
                     } else {
-                        Color.black.allowsHitTesting(false)
+                        // No frozen frame (resume entry / long background):
+                        // poster + buffering, never a black load screen.
+                        PosterBackdrop(url: series.cover).allowsHitTesting(false)
                     }
                 } else if let frame = co.firstFrames[i], co.errors[i] == nil {
                     // Douyin-style: show the pre-decoded first video frame of episode `i` while swiping in
