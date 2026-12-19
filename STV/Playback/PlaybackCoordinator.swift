@@ -172,7 +172,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// User intent survives buffering, episode replacement and system interruptions.
     @Published var wantsPlayback = true
     @Published var transportPaused = false
-    var paused: Bool { !wantsPlayback || interrupted || transportPaused || current.flatMap { errors[$0] } != nil }
+    // 1.0.47: paused UI follows user intent, not engine self-pause on empty buffer (transportPaused), which flashed ▶ at first frame.
+    var paused: Bool { !wantsPlayback || interrupted || current.flatMap { errors[$0] } != nil }
     /// Active playback rate (persisted across sessions; 1.0 default). Locked rate persists after speed-gesture ends.
     @Published var playbackRate: Double = {
         let saved = UserDefaults.standard.double(forKey: "stv.player.rate")

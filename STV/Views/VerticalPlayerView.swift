@@ -153,21 +153,6 @@ struct PlayerScreen: View {
                 let rect = videoRect(area)
                 ZStack(alignment: .topLeading) {
                     Color.black
-                    // Ambient Glass Stage: soft dimmed poster halo behind 9:16 portrait dramas on landscape iPad.
-                    if canShowPadSplit, !series.cover.isEmpty {
-                        CoverBackdrop(url: series.cover)
-                            .opacity(0.24)
-                            .overlay(
-                                RadialGradient(
-                                    colors: [Color.black.opacity(0.18), Color.black.opacity(0.84)],
-                                    center: .center,
-                                    startRadius: 80,
-                                    endRadius: max(full.width, full.height) * 0.65
-                                )
-                            )
-                            .frame(width: full.width, height: full.height)
-                            .allowsHitTesting(false)
-                    }
                     // A single in-window layer remains the PiP source across paging, rotation and buffering.
                     FeedDrift(feed: feed, index: co.current ?? 0, page: full.height, active: !feedSettled) {
                         videoLayer.frame(width: area.width, height: area.height)
@@ -196,7 +181,7 @@ struct PlayerScreen: View {
                         } else if let loadError {
                             ErrorStateView(error: loadError) { Task { await load() } }
                         } else {
-                            Group { if series.cover.isEmpty { Color.black } else { PosterBackdrop(url: series.cover) } }
+                            Color.black
                                 .overlay(PlayerLoading())
                         }
                     }
@@ -455,7 +440,7 @@ struct PlayerScreen: View {
             guard started else { return }
             if showChrome && !co.lastAdvanceWasAuto { rearmAutoHide() }
         }
-        .task(id: "\(co.readyIndex ?? -1)|\(co.hasFirstFrame)") {
+        .task(id: "\(co.readyIndex ?? -1)|\(co.hasFirstFrame)|\(co.waitingForMedia)|\(co.transportPaused)|\(co.wantsPlayback)") {
             guard let idx = co.readyIndex, co.hasFirstFrame else {
                 revealedIndex = nil
                 return
@@ -465,8 +450,11 @@ struct PlayerScreen: View {
                 releaseHeldIfSettled()
                 return
             }
+            // 1.0.47: reveal only once actually moving (or user paused), so a paused/cache-paused first frame never flashes.
+            guard !co.wantsPlayback || (!co.waitingForMedia && !co.transportPaused) else { return }
             try? await Task.sleep(for: .milliseconds(90))
-            guard !Task.isCancelled, co.readyIndex == idx, co.hasFirstFrame else { return }
+            guard !Task.isCancelled, co.readyIndex == idx, co.hasFirstFrame,
+                  !co.wantsPlayback || (!co.waitingForMedia && !co.transportPaused) else { return }
             revealedIndex = idx
             releaseHeldIfSettled()
         }
@@ -475,7 +463,8 @@ struct PlayerScreen: View {
                 showLoadingSpinner = false
                 return
             }
-            if !showLoadingSpinner {
+            if !showLoadingSpinner, co.readyIndex == co.current {
+                // 280 ms anti-flash only for mid-playback rebuffering; initial load shows poster+spinner at once (1.0.47).
                 try? await Task.sleep(for: .milliseconds(280))
             }
             if !Task.isCancelled, currentIsLoadingOrBuffering {
@@ -742,9 +731,9 @@ struct PlayerScreen: View {
                     if co.heldFrame?.index == i {
                         Color.clear
                     } else {
-                        // No frozen frame (resume entry / long background):
-                        // poster + buffering, never a black load screen.
-                        PosterBackdrop(url: series.cover).allowsHitTesting(false)
+                        // No frozen frame yet: show the video surface itself
+                        // + buffering, never the poster (user, 1.0.47).
+                        Color.clear
                     }
                 } else if let frame = co.firstFrames[i], co.errors[i] == nil {
                     // Douyin-style: show the pre-decoded first video frame of episode `i` while swiping in
@@ -757,13 +746,12 @@ struct PlayerScreen: View {
                         .clipped()
                         .allowsHitTesting(false)
                 } else if (i == co.heldFrame?.index || i == co.current || feedSettled) && co.errors[i] == nil {
+                    // 1.0.47: no poster cover while loading/buffering — current/frozen picture only.
                     // When settled, never paint an opaque black sheet over the live video surface even if
                     // iOS ScrollPosition briefly lags behind an auto-next episode index.
                     Color.clear
-                } else if !series.source.isLongVideo {
-                    Color.black.allowsHitTesting(false)
                 } else {
-                    PosterBackdrop(url: series.cover).allowsHitTesting(false)
+                    Color.black.allowsHitTesting(false)
                 }
             }
             PlayerTouchCatcher(
@@ -796,7 +784,7 @@ struct PlayerScreen: View {
                 let loadingText: String = {
                     if co.isLive { return co.readyIndex != i ? "正在连接" : "正在缓冲…" }
                     if co.recoveringIndex == i { return "正在缓冲…" }
-                    if co.readyIndex != i { return "正在载入分集" }
+                    if co.readyIndex != i { return "正在缓冲…" }
                     return co.hasFirstFrame ? "正在缓冲…" : "正在加载视频…"
                 }()
                 PlayerLoading(text: loadingText).allowsHitTesting(false).accessibilityIdentifier("player.loading")

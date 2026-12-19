@@ -34,6 +34,9 @@ import UIKit
     private let view = Surface()
     var surface: UIView { view }
     private var statusObservation: NSKeyValueObservation?
+    private var bufferObservation: NSKeyValueObservation?
+    /// Play intent (1.0.47): with automaticallyWaitsToMinimizeStalling=false an empty buffer self-pauses to .paused; resume event-driven when data arrives instead of 1 s polling.
+    private var playIntentRate: Float?
     private var queuedStatusObservation: NSKeyValueObservation?
     private var currentItemObservation: NSKeyValueObservation?
     private var readyObservation: NSKeyValueObservation?
@@ -128,6 +131,15 @@ import UIKit
 
     private func attachItemObservers(_ item: AVPlayerItem, gen: Int) {
         attachVideoOutput(to: item)
+        bufferObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.generation == gen, !item.isPlaybackBufferEmpty,
+                      let rate = self.playIntentRate, self.player.currentItem === item,
+                      self.player.timeControlStatus == .paused else { return }
+                self.transport.suppress(for: 0.25)
+                self.player.playImmediately(atRate: rate)
+            }
+        }
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self, self.generation == gen, item.status == .failed else { return }
@@ -395,6 +407,7 @@ import UIKit
 
     func play(rate: Double) {
         let r = safeAVRate(rate)
+        playIntentRate = r
         transport.expectPaused(false)
         transport.suppress()
         player.defaultRate = r
@@ -426,6 +439,7 @@ import UIKit
     }
 
     func pause() {
+        playIntentRate = nil
         seekResumeIntent = false
         transport.expectPaused(true)
         transport.suppress()
@@ -502,6 +516,8 @@ import UIKit
     }
 
     func stop() {
+        playIntentRate = nil
+        bufferObservation = nil
         outstandingSeeks = []
         seekSerial += 1
         seekResumeIntent = false
