@@ -346,7 +346,13 @@ extension PlaybackCoordinator {
         // stopped sample mid-transition does not fight the engine; user
         // pause (wantsPlayback == false), interruption, background and
         // end-of-episode are all excluded.
-        if wantsPlayback, !interrupted, !backgrounded, readyIndex != nil, readyIndex == current, stopped,
+        // Waiting-with-frame (1.0.48): AVPlayer first play can park in
+        // waitingToPlayAtSpecifiedRate with the first frame up and data
+        // buffered ahead; neither KVO nor the stopped branch re-issued
+        // play. Treat that as stopped for auto-resume (buffer ahead
+        // required so a genuinely empty buffer is not poked every second).
+        let waitingStuck = waiting && hasFirstFrame && buffered > t + 0.3
+        if wantsPlayback, !interrupted, !backgrounded, readyIndex != nil, readyIndex == current, stopped || waitingStuck,
            current.flatMap({ errors[$0] }) == nil,
            isLive || duration <= 0 || t < duration - 0.5 {
             autoResumeStoppedSeconds += 0.25

@@ -313,9 +313,11 @@ final class MPVMetalView: UIView {
         videoQueue.async { [weak self] in
             guard let self, !self.shuttingDown, !self.state.read({ $0.backgroundSuspended }) else { return }
             _ = mpv_set_property_string(handle, "vid", restoreVid)
-            if let seekPos {
-                Self.runCommand(handle, ["seek", String(format: "%.3f", seekPos), self.currentIsHLS ? "absolute+keyframes" : "absolute"])
-            }
+            // No restore seek (1.0.48): seeking to the current position
+            // flushed MPV's demuxer cache, so every foreground return
+            // rebuffered from cold even when the route was still alive.
+            // Long-background expiry is the coordinator's reopen path.
+            _ = seekPos
             if shouldResume {
                 var flag: Int32 = 0
                 _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)

@@ -190,7 +190,7 @@ extension PlaybackCoordinator {
         midStallSeconds = 0
         midStallTotalSeconds = 0
         midStallSample = nil
-        if wantsPlayback { setPrefetchPaused(false) }
+        if wantsPlayback || shouldResumeFromBackground { setPrefetchPaused(false) }
         audioSessionActive = false
         continuePiP = false
         if !pipActive {

@@ -247,7 +247,22 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     @Published var scrubDemo: Double?
     #endif
     var lastTech = Date.distantPast
-    var prefetchTokens: [Int: String] = [:]
+    var prefetchTokens: [Int: String] = [:] {
+        didSet {
+            // Adopt the previous route's segment cache into the new route
+            // (1.0.48): a reopen after long background used to delete every
+            // buffered segment and re-download cold.
+            for (i, tok) in prefetchTokens {
+                if let orphan = orphanCacheTokens[i], orphan != tok {
+                    orphanCacheTokens[i] = nil
+                    LocalHLSProxy.shared.adoptCache(from: orphan, to: tok)
+                }
+            }
+        }
+    }
+    /// Released route tokens whose segment cache awaits adoption by the
+    /// replacement route for the same episode.
+    var orphanCacheTokens: [Int: String] = [:]
     /// Episodes whose proxied playback failed once → played straight from the CDN.
     var bypassProxy: Set<Int> = []
     var lastPrefetchPoll = Date.distantPast

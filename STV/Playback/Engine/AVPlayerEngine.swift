@@ -35,6 +35,7 @@ import UIKit
     var surface: UIView { view }
     private var statusObservation: NSKeyValueObservation?
     private var bufferObservation: NSKeyValueObservation?
+    private var keepUpObservation: NSKeyValueObservation?
     /// Play intent (1.0.47): with automaticallyWaitsToMinimizeStalling=false an empty buffer self-pauses to .paused; resume event-driven when data arrives instead of 1 s polling.
     private var playIntentRate: Float?
     private var queuedStatusObservation: NSKeyValueObservation?
@@ -131,11 +132,27 @@ import UIKit
 
     private func attachItemObservers(_ item: AVPlayerItem, gen: Int) {
         attachVideoOutput(to: item)
+        // Resume on data arrival (1.0.48): first playImmediately with no
+        // data lands in waitingToPlayAtSpecifiedRate, not .paused, so the
+        // old == .paused guard swallowed the arrival event and the first
+        // frame sat still until a seek re-issued play. Accept any
+        // non-playing state, and watch likelyToKeepUp as a second arrival
+        // signal (bufferEmpty may have flipped during the resume seek,
+        // before play intent was registered, and never fires again).
         bufferObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self, self.generation == gen, !item.isPlaybackBufferEmpty,
                       let rate = self.playIntentRate, self.player.currentItem === item,
-                      self.player.timeControlStatus == .paused else { return }
+                      self.player.timeControlStatus != .playing else { return }
+                self.transport.suppress(for: 0.25)
+                self.player.playImmediately(atRate: rate)
+            }
+        }
+        keepUpObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.generation == gen, item.isPlaybackLikelyToKeepUp,
+                      let rate = self.playIntentRate, self.player.currentItem === item,
+                      self.player.timeControlStatus != .playing else { return }
                 self.transport.suppress(for: 0.25)
                 self.player.playImmediately(atRate: rate)
             }
@@ -411,11 +428,13 @@ import UIKit
         transport.expectPaused(false)
         transport.suppress()
         player.defaultRate = r
-        if awaitingFirstPlay {
-            awaitingFirstPlay = false
+        // Always playImmediately when not actually playing (1.0.48):
+        // plain play() can settle into waiting and never start, which is
+        // how first-tap sat on a still frame. awaitingFirstPlay kept for
+        // state bookkeeping only.
+        awaitingFirstPlay = false
+        if player.timeControlStatus != .playing {
             player.playImmediately(atRate: r)
-        } else {
-            player.play()
         }
     }
 
@@ -518,6 +537,7 @@ import UIKit
     func stop() {
         playIntentRate = nil
         bufferObservation = nil
+        keepUpObservation = nil
         outstandingSeeks = []
         seekSerial += 1
         seekResumeIntent = false

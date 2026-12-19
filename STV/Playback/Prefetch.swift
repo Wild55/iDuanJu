@@ -308,6 +308,26 @@ final class PrefetchStore: @unchecked Sendable {
 
     func remove(_ token: String) { try? fm.removeItem(at: root.appendingPathComponent(token)) }
 
+    /// Move cached segments from a released route token to its replacement
+    /// (1.0.48). Segment keys drop the query, so segments buffered before a
+    /// long-background reopen hit under the fresh token instead of being
+    /// deleted and re-downloaded cold.
+    func adopt(from old: String, to new: String) {
+        guard old != new else { return }
+        lock.lock(); defer { lock.unlock() }
+        let src = root.appendingPathComponent(old)
+        let dst = root.appendingPathComponent(new)
+        guard let names = try? fm.contentsOfDirectory(atPath: src.path) else { return }
+        try? fm.createDirectory(at: dst, withIntermediateDirectories: true)
+        for name in names {
+            let target = dst.appendingPathComponent(name)
+            if !fm.fileExists(atPath: target.path) {
+                try? fm.moveItem(at: src.appendingPathComponent(name), to: target)
+            }
+        }
+        try? fm.removeItem(at: src)
+    }
+
     func clearAll() {
         try? fm.removeItem(at: root)
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)

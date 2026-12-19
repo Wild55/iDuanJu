@@ -688,7 +688,10 @@ extension PlaybackCoordinator {
 
     /// Forgets where an episode was found, but not which of its streams was playing.
     func dropAddress(_ i: Int) {
-        if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
+        if let tok = prefetchTokens.removeValue(forKey: i) {
+            orphanCacheTokens[i] = tok
+            LocalHLSProxy.shared.release(tok, keepCache: true)
+        }
         tasks.removeValue(forKey: i)?.cancel()
         prepared[i] = nil
         resolvedAt[i] = nil
@@ -1382,7 +1385,10 @@ extension PlaybackCoordinator {
         guard chosen[i] != s else { return }
         if !automatic { attempts[i] = nil }
         if queuedNextIndex == i { clearQueuedNextItem() }
-        if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
+        if let tok = prefetchTokens.removeValue(forKey: i) {
+            orphanCacheTokens[i] = tok
+            LocalHLSProxy.shared.release(tok, keepCache: true)
+        }
         tasks.removeValue(forKey: i)?.cancel()
         chosen[i] = s; prepared[i] = nil
         if current == i { activate(i) }

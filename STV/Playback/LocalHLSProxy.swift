@@ -461,11 +461,13 @@ final class LocalHLSProxy: @unchecked Sendable {
     }
 
     /// Leaving the player: stop downloads and drop this stream's cache.
-    func release(_ token: String) {
+    func adoptCache(from old: String, to new: String) { PrefetchStore.shared.adopt(from: old, to: new) }
+
+    func release(_ token: String, keepCache: Bool = false) {
         lock.lock(); let r = routes.removeValue(forKey: token); lock.unlock()
         r?.prefetcher?.stop()
         r?.guardedNet?.cancel()
-        if r?.prefetcher != nil { PrefetchStore.shared.remove(token) }
+        if r?.prefetcher != nil, !keepCache { PrefetchStore.shared.remove(token) }
         if let td = r?.td { Task { await td.cancel() } }
     }
 
