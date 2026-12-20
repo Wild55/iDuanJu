@@ -118,7 +118,7 @@ import UIKit
         } else {
             // Start low (1.0.42, 1 s in 1.0.45): a large forward buffer
             // raised the first-frame bar after every seek/resume on a slow
-            // CDN. Restored to 12 s only after playback has actually
+            // CDN. Restored to 6 s only after playback has actually
             // advanced (`restoreForwardBufferWhenPlaying`).
             item.preferredForwardBufferDuration = 1
         }
@@ -462,18 +462,22 @@ import UIKit
         }
     }
 
-    /// Restore the 12 s forward buffer once the item is actually rendering; until then
+    /// Restore the 6 s forward buffer once the item is actually rendering; until then
     /// the low initial value keeps the first-frame bar down after load/seek/resume.
     private func restoreForwardBufferWhenPlaying(gen: Int) {
         guard !prefersLowLatency else { return }
         Task { @MainActor [weak self] in
             for _ in 0..<240 {
                 guard let self, self.generation == gen, let item = self.player.currentItem else { return }
-                if item.preferredForwardBufferDuration >= 12 { return }
-                // Delayed (1.0.45): raising to 12 s at first frame made
-                // AVPlayer re-buffer right after reveal on a slow CDN.
-                if self.hasRenderedFrame, self.currentTime > self.loadedStart + 3 {
-                    item.preferredForwardBufferDuration = 12
+                if item.preferredForwardBufferDuration >= 6 { return }
+                // Delayed + capped (1.0.52b): raising to 12 s made
+                // AVPlayer pull 2-3 segments ahead through the proxy at
+                // urgent priority, competing with the prefetcher's lead
+                // and churning the urgent gate every segment. 6 s (~one
+                // segment, joining the chain feed) after 6 s of playback;
+                // the prefetcher owns the multi-segment lead.
+                if self.hasRenderedFrame, self.currentTime > self.loadedStart + 6 {
+                    item.preferredForwardBufferDuration = 6
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(250))
@@ -515,7 +519,7 @@ import UIKit
         transport.suppress(for: 0.4)
         player.volume = 1.0
         // Lower the forward-buffer bar until the seek target renders, then restore
-        // 12 s (1.0.42); awaitingFirstPlay makes the coordinator's next play() use
+        // 6 s (1.0.52b); awaitingFirstPlay makes the coordinator's next play() use
         // playImmediately instead of the stall-minimising wait.
         if !prefersLowLatency { item.preferredForwardBufferDuration = 1 }
         awaitingFirstPlay = true

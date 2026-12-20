@@ -34,7 +34,12 @@ extension PlaybackCoordinator {
             setPrefetchPaused(true)
             save(force: true)
         } else if readyIndex != nil {
-            if recoveringIndex == nil || !waitingForMedia { heldFrame = nil }
+            // Keep the frozen frame until stable playing clears it in tick
+            // (1.0.52b): clearing on ▶ press showed black while the first
+            // post-stall frame was still loading.
+            if recoveringIndex == nil, !waitingForMedia, heldFrame?.index != (readyIndex ?? current) {
+                heldFrame = nil
+            }
             startTimer()
             // An explicit play wins over a stale interruption: iOS does not promise an `.ended` (another app's
             // audio, PiP interrupted by another app), and waiting for it left ▶ dead until the player was reopened.
@@ -154,7 +159,7 @@ extension PlaybackCoordinator {
     }
 
     /// Scrub warm-up (1.0.43): dragging used to download nothing until release,
-    /// then the target segment started cold. Debounce ~200 ms of drag stillness,
+    /// then the target segment started cold. Debounce ~100 ms of drag stillness (1.0.52b),
     /// then pre-download the would-be target segment at low priority; moving on
     /// cancels the old speculation, releasing boosts it to urgent (seek below).
     func scrubPreview(fraction: Double) {
@@ -163,7 +168,7 @@ extension PlaybackCoordinator {
         scrubWarmTask?.cancel()
         let token = activation
         scrubWarmTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(200))
+            try? await Task.sleep(for: .milliseconds(100))
             guard !Task.isCancelled, let self, self.activation == token else { return }
             guard let i = self.readyIndex ?? self.current, let tok = self.prefetchTokens[i],
                   self.chosen[i]?.kind.isProgressiveMP4 != true,
@@ -317,16 +322,24 @@ extension PlaybackCoordinator {
             // not seeking, not waiting, soft window passed, still far from the target.
             if !inFlightSeek && !waiting && t >= hold.target - 0.1 && t < hold.target + 1.5 {
                 seekHold = nil
-                // Landed at/after target (1.0.52): reveal live picture even
-                // when paused; keeping the pre-seek frame up was the
-                // backward jump. Waiting case still keeps it (above).
-                if hasFirstFrame { recoveringIndex = nil; heldFrame = nil }
+                // Landed at/after target: re-arm the s+1 chain for THIS seek
+                // (1.0.52b — noteFirstFrame only fired once per episode, so
+                // post-seek chain waited for the whole target segment).
+                // Held frame clears via stable-playing ticks below, not
+                // instantly: hasRenderedFrame is stale from pre-seek and
+                // clearing here flashed the black surface (1.0.52b).
+                if hasFirstFrame, engine.hasRenderedFrame, let i = readyIndex,
+                   let tok = prefetchTokens[i] {
+                    LocalHLSProxy.shared.noteFirstFrame(tok)
+                }
             } else if !inFlightSeek && !waiting && now > hold.until {
-                // Engine settled short of target (MPV keyframe landing,
-                // 1.0.52): reveal the live picture instead of freezing
-                // the pre-seek frame until playback catches up.
+                // Engine settled short of target (MPV keyframe landing):
+                // same chain re-arm; held clears on stable playing.
                 seekHold = nil
-                if hasFirstFrame { recoveringIndex = nil; heldFrame = nil }
+                if hasFirstFrame, engine.hasRenderedFrame, let i = readyIndex,
+                   let tok = prefetchTokens[i] {
+                    LocalHLSProxy.shared.noteFirstFrame(tok)
+                }
             } else {
                 if waiting || inFlightSeek, now > hold.hardUntil {
                     seekHold = (hold.target, now + 3.0, now + 10.0)
@@ -375,16 +388,49 @@ extension PlaybackCoordinator {
         // starts so the spinner sits over the actual picture, not a poster.
         if hasFirstFrame {
             (engine as? FrozenFrameProviding)?.refreshFrozenFrameCache()
-            if (waiting || recoveringIndex != nil || seekHold != nil), heldFrame == nil,
+            // Stall self-pause counts as waiting for the frozen overlay
+            // (1.0.52b): AVPlayer drops to .paused on an empty buffer and
+            // MPV masks pausedForCache behind paused, so `waiting` alone
+            // went false mid-stall and the overlay dropped to black.
+            let stallPaused = wantsPlayback && !interrupted && engine.isPaused && seekHold == nil
+                && readyIndex == current && (duration <= 0 || t < duration - 0.5)
+                && (recoveringIndex != nil || waitingForMedia || buffered <= t + 0.3)
+            if waiting || stallPaused || seekHold != nil,
                let i = readyIndex ?? current, openedIndex == i {
-                // Retry every tick: MPV screenshot is async and AVPlayer may
-                // have no new buffer on the first attempt (1.0.51).
-                freezeFrame(for: i)
-            } else if !waiting, !engine.isPaused, engine.hasRenderedFrame, seekHold == nil, recoveringIndex != nil, readyIndex == recoveringIndex {
-                recoveringIndex = nil
-                heldFrame = nil
+                // Always (re)arm recovering while stalled — previously this
+                // only ran when heldFrame was nil, so a held frame from a
+                // seek left recoveringIndex nil and one transient
+                // !waiting sample dropped the overlay to black.
+                // seekHold alone does not mark recovering: a paused seek
+                // landing must reveal the live frame, not the pre-seek one.
+                let markRecovering = waiting || stallPaused
+                if heldFrame?.index != i || (markRecovering && recoveringIndex != i) {
+                    freezeFrame(for: i, recovering: markRecovering)
+                } else if heldFrame == nil {
+                    freezeFrame(for: i, recovering: markRecovering)
+                }
+                stablePlayingTicks = 0
+            } else if !waiting, !engine.isPaused, engine.hasRenderedFrame, seekHold == nil {
+                // Refresh last-good while genuinely playing.
+                if let i = readyIndex, openedIndex == i,
+                   let img = (engine as? FrozenFrameProviding)?.latestFrozenFrame {
+                    lastGoodFrame = (img, i)
+                }
+                // Clear held/recovering only after ~0.5 s of stable playing
+                // with the clock actually advancing (1.0.52b).
+                if t > lastTickTime + 0.05 { stablePlayingTicks += 1 } else { stablePlayingTicks = 0 }
+                if stablePlayingTicks >= 2, recoveringIndex != nil || heldFrame != nil {
+                    recoveringIndex = nil
+                    if heldFrame?.index == readyIndex { heldFrame = nil }
+                }
+            } else {
+                stablePlayingTicks = 0
+                // User-paused and not waiting: live paused frame shows;
+                // recovering must not keep the frozen overlay up.
+                if !waiting, !wantsPlayback, engine.isPaused { recoveringIndex = nil }
             }
         }
+        lastTickTime = t
         if stopped && !wantsPlayback && seekHold == nil && seekTask == nil {
             pauseTimer()
             return
@@ -405,7 +451,8 @@ extension PlaybackCoordinator {
             watchdog?.cancel()
             // First frame while still waiting/stopped is not yet playing:
             // keep the frozen frame over the black surface (1.0.51).
-            if !waiting, !stopped { recoveringIndex = nil; heldFrame = nil }
+            // Held/recovering clear via stable-playing ticks (1.0.52b),
+            // not on this single !waiting sample.
             if let i = readyIndex {
                 attempts[i]?.engines = []
                 if let tok = prefetchTokens[i] { LocalHLSProxy.shared.noteFirstFrame(tok) }

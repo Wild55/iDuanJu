@@ -62,6 +62,10 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     /// A pump-started download the player is now waiting on: promote it in place.
     func boostPriority() { task?.priority = 1.0 }
 
+    /// Graded scheduling priority (1.0.52b): urgent 1.0 > chain/scrub 0.75
+    /// > near pump 0.6/0.5 > far lead 0.4. Bulk at 0.1 lost to every relay.
+    func setPriority(_ value: Float) { task?.priority = value }
+
     var hasReaders: Bool { snapshot { readers > 0 } }
     var isAbandoned: Bool { snapshot { abandoned } }
     var wasSeekCancelled: Bool { snapshot { seekCancelled } }

@@ -27,6 +27,11 @@ final class PrefetchTests: XCTestCase {
         XCTAssertEqual(PrefetchPlanner.next(start: 50, count: 100, sizes: sizes, inFlight: [], budget: 3_000_000, concurrency: 3, estimate: 1_000_000), [50, 51, 52])
         XCTAssertEqual(PrefetchPlanner.next(start: 50, count: 100, sizes: [:], inFlight: [], budget: 3_000_000, concurrency: 3, estimate: 1_000_000, skip: [51]), [50, 52, 53])
         XCTAssertEqual(PrefetchPlanner.next(start: 98, count: 100, sizes: [:], inFlight: [], budget: 50_000_000, concurrency: 3, estimate: 1), [98, 99])
+        // Hole at the playhead (1.0.52b): bytes beyond the hole do not count
+        // toward the budget, so the hole itself is picked.
+        let hole = PrefetchPlanner.next(start: 0, count: 100, sizes: [1: 10_000_000, 2: 10_000_000],
+                                        inFlight: [], budget: 10_000_000, concurrency: 3, estimate: 1_000_000)
+        XCTAssertTrue(hole.contains(0), "pump did not fill the playhead hole")
         XCTAssertEqual(PrefetchPlanner.next(start: 0, count: 100, sizes: [:], inFlight: [], budget: 0, concurrency: 3, estimate: 1), [])
     }
 
@@ -129,25 +134,25 @@ final class PrefetchTests: XCTestCase {
         let pf = gatedPrefetcher(gate)
         let u = units(10)
         pf.setUnits(u)
-        await waitUntil { gate.started.count == 2 }
-        XCTAssertEqual(gate.started, ["k0", "k1"])
-        XCTAssertEqual(pf.inFlightCount, 2)
+        await waitUntil { gate.started.count == 3 }
+        XCTAssertEqual(gate.started, ["k0", "k1", "k2"])
+        XCTAssertEqual(pf.inFlightCount, 3)
 
         _ = pf.follow(u[5], urgent: true)   // no feed opener: urgent bookkeeping still runs
         XCTAssertTrue(pf.urgentActive)
         XCTAssertEqual(pf.inFlightCount, 0)
 
-        gate.release(2)                     // cancelled fetches return; their finish is stale
+        gate.release(3)                     // cancelled fetches return; their finish is stale
         try? await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(gate.started, ["k0", "k1"], "stale finish restarted bulk prefetch during urgent-exclusive")
+        XCTAssertEqual(gate.started, ["k0", "k1", "k2"], "stale finish restarted bulk prefetch during urgent-exclusive")
         XCTAssertEqual(pf.inFlightCount, 0)
         XCTAssertEqual(pf.failureCount(0), 0, "cancelled task counted as failure")
         XCTAssertEqual(pf.failureCount(1), 0)
         XCTAssertTrue(pf.urgentActive)
 
         pf.endUrgentExclusive(for: "k5")    // target relay completed: pump resumes
-        await waitUntil { gate.started.count == 4 }
-        XCTAssertEqual(Array(gate.started.suffix(2)), ["k0", "k1"])
+        await waitUntil { gate.started.count == 6 }
+        XCTAssertEqual(Array(gate.started.suffix(3)), ["k0", "k1", "k2"])
         pf.stop(); gate.release(100)
     }
 
@@ -157,16 +162,16 @@ final class PrefetchTests: XCTestCase {
         let gate = FetchGate()
         let pf = gatedPrefetcher(gate)
         pf.setUnits(units(10))
-        await waitUntil { gate.started.count == 2 }
+        await waitUntil { gate.started.count == 3 }
         pf.setPaused(true)
         pf.setPaused(false)
-        await waitUntil { gate.started.count == 4 }
-        XCTAssertEqual(pf.inFlightCount, 2)
+        await waitUntil { gate.started.count == 6 }
+        XCTAssertEqual(pf.inFlightCount, 3)
 
-        gate.release(2)                     // the two cancelled originals finish late
+        gate.release(3)                     // the cancelled originals finish late
         try? await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(pf.inFlightCount, 2, "stale finish cleared the restarted tasks")
-        XCTAssertEqual(gate.started.count, 4, "stale finish pumped extra downloads")
+        XCTAssertEqual(pf.inFlightCount, 3, "stale finish cleared the restarted tasks")
+        XCTAssertEqual(gate.started.count, 6, "stale finish pumped extra downloads")
         XCTAssertEqual(pf.failureCount(0), 0)
         XCTAssertEqual(pf.failureCount(1), 0)
         pf.stop(); gate.release(100)
@@ -178,13 +183,13 @@ final class PrefetchTests: XCTestCase {
         let pf = gatedPrefetcher(gate, exclusive: 0.3)
         let u = units(10)
         pf.setUnits(u)
-        await waitUntil { gate.started.count == 2 }
+        await waitUntil { gate.started.count == 3 }
         _ = pf.follow(u[5], urgent: true)
-        gate.release(2)
+        gate.release(3)
         try? await Task.sleep(nanoseconds: 150_000_000)
-        XCTAssertEqual(gate.started.count, 2, "pump restarted before exclusive expiry")
-        await waitUntil(3) { gate.started.count >= 4 }
-        XCTAssertGreaterThanOrEqual(gate.started.count, 4, "pump did not resume after exclusive expiry")
+        XCTAssertEqual(gate.started.count, 3, "pump restarted before exclusive expiry")
+        await waitUntil(3) { gate.started.count >= 6 }
+        XCTAssertGreaterThanOrEqual(gate.started.count, 6, "pump did not resume after exclusive expiry")
         pf.stop(); gate.release(100)
     }
 
@@ -194,8 +199,8 @@ final class PrefetchTests: XCTestCase {
         let pf = gatedPrefetcher(gate)
         pf.setPosition(36)                  // unit 6 of 6-second units, before units are known
         pf.setUnits(units(10))
-        await waitUntil { gate.started.count == 2 }
-        XCTAssertEqual(gate.started, ["k6", "k7"])
+        await waitUntil { gate.started.count == 3 }
+        XCTAssertEqual(gate.started, ["k6", "k7", "k8"])
         pf.stop(); gate.release(100)
     }
 
@@ -252,14 +257,14 @@ final class PrefetchTests: XCTestCase {
         let pf = gatedPrefetcher(gate)
         let u = units(10)
         pf.setUnits(u)
-        await waitUntil { gate.started.count == 2 }
+        await waitUntil { gate.started.count == 3 }
         _ = pf.follow(u[5], urgent: true)
         XCTAssertTrue(pf.urgentActive)
         pf.setUnits(units(8, dur: 4))       // different list arrives mid-seek
         XCTAssertTrue(pf.urgentActive, "setUnits cleared urgent-exclusive")
-        gate.release(2)
+        gate.release(3)
         try? await Task.sleep(nanoseconds: 200_000_000)
-        XCTAssertEqual(gate.started.count, 2, "pump restarted while urgent after setUnits")
+        XCTAssertEqual(gate.started.count, 3, "pump restarted while urgent after setUnits")
         pf.endUrgentExclusive(for: "k5")
         pf.stop(); gate.release(100)
     }
@@ -272,19 +277,19 @@ final class PrefetchTests: XCTestCase {
         let pf2 = gatedPrefetcher(gate2)
         let u = units(10)
         pf2.setUnits(u)
-        await waitUntil { gate2.started.count == 2 }
+        await waitUntil { gate2.started.count == 3 }
         pf1.setUnits(u)
-        await waitUntil { gate1.started.count == 2 }
+        await waitUntil { gate1.started.count == 3 }
         _ = pf1.follow(u[5], urgent: true)  // seek target on stream 1
         XCTAssertTrue(Prefetcher.urgentGateActive)
         try? await Task.sleep(nanoseconds: 200_000_000)
         XCTAssertEqual(pf2.inFlightCount, 0, "other prefetcher's bulk work not cancelled by gate")
-        gate2.release(2)                    // stale finishes must not restart pf2's pump
+        gate2.release(3)                    // stale finishes must not restart pf2's pump
         try? await Task.sleep(nanoseconds: 200_000_000)
-        XCTAssertEqual(gate2.started.count, 2, "other prefetcher pumped during global gate")
+        XCTAssertEqual(gate2.started.count, 3, "other prefetcher pumped during global gate")
         pf1.endUrgentExclusive(for: "k5")   // target segment complete
-        await waitUntil { gate2.started.count >= 4 }
-        XCTAssertGreaterThanOrEqual(gate2.started.count, 4, "gate release did not re-pump others")
+        await waitUntil { gate2.started.count >= 6 }
+        XCTAssertGreaterThanOrEqual(gate2.started.count, 6, "gate release did not re-pump others")
         pf1.stop(); pf2.stop(); gate1.release(100); gate2.release(100)
     }
 
@@ -321,9 +326,9 @@ final class PrefetchTests: XCTestCase {
         let pf = gatedPrefetcher(gate, exclusive: 0.4)
         let u = units(10)
         pf.setUnits(u)
-        await waitUntil { gate.started.count == 2 }
+        await waitUntil { gate.started.count == 3 }
         _ = pf.follow(u[5], urgent: true)
-        gate.release(2)
+        gate.release(3)
         try? await Task.sleep(nanoseconds: 250_000_000)
         _ = pf.follow(u[5], urgent: true)   // head retry, same key
         try? await Task.sleep(nanoseconds: 250_000_000)
@@ -339,18 +344,18 @@ final class PrefetchTests: XCTestCase {
         let gate = FetchGate()
         let pf = gatedPrefetcher(gate)
         pf.setUnits(units(20))
-        await waitUntil { gate.started.count == 2 }
-        XCTAssertEqual(gate.started, ["k0", "k1"])
+        await waitUntil { gate.started.count == 3 }
+        XCTAssertEqual(gate.started, ["k0", "k1", "k2"])
         pf.setPosition(36)                  // jump to unit 6
         XCTAssertTrue(pf.urgentActive)
         XCTAssertEqual(pf.urgentTargetKey, "k6")
         XCTAssertEqual(pf.inFlightCount, 0, "window bulk survived the seek jump")
-        gate.release(2)
+        gate.release(3)
         try? await Task.sleep(nanoseconds: 200_000_000)
-        XCTAssertEqual(gate.started.count, 2, "bulk restarted during urgent-exclusive")
+        XCTAssertEqual(gate.started.count, 3, "bulk restarted during urgent-exclusive")
         pf.endUrgentExclusive(for: "k6")    // not completed: plain release, pump at new start
-        await waitUntil { gate.started.count == 4 }
-        XCTAssertEqual(Array(gate.started.suffix(2)), ["k6", "k7"])
+        await waitUntil { gate.started.count == 6 }
+        XCTAssertEqual(Array(gate.started.suffix(3)), ["k6", "k7", "k8"])
         pf.stop(); gate.release(100)
     }
 
@@ -368,9 +373,9 @@ final class PrefetchTests: XCTestCase {
         }
         let u = units(20)
         pf.setUnits(u)
-        await waitUntil { gate.started.count == 2 }
+        await waitUntil { gate.started.count == 3 }
         _ = pf.follow(u[5], urgent: true)
-        gate.release(2)
+        gate.release(3)
         pf.noteUrgentFirstByte(for: "k5")
         XCTAssertEqual(pf.urgentChainKeySet, [], "chain started on first byte, splitting bandwidth")
         XCTAssertEqual(pf.urgentChainStageSnapshot, 0)
@@ -389,15 +394,58 @@ final class PrefetchTests: XCTestCase {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    /// Chain thresholds (1.0.45): s+1 only at target completion or first
-    /// frame (no longer 50% in), s+2 only once the target is complete.
+    /// Chain thresholds (1.0.52b): s+1 at rendered/completed, or half-in
+    /// with rate headroom; half-in without headroom still waits. s+2 at
+    /// completion or s+1 half-in with headroom.
     func testSeekChainPolicyDefersSecondSegment() {
         XCTAssertFalse(SeekChainPolicy.shouldStartNext(completed: false, firstFrameSeen: false),
-                       "half-in target must not open the chain")
+                       "no progress must not open the chain")
+        XCTAssertFalse(SeekChainPolicy.shouldStartNext(completed: false, firstFrameSeen: false,
+                                                       receivedFraction: 0.6, rateHeadroom: false),
+                       "half-in without headroom must not split the CDN")
+        XCTAssertTrue(SeekChainPolicy.shouldStartNext(completed: false, firstFrameSeen: false,
+                                                      receivedFraction: 0.5, rateHeadroom: true))
         XCTAssertTrue(SeekChainPolicy.shouldStartNext(completed: false, firstFrameSeen: true))
         XCTAssertTrue(SeekChainPolicy.shouldStartNext(completed: true, firstFrameSeen: false))
         XCTAssertFalse(SeekChainPolicy.shouldStartSecond(completed: false))
         XCTAssertTrue(SeekChainPolicy.shouldStartSecond(completed: true))
+        XCTAssertTrue(SeekChainPolicy.shouldStartSecond(completed: false,
+                                                        nextReceivedFraction: 0.5, nextRateHeadroom: true))
+        // Headroom: 6 MB / 6 s segment needs 1 MB/s; 1.25x sustained.
+        XCTAssertTrue(SeekChainPolicy.hasRateHeadroom(received: 3_000_000, expected: 6_000_000,
+                                                      duration: 6, firstByteAge: 2))
+        XCTAssertFalse(SeekChainPolicy.hasRateHeadroom(received: 2_000_000, expected: 6_000_000,
+                                                       duration: 6, firstByteAge: 2))
+        XCTAssertFalse(SeekChainPolicy.hasRateHeadroom(received: 3_000_000, expected: 6_000_000,
+                                                       duration: 6, firstByteAge: 0.5),
+                       "too-early sample must not claim headroom")
+    }
+
+    /// Range-parallel gating (1.0.52b): only observed-206 + token-reusable
+    /// hosts, slices cover the remainder contiguously, refusals disable.
+    func testRangeParallelPolicy() {
+        XCTAssertFalse(RangeParallelPolicy.shouldEnable(observed206: false, tokenReusable: true,
+                                                        disabled: false, knownBytes: 4_000_000, prefixBytes: 1_000_000))
+        XCTAssertFalse(RangeParallelPolicy.shouldEnable(observed206: true, tokenReusable: false,
+                                                        disabled: false, knownBytes: 4_000_000, prefixBytes: 1_000_000))
+        XCTAssertFalse(RangeParallelPolicy.shouldEnable(observed206: true, tokenReusable: true,
+                                                        disabled: true, knownBytes: 4_000_000, prefixBytes: 1_000_000))
+        XCTAssertFalse(RangeParallelPolicy.shouldEnable(observed206: true, tokenReusable: true,
+                                                        disabled: false, knownBytes: 1_500_000, prefixBytes: 1_000_000),
+                       "small remainder stays single-stream")
+        XCTAssertTrue(RangeParallelPolicy.shouldEnable(observed206: true, tokenReusable: true,
+                                                       disabled: false, knownBytes: 4_000_000, prefixBytes: 1_000_000))
+        let slices = RangeParallelPolicy.slices(total: 4_000_000, prefix: 1_000_000)
+        XCTAssertEqual(slices.count, 3)
+        XCTAssertEqual(slices.first?.lowerBound, 1_000_000)
+        XCTAssertEqual(slices.last?.upperBound, 3_999_999)
+        for i in 1..<slices.count {
+            XCTAssertEqual(slices[i].lowerBound, slices[i - 1].upperBound + 1, "slices must be contiguous")
+        }
+        XCTAssertTrue(RangeParallelPolicy.disablesHost(statusCode: 403))
+        XCTAssertTrue(RangeParallelPolicy.disablesHost(statusCode: 429))
+        XCTAssertTrue(RangeParallelPolicy.disablesHost(statusCode: 200))
+        XCTAssertFalse(RangeParallelPolicy.disablesHost(statusCode: 206))
     }
 
     /// Shared trickle budget (1.0.43): prefetcher watchdog + relay together may
@@ -419,9 +467,9 @@ final class PrefetchTests: XCTestCase {
         }
         let u = units(20)
         pf.setUnits(u)
-        await waitUntil { gate.started.count == 2 }
+        await waitUntil { gate.started.count == 3 }
         _ = pf.follow(u[5], urgent: true)
-        gate.release(2)
+        gate.release(3)
         store.put("t", "k5", Data(count: 1000)); _ = pf.cached("k5")
         pf.noteUrgentFirstByte(for: "k5")
         XCTAssertEqual(pf.urgentChainKeySet, ["k6", "k7"])
@@ -444,7 +492,7 @@ final class PrefetchTests: XCTestCase {
         let gate = FetchGate()
         let pf = gatedPrefetcher(gate)
         pf.setUnits(units(20))
-        await waitUntil { gate.started.count == 2 }
+        await waitUntil { gate.started.count == 3 }
         XCTAssertFalse(pf.speculatePosition(36), "no feed opener: speculation must not pretend")
         XCTAssertNil(pf.speculativeTargetKey)
         pf.cancelSpeculation()
@@ -452,9 +500,9 @@ final class PrefetchTests: XCTestCase {
         XCTAssertTrue(pf.urgentActive)
         XCTAssertEqual(pf.urgentTargetKey, "k6")
         XCTAssertEqual(pf.inFlightCount, 0, "bulk survived the seek commit")
-        gate.release(2)
+        gate.release(3)
         try? await Task.sleep(nanoseconds: 200_000_000)
-        XCTAssertEqual(gate.started.count, 2, "bulk restarted during urgent-exclusive")
+        XCTAssertEqual(gate.started.count, 3, "bulk restarted during urgent-exclusive")
         pf.stop(); gate.release(100)
     }
 
@@ -469,15 +517,15 @@ final class PrefetchTests: XCTestCase {
         }
         let u = units(20)
         pf.setUnits(u)
-        await waitUntil { gate.started.count == 2 }
+        await waitUntil { gate.started.count == 3 }
         _ = pf.follow(u[5], urgent: true)
-        gate.release(2)
+        gate.release(3)
         store.put("t", "k5", Data(count: 1000)); _ = pf.cached("k5")
         pf.endUrgentExclusive(for: "k5")
         XCTAssertTrue(pf.urgentActive, "gate released instead of handing over")
         XCTAssertEqual(pf.urgentTargetKey, "k6")
         try? await Task.sleep(nanoseconds: 200_000_000)
-        XCTAssertEqual(gate.started.count, 2, "bulk pump restarted during handover")
+        XCTAssertEqual(gate.started.count, 3, "bulk pump restarted during handover")
         // Buffer two ahead of k6 (k7+k8 cached): completing k6 releases the gate.
         for k in ["k6", "k7", "k8"] { store.put("t", k, Data(count: 1000)); _ = pf.cached(k) }
         pf.endUrgentExclusive(for: "k6")
@@ -492,7 +540,7 @@ final class PrefetchTests: XCTestCase {
         // 6 s segment of 6 MB needs 1 MB/s.
         let required = RelayPacing.requiredBytesPerSecond(segmentBytes: 6_000_000, segmentDuration: 6)
         XCTAssertEqual(required, 1_000_000)
-        // Recent 1 MB in 4 s = 250 KB/s: trickle.
+        // Recent 1 MB in 4 s = 250 KB/s (< 0.5x required): trickle.
         XCTAssertTrue(RelayPacing.isTrickleRecent(received: 3_000_000, expected: 6_000_000,
                                                   recentBytes: 1_000_000, recentElapsed: 4,
                                                   requiredBytesPerSecond: required))
@@ -520,8 +568,15 @@ final class PrefetchTests: XCTestCase {
                        RelayPacing.fallbackBytesPerSecond)
         XCTAssertNil(RelayPacing.requiredBytesPerSecond(segmentBytes: 48_000, segmentDuration: 0),
                      "small audio segment exempt from fallback floor")
-        XCTAssertEqual(RelayPacing.headDeadlineSeconds, 20)
-        XCTAssertEqual(RelayPacing.headFirstWindowSeconds, 9)
+        // 0.6x required rate: slow but nearly keeping up — no cancel
+        // (1.0.52b; cancelling here churned normal playback).
+        XCTAssertFalse(RelayPacing.isTrickleRecent(received: 3_000_000, expected: 6_000_000,
+                                                   recentBytes: 2_400_000, recentElapsed: 4,
+                                                   requiredBytesPerSecond: required))
+        XCTAssertEqual(RelayPacing.headDeadlineSeconds, 14)
+        XCTAssertEqual(RelayPacing.headFirstWindowSeconds, 6)
+        XCTAssertEqual(RelayPacing.headHedgeDelaySeconds, 2.5)
+        XCTAssertEqual(RelayPacing.tailHeadWindowSeconds, 3)
         XCTAssertEqual(RelayPacing.maxHeadAttempts, 2)
         XCTAssertEqual(RelayPacing.bodyStallSeconds, 8)
         // Tracker: window opens only after the minimum span.
@@ -602,9 +657,9 @@ final class PrefetchTests: XCTestCase {
         }
         let u = units(20)
         pf.setUnits(u)
-        await waitUntil { gate.started.count == 2 }
+        await waitUntil { gate.started.count == 3 }
         _ = pf.follow(u[5], urgent: true)
-        gate.release(2)
+        gate.release(3)
         pf.storePartial(key: "k5", data: Data(count: 400_000), expected: 1_000_000)
         XCTAssertEqual(pf.partialSegment(key: "k5")?.data.count, 400_000)
         XCTAssertTrue(pf.hasPartialOrTail(key: "k5"))

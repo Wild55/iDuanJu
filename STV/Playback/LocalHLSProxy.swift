@@ -53,6 +53,14 @@ final class LocalHLSProxy: @unchecked Sendable {
         /// only a fresh resolve can fix it. The coordinator reads this on stall/failure —
         /// the player error for a proxied segment rarely carries the upstream code.
         var lastSegmentAuthFailure: (code: Int, at: Date)? = nil
+        /// Range-parallel learning (1.0.52b), per upstream host on this
+        /// route: hosts that answered 206, hosts whose token was reused
+        /// successfully (second request / different segment), hosts where
+        /// a parallel slice was refused (403/429/200) and must not retry.
+        var range206Hosts: Set<String> = []
+        var rangeReusableHosts: Set<String> = []
+        var rangeDisabledHosts: Set<String> = []
+        var successPathsByHost: [String: Set<String>] = [:]
     }
     struct InlineSubPlaylist {
         let text: String
@@ -256,11 +264,12 @@ final class LocalHLSProxy: @unchecked Sendable {
     private func makePrefetcher(_ token: String, _ budget: Int, _ headers: [String: String], _ strip: Bool, _ lan: Bool?, _ direct: Bool = false) -> Prefetcher {
         let session = upstreamSession(direct: direct)
         // Segments whose bytes must be patched (fake image header) can only be served complete.
-        // Bulk prefetch runs at task priority 0.1 on the session's 20 s idle timeout; a player-
+        // Bulk prefetch runs at graded task priority (0.4-0.6, chain/scrub
+        // 0.75) on the session's 20 s idle timeout; a player-
         // urgent segment gets priority 1.0 and an 8 s idle timeout so a stuck connection fails
         // fast and the relay can retry on a fresh one instead of hanging on a dead CDN socket.
         let follow: @Sendable (PrefetchUnit, [String: String]) -> SegmentFeed = { unit, headers in
-            SegmentFeed(session: session, request: LocalHLSProxy.request(unit.url, headers), lan: lan, priority: 0.1)
+            SegmentFeed(session: session, request: LocalHLSProxy.request(unit.url, headers), lan: lan, priority: 0.5)
         }
         let followUrgent: @Sendable (PrefetchUnit, [String: String]) -> SegmentFeed = { unit, headers in
             var r = LocalHLSProxy.request(unit.url, headers)
@@ -416,6 +425,54 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     func segmentAuthFailure(_ token: String) -> (code: Int, at: Date)? {
         route(token)?.lastSegmentAuthFailure
+    }
+
+    /// Any segment success clears a recorded auth failure (1.0.52b): a
+    /// hedged/parallel loser answering 403 must not mark the token dead
+    /// when another connection for the same segment succeeded.
+    func clearSegmentAuthFailure(token: String) {
+        lock.lock()
+        if routes[token]?.lastSegmentAuthFailure != nil {
+            routes[token]?.lastSegmentAuthFailure = nil
+        }
+        lock.unlock()
+    }
+
+    /// Record a successful segment head for auth-clearing and Range
+    /// learning: 206 observed, and token reuse proven by a second
+    /// successful request (different segment path, or a Range resume of
+    /// the same segment) on the same host.
+    func noteSegmentSuccess(token: String?, url: URL?, statusCode: Int, isRangeResume: Bool = false) {
+        guard let token, let url, let host = url.host else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard routes[token] != nil else { return }
+        routes[token]?.lastSegmentAuthFailure = nil
+        if statusCode == 206 { routes[token]?.range206Hosts.insert(host) }
+        var paths = routes[token]?.successPathsByHost[host] ?? []
+        let isNewPath = !paths.contains(url.path)
+        if paths.count < 64 { paths.insert(url.path) }
+        routes[token]?.successPathsByHost[host] = paths
+        if isRangeResume || (isNewPath && paths.count >= 2) {
+            routes[token]?.rangeReusableHosts.insert(host)
+        }
+    }
+
+    func rangeParallelAllowed(token: String?, url: URL?, knownBytes: Int, prefixBytes: Int) -> Bool {
+        guard let token, let host = url?.host, let rt = route(token) else { return false }
+        return RangeParallelPolicy.shouldEnable(
+            observed206: rt.range206Hosts.contains(host),
+            tokenReusable: rt.rangeReusableHosts.contains(host),
+            disabled: rt.rangeDisabledHosts.contains(host),
+            knownBytes: knownBytes, prefixBytes: prefixBytes)
+    }
+
+    /// A parallel slice was refused: disable Range-parallel for this host
+    /// on this route. Deliberately does NOT record an auth failure.
+    func disableRangeParallel(token: String?, url: URL?, statusCode: Int) {
+        guard let token, let host = url?.host else { return }
+        lock.lock(); routes[token]?.rangeDisabledHosts.insert(host); lock.unlock()
+        stvDiag("range-parallel disabled host=\(host) status=\(statusCode)")
     }
 
     /// Bytes downloaded for a route so far (watchdog progress signal; nil without prefetcher).
@@ -695,6 +752,13 @@ final class LocalHLSProxy: @unchecked Sendable {
                 return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
             }
         }
+        // Head-hedge opener (1.0.52b): a fresh parallel connection for the
+        // same segment, opened only if the first head is late/fails.
+        let hedgeOpen: @Sendable () -> SegmentFeed? = {
+            var r = LocalHLSProxy.request(url, headers)
+            r.timeoutInterval = 8
+            return SegmentFeed(session: session, request: r, keep: false, lan: lan, priority: 1.0)
+        }
         let needsImageNormalize = rt.unwrapPNG || Self.imageSegmentExtensions.contains(url.pathExtension.lowercased())
         // Rendition (audio/subtitle/I-frame) segments ride the control path: they must not
         // enter urgent-exclusive and cancel the video seek target's downloads.
@@ -725,7 +789,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                                            onTailFeed: { pf.registerTailFeed(key: unit.key, feed: $0) },
                                            onPartial: { pf.storePartial(key: unit.key, data: $0, expected: $1) },
                                            onComplete: { pf.storeCompletedSegment(key: unit.key, data: $0, mime: $1) },
-                                           retry: { pf.follow(unit, urgent: true) })
+                                           hedgeOpen: hedgeOpen, upstream: url, retry: { pf.follow(unit, urgent: true) })
                     }
                 }
             }
@@ -746,7 +810,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                                headTimeout: RelayPacing.headFirstWindowSeconds, token: segs[0],
                                claimTrickleCancel: rt.prefetcher.map { pf in { pf.claimTrickleCancel(for: sliceKey) } },
                                onTailFeed: rt.prefetcher.map { pf in { pf.registerTailFeed(key: sliceKey, feed: $0) } },
-                               retry: open)
+                               hedgeOpen: isRenditionSeg ? nil : { open() }, upstream: url, retry: open)
         }
         if segs[1] == "s.ts", !isRenditionSeg, !needsImageNormalize, let pf = rt.prefetcher {
             let unit = pf.resolveUnit(upstream: url)
@@ -778,7 +842,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                                    onTailFeed: { pf.registerTailFeed(key: unit.key, feed: $0) },
                                    onPartial: { pf.storePartial(key: unit.key, data: $0, expected: $1) },
                                    onComplete: { pf.storeCompletedSegment(key: unit.key, data: $0, mime: $1) },
-                                   retry: { pf.follow(unit, urgent: true) })
+                                   hedgeOpen: hedgeOpen, upstream: url, retry: { pf.follow(unit, urgent: true) })
             }
             // No feed (strip sites serve complete, HEAD): urgent bookkeeping in `follow` still
             // ran for GET; release the exclusive state once the segment is in hand.
@@ -798,7 +862,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             let urgentReq = req
             // Rendition segments use the control session, isolated from bulk/urgent video.
             func open() -> SegmentFeed { SegmentFeed(session: isRenditionSeg ? controlSession : session, request: urgentReq, keep: false, lan: lan, priority: 1.0) }
-            return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), headTimeout: RelayPacing.headFirstWindowSeconds, token: segs[0], retry: open)
+            return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), headTimeout: RelayPacing.headFirstWindowSeconds, token: segs[0], hedgeOpen: isRenditionSeg ? nil : { open() }, upstream: url, retry: open)
         }
         if segs[1] == "r" {
             if let cached = route(segs[0])?.resources[upstream] {
@@ -1233,6 +1297,94 @@ final class LocalHLSProxy: @unchecked Sendable {
         }
     }
 
+    private enum HeadRace {
+        case success(SegmentFeed, HTTPURLResponse)
+        case failure(SegmentFeed, Int?)
+        case hedgeDue
+        case deadline
+    }
+    private struct ParallelSliceRefused: Error { let status: Int }
+
+    /// Head with hedge (1.0.52b): if the first head has not landed within
+    /// `hedgeDelay` (or fails fast), open a second parallel connection and
+    /// take whichever head arrives first. The original is not cancelled
+    /// up front; the loser is cancelled once a winner exists, and a loser
+    /// 403 is never recorded as an auth failure (only a both-failed throw
+    /// reaches the caller's auth recording). Caller has beginRead(first);
+    /// the helper begin/endReads the hedge and endReads a losing `first`.
+    private func headHedged(_ first: SegmentFeed,
+                            hedgeOpen: (@Sendable () -> SegmentFeed?)?,
+                            hedgeDelay: TimeInterval,
+                            deadline: TimeInterval) async throws -> (feed: SegmentFeed, resp: HTTPURLResponse) {
+        // Boxed so the task-group closure can record the hedge/failures
+        // without captured-var mutation diagnostics.
+        final class RaceBox: @unchecked Sendable {
+            var hedge: SegmentFeed?
+            var failures: [(SegmentFeed, Int?)] = []
+        }
+        let box = RaceBox()
+        func headTask(_ f: SegmentFeed) -> @Sendable () async -> HeadRace {
+            { do { return .success(f, try await f.head()) }
+              catch { return .failure(f, (error as? SegmentFeed.Status)?.code) } }
+        }
+        let winner: (SegmentFeed, HTTPURLResponse)? = await withTaskGroup(of: HeadRace.self) { group in
+            group.addTask(operation: headTask(first))
+            if hedgeOpen != nil {
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: UInt64(max(0.1, hedgeDelay) * 1_000_000_000))
+                    return .hedgeDue
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(0.5, deadline) * 1_000_000_000))
+                return .deadline
+            }
+            var pendingHeads = 1
+            while let r = await group.next() {
+                if Task.isCancelled { group.cancelAll(); return nil }
+                switch r {
+                case .success(let f, let resp):
+                    group.cancelAll()
+                    return (f, resp)
+                case .failure(let f, let code):
+                    box.failures.append((f, code))
+                    pendingHeads -= 1
+                    if box.hedge == nil, pendingHeads == 0, let h = hedgeOpen?() {
+                        box.hedge = h
+                        h.beginRead()
+                        pendingHeads += 1
+                        group.addTask(operation: headTask(h))
+                    } else if pendingHeads == 0 {
+                        group.cancelAll()
+                        return nil
+                    }
+                case .hedgeDue:
+                    if box.hedge == nil, box.failures.isEmpty, let h = hedgeOpen?() {
+                        box.hedge = h
+                        h.beginRead()
+                        pendingHeads += 1
+                        group.addTask(operation: headTask(h))
+                        stvDiag("relay head hedge opened after \(String(format: "%.1f", hedgeDelay))s")
+                    }
+                case .deadline:
+                    group.cancelAll()
+                    return nil
+                }
+            }
+            return nil
+        }
+        if let winner {
+            let loser = winner.0 === first ? box.hedge : first
+            if let loser { loser.endRead(); loser.cancel() }
+            return winner
+        }
+        if let hedge = box.hedge { hedge.endRead(); hedge.cancel() }
+        if Task.isCancelled { throw CancellationError() }
+        if let code = box.failures.last?.1 { throw SegmentFeed.Status(code: code) }
+        if !box.failures.isEmpty { throw URLError(.networkConnectionLost) }
+        throw HeadWatchdogTimeout()
+    }
+
     /// Passes a segment through while it downloads. Retries transient TLS/network drops before the first byte,
     /// cancels upstream work promptly when the player closes its loopback socket on seek,
     /// and resumes truncated mid-body transfers via HTTP Range so AVPlayer never receives a cut AES-128 `.ts`.
@@ -1247,6 +1399,8 @@ final class LocalHLSProxy: @unchecked Sendable {
                        onPartial: (@Sendable (Data, Int) -> Void)? = nil,
                        onComplete: (@Sendable (Data, String?) -> Void)? = nil,
                        initialPartial: (data: Data, expected: Int)? = nil,
+                       hedgeOpen: (@Sendable () -> SegmentFeed?)? = nil,
+                       upstream: URL? = nil,
                        retry: @escaping @Sendable () -> SegmentFeed?) async {
         let body = Task<RelayOutcome, Never> {
             var feed = first
@@ -1324,8 +1478,21 @@ final class LocalHLSProxy: @unchecked Sendable {
                         return max(0.5, min(window, RelayPacing.headDeadlineSeconds - elapsed))
                     }
                     do {
-                        resp = try await self.head(current, timeout: watchdog)
-                        stvDiag("relay head attempt=\(attempt) wait=\(String(format: "%.2f", current.headWait ?? -1))s")
+                        let got = try await self.headHedged(
+                            current, hedgeOpen: attempt == 0 ? hedgeOpen : nil,
+                            hedgeDelay: RelayPacing.headHedgeDelaySeconds,
+                            deadline: watchdog ?? RelayPacing.headDeadlineSeconds)
+                        resp = got.resp
+                        if got.feed !== current {
+                            // Hedge won: drop the original from the registry
+                            // (its 403/timeout is not an auth failure).
+                            onHeadFail?(current)
+                            feed = got.feed
+                        }
+                        self.noteSegmentSuccess(token: token, url: upstream ?? resume?.url,
+                                                statusCode: got.resp.statusCode,
+                                                isRangeResume: slice != nil && got.resp.statusCode == 206)
+                        stvDiag("relay head attempt=\(attempt) wait=\(String(format: "%.2f", got.feed.headWait ?? -1))s hedged=\(got.feed !== current)")
                         break
                     } catch {
                         current.endRead()
@@ -1344,7 +1511,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                         }
                         let retriable = error is HeadWatchdogTimeout
                             || !(error is SegmentFeed.Status) || ((error as? SegmentFeed.Status)?.code ?? 0) >= 500
-                        guard attempt + 1 < RelayPacing.maxHeadAttempts, retriable else {
+                        guard attempt + 1 < RelayPacing.maxHeadAttempts, retriable, hedgeOpen == nil else {
                             self.reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
                             return .replied
                         }
@@ -1474,6 +1641,85 @@ final class LocalHLSProxy: @unchecked Sendable {
             // pump/gate treat the segment as actively recovering (1.0.45).
             if dropped, !Task.isCancelled, skip == 0, let resume, known > 0, offset < known, left > 0 {
                 let resumeBase = (slice != nil && resp?.statusCode == 206) ? (slice?.from ?? 0) : 0
+                // Range-parallel remainder (1.0.52b): prefix already went
+                // single-stream (first frame); the remainder is fetched in
+                // parallel slices ONLY on a host where 206 + token reuse
+                // were observed. Any slice refused (403/429/200) disables
+                // the host and falls through to single-stream tail-resume
+                // from the current offset — prefix/sent parts are kept and
+                // no auth failure is recorded for a slice refusal.
+                if resumeBase == 0, left >= known - offset,
+                   self.rangeParallelAllowed(token: token, url: resume.url,
+                                             knownBytes: known, prefixBytes: offset) {
+                    let slices = RangeParallelPolicy.slices(total: known, prefix: offset)
+                    if slices.count > 1 {
+                        stvDiag("range-parallel remainder slices=\(slices.count) prefix=\(offset)/\(known)")
+                        var partFeeds: [SegmentFeed] = []
+                        var partTasks: [Task<Data, Error>] = []
+                        for range in slices {
+                            var req = Self.request(resume.url, resume.headers)
+                            req.timeoutInterval = 8
+                            req.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
+                            let partFeed = SegmentFeed(session: self.upstreamSession(direct: resume.direct),
+                                                       request: req, lan: resume.lan, priority: 0.9)
+                            partFeeds.append(partFeed)
+                            let expectedStart = range.lowerBound
+                            partTasks.append(Task<Data, Error> {
+                                let partResp = try await self.head(partFeed, timeout: RelayPacing.tailHeadWindowSeconds)
+                                guard partResp.statusCode == 206,
+                                      Self.contentRangeStart(partResp.value(forHTTPHeaderField: "Content-Range")) == expectedStart else {
+                                    partFeed.cancel()
+                                    throw ParallelSliceRefused(status: partResp.statusCode)
+                                }
+                                return try await partFeed.data()
+                            })
+                        }
+                        onTailFeed?(partFeeds.first)
+                        var parallelOK = true
+                        for (idx, task) in partTasks.enumerated() {
+                            do {
+                                let data = try await task.value
+                                guard data.count == slices[idx].count else {
+                                    throw ParallelSliceRefused(status: 0)
+                                }
+                                guard await self.send(c, data) else {
+                                    clientHungUp = true
+                                    partFeeds.forEach { $0.cancel() }
+                                    onTailFeed?(nil)
+                                    return .clientCancelled
+                                }
+                                offset += data.count
+                                left -= data.count
+                                if retainWanted(), assembled.count < known {
+                                    assembled.append(data.prefix(known - assembled.count))
+                                }
+                                if !firstByteSent {
+                                    firstByteSent = true
+                                    onFirstByte?()
+                                }
+                            } catch {
+                                parallelOK = false
+                                partFeeds.forEach { $0.cancel() }
+                                if let refused = error as? ParallelSliceRefused,
+                                   RangeParallelPolicy.disablesHost(statusCode: refused.status) {
+                                    self.disableRangeParallel(token: token, url: resume.url, statusCode: refused.status)
+                                } else if let st = error as? SegmentFeed.Status,
+                                          RangeParallelPolicy.disablesHost(statusCode: st.code) {
+                                    self.disableRangeParallel(token: token, url: resume.url, statusCode: st.code)
+                                }
+                                stvDiag("range-parallel fallback at offset=\(offset)/\(known) err=\(error.localizedDescription)")
+                                break
+                            }
+                            if Task.isCancelled {
+                                partFeeds.forEach { $0.cancel() }
+                                onTailFeed?(nil)
+                                return .clientCancelled
+                            }
+                        }
+                        onTailFeed?(nil)
+                        if parallelOK, offset >= known { dropped = false }
+                    }
+                }
                 var resumeAttempts = 0
                 while offset < known, left > 0, resumeAttempts < 4, !Task.isCancelled {
                     resumeAttempts += 1
@@ -1485,7 +1731,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                     var req = Self.request(resume.url, resume.headers)
                     req.timeoutInterval = 8
                     req.setValue("bytes=\(rangeStart)-\(wantEnd)", forHTTPHeaderField: "Range")
-                    let tailFeed = SegmentFeed(session: self.upstreamSession(direct: resume.direct),
+                    var tailFeed = SegmentFeed(session: self.upstreamSession(direct: resume.direct),
                                                request: req, keep: false, lan: resume.lan, priority: 1.0)
                     onTailFeed?(tailFeed)
                     tailFeed.beginRead()
@@ -1495,7 +1741,21 @@ final class LocalHLSProxy: @unchecked Sendable {
                     }
                     let tailResp: HTTPURLResponse
                     do {
-                        tailResp = try await self.head(tailFeed, timeout: RelayPacing.headFirstWindowSeconds)
+                        // Tail head hedge, tightened window (1.0.52b): was
+                        // 9 s serial per attempt, up to 4 attempts.
+                        let tailReq = req
+                        let got = try await self.headHedged(
+                            tailFeed,
+                            hedgeOpen: { SegmentFeed(session: self.upstreamSession(direct: resume.direct),
+                                                     request: tailReq, keep: false, lan: resume.lan, priority: 1.0) },
+                            hedgeDelay: 1.2,
+                            deadline: RelayPacing.tailHeadWindowSeconds)
+                        tailResp = got.resp
+                        tailFeed = got.feed
+                        onTailFeed?(tailFeed)
+                        self.noteSegmentSuccess(token: token, url: resume.url,
+                                                statusCode: tailResp.statusCode,
+                                                isRangeResume: tailResp.statusCode == 206)
                     } catch {
                         if let st = error as? SegmentFeed.Status, let token {
                             self.recordSegmentAuthFailure(token: token, code: st.code)

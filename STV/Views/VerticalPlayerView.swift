@@ -192,8 +192,12 @@ struct PlayerScreen: View {
                     // showed black instead of the current frame. Show it
                     // whenever buffering/recovering/seeking, both kernels;
                     // never the poster.
+                    // Stall self-pause included (1.0.52b): transportPaused
+                    // with play intent is a buffering stall, not a user
+                    // pause — the frozen frame must stay up, never black.
                     if let held = co.heldFrame, held.index == co.current,
-                       co.waitingForMedia || co.recoveringIndex == held.index || !co.hasFirstFrame {
+                       co.waitingForMedia || co.recoveringIndex == held.index || !co.hasFirstFrame
+                        || (co.transportPaused && co.wantsPlayback) {
                         ZStack {
                             Color.black
                             Image(uiImage: held.image).resizable()
@@ -720,7 +724,10 @@ struct PlayerScreen: View {
         guard let cur = co.current, co.errors[cur] == nil else { return false }
         if co.readyIndex != cur { return true }
         if co.paused { return false }
-        return !co.hasFirstFrame || co.waitingForMedia
+        // Recovering / stall self-pause are buffering too (1.0.52b), even
+        // when the engine's waiting flag has already flipped false.
+        return !co.hasFirstFrame || co.waitingForMedia || co.recoveringIndex == cur
+            || (co.transportPaused && co.wantsPlayback)
     }
     /// Trails `co.hasFirstFrame` by ~90 ms so MPVMetalLayer / AVPlayerLayer presents frame 0 before
     /// the pre-decoded `firstFrames[i]` cover lifts, preventing any 1-frame black flash.

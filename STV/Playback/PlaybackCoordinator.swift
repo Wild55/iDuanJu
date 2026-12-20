@@ -437,6 +437,19 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var queuedNextSource: Source?
     var queuedNextContainer: MediaContainer = .unknown
     @Published var heldFrame: (image: UIImage, index: Int)?
+    /// Last known-good decoded frame of the opened episode (1.0.52b),
+    /// refreshed while playing and NEVER cleared by a seek: capture after
+    /// a seek/stall is often empty (engine cache cleared on seek, async
+    /// screenshot, no new pixel buffer while buffering), and with no
+    /// fallback the buffering overlay had nothing to show but black.
+    /// Only ever shown while waiting/recovering, so it cannot jump the
+    /// picture back once live playback resumes.
+    var lastGoodFrame: (image: UIImage, index: Int)?
+    /// Consecutive ticks of stable playing (clock advancing, not waiting):
+    /// held/recovering clear only after this, not on one transient
+    /// !waiting sample mid-stall (1.0.52b black-buffering leak).
+    var stablePlayingTicks = 0
+    var lastTickTime: Double = -1
     /// Same episode being reopened after a seek stall / failover: the view keeps
     /// the last frame plus a buffering spinner instead of the episode-load screen.
     @Published var recoveringIndex: Int?
@@ -448,7 +461,14 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func freezeFrame(for i: Int, recovering: Bool = true) {
         if let img = (engine as? FrozenFrameProviding)?.captureFrozenFrameNow() {
             heldFrame = (img, i)
+            lastGoodFrame = (img, i)
+        } else if heldFrame?.index != i, let last = lastGoodFrame, last.index == i {
+            // Capture empty (seek cleared the engine cache / async capture
+            // not landed): fall back to the last good frame of this episode
+            // instead of buffering over black (1.0.52b).
+            heldFrame = last
         }
+        stablePlayingTicks = 0
         // Ordinary seek (1.0.52): do not mark recovering — that made the
         // pre-seek frame cover the live picture unconditionally until the
         // next tick, so every fast-forward looked like it jumped back.

@@ -55,9 +55,23 @@ enum RelayPacing {
     /// first feed's creation (1.0.45: one retry only, first window widened —
     /// the old 5 s + 8 s + remainder ladder cancelled heads that were merely
     /// slow, and each cancel restarted the queue on the same CDN).
-    static let headDeadlineSeconds: TimeInterval = 20
-    static let headFirstWindowSeconds: TimeInterval = 9
+    static let headDeadlineSeconds: TimeInterval = 14
+    static let headFirstWindowSeconds: TimeInterval = 6
     static let maxHeadAttempts = 2
+    /// Head hedge (1.0.52b): a head still missing after this long gets a
+    /// second parallel connection; first head wins, the original is NOT
+    /// cancelled up front (cancelling restarted the CDN queue and the
+    /// 9 s + retry ladder was most of the seek wait).
+    static let headHedgeDelaySeconds: TimeInterval = 2.5
+    /// Tail-resume head window (1.0.52b): was the 9 s first window on each
+    /// of up to 4 attempts; a tail head that has not landed in 3 s is
+    /// hedged / retried instead of serially waited out.
+    static let tailHeadWindowSeconds: TimeInterval = 3
+    /// Trickle cancel only below this fraction of the required rate
+    /// (1.0.52b): cancelling at merely <1.0x bitrate restarted downloads
+    /// that were nearly keeping up, discarded their bytes and churned
+    /// connections during otherwise-normal playback.
+    static let trickleCancelRateFraction: Double = 0.5
     /// Body stall: no byte for this long means a dead socket (was 4 s; slow
     /// CDNs pause longer than that between bursts and were Range-resumed
     /// into a restart loop).
@@ -94,7 +108,7 @@ enum RelayPacing {
               recentElapsed >= trickleMinWindowSeconds, recentBytes > 0 else { return false }
         // Nearly done: restarting would waste more than finishing slowly.
         if expected > 0, Double(received) >= Double(expected) * 0.9 { return false }
-        return Double(recentBytes) / recentElapsed < required
+        return Double(recentBytes) / recentElapsed < required * trickleCancelRateFraction
     }
 
     /// Rolling (time, received) samples for the recent-rate verdict.
@@ -126,15 +140,70 @@ enum RelayPacing {
 /// on the target segment's first byte (later: half in) and s+2 with it, so
 /// downloads split one slow CDN and the first frame starved.
 enum SeekChainPolicy {
-    /// 1.0.45: s+1 no longer starts at 50% of the target — that still split
-    /// the CDN while the player waited for its first frame, and the split
-    /// depressed the target's rate enough to trip the trickle watchdog.
-    /// s+1 waits until the target segment is complete or its first frame is
-    /// on screen; s+2 waits for completion.
-    static func shouldStartNext(completed: Bool, firstFrameSeen: Bool) -> Bool {
-        completed || firstFrameSeen
+    /// 1.0.52b: s+1 starts when the seek target has rendered, is complete,
+    /// or is at least half in *with rate headroom* (>=1.25x bitrate, judged
+    /// by the caller). Waiting for 100% (1.0.45) meant s+1 only started as
+    /// playback reached it — the coordinator reports the first frame only
+    /// once per episode and a seek never re-armed it, so every seek and
+    /// every segment boundary re-buffered. Half-in without headroom still
+    /// waits: splitting a CDN that is barely keeping up starves the frame.
+    static func shouldStartNext(completed: Bool, firstFrameSeen: Bool,
+                                receivedFraction: Double = 0, rateHeadroom: Bool = false) -> Bool {
+        completed || firstFrameSeen || (receivedFraction >= 0.5 && rateHeadroom)
     }
-    static func shouldStartSecond(completed: Bool) -> Bool { completed }
+    /// s+2 once the target completes, or s+1 itself is half in with
+    /// headroom (steady-state lead instead of one-segment-at-a-time).
+    static func shouldStartSecond(completed: Bool, nextReceivedFraction: Double = 0,
+                                  nextRateHeadroom: Bool = false) -> Bool {
+        completed || (nextReceivedFraction >= 0.5 && nextRateHeadroom)
+    }
+    /// Rate headroom verdict: sustained rate at least 1.25x the segment
+    /// bitrate over at least a second since first byte.
+    static func hasRateHeadroom(received: Int, expected: Int64, duration: Double,
+                                firstByteAge: TimeInterval?) -> Bool {
+        guard let age = firstByteAge, age >= 1, received > 0,
+              let required = RelayPacing.requiredBytesPerSecond(segmentBytes: expected,
+                                                                segmentDuration: duration),
+              required > 0 else { return false }
+        return Double(received) / age >= required * 1.25
+    }
+}
+
+/// Range-parallel remainder policy (1.0.52b). Parallel Range slices of a
+/// segment remainder are enabled only for a host where a 206 answer has
+/// actually been observed AND the baked-in token has been reused
+/// successfully (a second request / a different segment on the same host
+/// succeeded); a host that answers a slice with 403/429 or a 200 full body
+/// is disabled for the route and the relay falls back to single-stream
+/// tail-resume without losing the prefix or recording an auth failure.
+enum RangeParallelPolicy {
+    static let minRemainderBytes = 1 << 20
+    static let minSliceBytes = 256 << 10
+    static func shouldEnable(observed206: Bool, tokenReusable: Bool, disabled: Bool,
+                             knownBytes: Int, prefixBytes: Int) -> Bool {
+        observed206 && tokenReusable && !disabled
+            && knownBytes > prefixBytes && knownBytes - prefixBytes >= minRemainderBytes
+    }
+    /// Contiguous slices covering [prefix, total), at most `parts` of them,
+    /// none smaller than `minSliceBytes` (except a single-slice remainder).
+    static func slices(total: Int, prefix: Int, parts: Int = 3) -> [ClosedRange<Int>] {
+        guard total > prefix, prefix >= 0 else { return [] }
+        let remainder = total - prefix
+        let n = max(1, min(parts, remainder / minSliceBytes))
+        var out: [ClosedRange<Int>] = []
+        var start = prefix
+        for i in 0..<n {
+            let end = i == n - 1 ? total - 1 : start + remainder / n - 1
+            out.append(start...end)
+            start = end + 1
+        }
+        return out
+    }
+    /// Slice answers that disable parallel Range for the host (fallback,
+    /// never an auth failure: the single-stream path may still work).
+    static func disablesHost(statusCode: Int) -> Bool {
+        statusCode == 403 || statusCode == 429 || statusCode == 200
+    }
 }
 
 /// Shared trickle-cancel budget (1.0.43): the prefetcher watchdog and the player
@@ -170,7 +239,11 @@ enum BufferSettings {
     /// Total on-disk cap across streams (LRU), and the free-space floor below which we stop and purge.
     static let cacheCap: Int64 = 2 * 1_073_741_824
     static let lowStorage: Int64 = 1_073_741_824
-    static let concurrency = 2
+    /// Pump concurrency (1.0.52b): 3 ahead-segments at graded priority.
+    /// With the gate no longer held through steady playback this builds a
+    /// multi-segment lead; per-connection CDN throttling made 2 too slow
+    /// to outrun the bitrate once chain/relay split the same host.
+    static let concurrency = 3
     static let mp4Chunk = 2 * 1_048_576
 }
 
@@ -232,7 +305,12 @@ enum PrefetchPlanner {
     static func next(start: Int, count: Int, sizes: [Int: Int], inFlight: Set<Int>,
                      budget: Int, concurrency: Int, estimate: Int, skip: Set<Int> = []) -> [Int] {
         guard budget > 0, start < count else { return [] }
-        var ahead = sizes.filter { $0.key >= start }.reduce(0) { $0 + $1.value }
+        // Contiguous lead only (1.0.52b): bytes cached beyond a hole do not
+        // keep playback alive, and counting them toward the budget stopped
+        // the pump from ever filling the hole at the playhead.
+        var ahead = 0
+        var j = start
+        while let n = sizes[j] { ahead += n; j += 1 }
         ahead += inFlight.filter { $0 >= start }.count * max(1, estimate)
         var slots = concurrency - inFlight.count
         var picks: [Int] = []
@@ -459,6 +537,9 @@ final class Prefetcher: @unchecked Sendable {
     /// the user is still dragging, boosted to urgent on release, cancelled when the
     /// drag target moves or the scrub is abandoned.
     private var speculativeKey: String?
+    /// Scrub warm-up also pulls s+1 (1.0.52b) so release does not land on
+    /// a single segment with nothing behind it.
+    private var speculativeNextKey: String?
     /// Seek/speculation asked for before the media playlist units were known;
     /// honoured as soon as `setUnits` lands instead of waiting for the player.
     private var pendingSeekPosition: Double?
@@ -527,7 +608,7 @@ final class Prefetcher: @unchecked Sendable {
         // Chain downloads are not pump tasks; cancel those too (player relays keep
         // reading: cancelIfUnread only drops feeds nobody is reading).
         for (key, feed) in feeds where key != urgentKey { feed.cancelIfUnread() }
-        if speculativeKey != urgentKey { speculativeKey = nil }
+        if speculativeKey != urgentKey { speculativeKey = nil; speculativeNextKey = nil }
         lock.unlock()
         if had { stvDiag("urgent gate: bulk prefetch cancelled token=\(token.prefix(4))") }
     }
@@ -554,6 +635,7 @@ final class Prefetcher: @unchecked Sendable {
     }
 
     var inFlightCount: Int { lock.withLock { inFlight.count } }
+    var startSnapshot: Int { lock.withLock { start } }
     var urgentActive: Bool { lock.withLock { urgentUntil.map { $0 > Date() } ?? false } }
     var urgentTargetKey: String? { lock.withLock { urgentKey } }
     var urgentChainKeySet: Set<String> { lock.withLock { urgentChainKeys } }
@@ -649,11 +731,16 @@ final class Prefetcher: @unchecked Sendable {
     /// it (joining beats restarting); a byte-less bulk feed is dropped so the urgent
     /// request opens a fresh high-priority connection instead of inheriting a stuck socket.
     private func cancelBulkLocked(exceptKey: String?) {
+        cancelBulkLocked(exceptKeys: exceptKey.map { [$0] } ?? [])
+    }
+    private func cancelBulkLocked(exceptKeys: Set<String>) {
         for i in Array(inFlight.keys) {
-            inFlight[i]?.task.cancel(); inFlight[i] = nil
-            guard units.indices.contains(i) else { continue }
+            guard units.indices.contains(i) else {
+                inFlight[i]?.task.cancel(); inFlight[i] = nil; continue
+            }
             let key = units[i].key
-            if key == exceptKey, let feed = feeds[key], feed.hasReaders || feed.progress.received > 0 { continue }
+            if exceptKeys.contains(key) { continue }
+            inFlight[i]?.task.cancel(); inFlight[i] = nil
             feeds[key]?.cancelIfUnread()
         }
     }
@@ -677,7 +764,7 @@ final class Prefetcher: @unchecked Sendable {
                 if let n = oldSizes[oldIndex] { sizes[ni] = n }
                 if let f = oldFailures[oldIndex] { failures[ni] = f }
             }
-            if let sk = speculativeKey, index[sk] == nil { speculativeKey = nil }
+            if let sk = speculativeKey, index[sk] == nil { speculativeKey = nil; speculativeNextKey = nil }
             for key in Array(feeds.keys) where index[key] == nil && key != urgentKey {
                 // Keep feeds a relay is still reading: dropping the record loses de-duplication
                 // and the retry path would open a second download of the same segment.
@@ -757,7 +844,10 @@ final class Prefetcher: @unchecked Sendable {
                 // for the same CDN while the player waited on its first byte.
                 cancelBulkLocked(exceptKey: units.indices.contains(s) ? units[s].key : nil)
             } else {
-                for i in Array(inFlight.keys) where i < s || i >= s + BufferSettings.concurrency {
+                // Window widened past the pump concurrency (1.0.52b): the
+                // playhead advancing one segment used to cancel the s+2
+                // download the pump had just started (connection churn).
+                for i in Array(inFlight.keys) where i < s || i >= s + BufferSettings.concurrency + 2 {
                     inFlight[i]?.task.cancel(); inFlight[i] = nil
                     if units.indices.contains(i) { feeds[units[i].key]?.cancelIfUnread() }
                 }
@@ -814,7 +904,12 @@ final class Prefetcher: @unchecked Sendable {
             return false
         }
         guard units.allSatisfy({ $0.range == nil }) else { lock.unlock(); return false }
-        let unit = units[PrefetchPlanner.startIndex(units, time: seconds)]
+        // No feed opener (strip sites): speculation cannot download, and
+        // must not cancel bulk work for a warm-up that will not happen.
+        guard open != nil else { lock.unlock(); return false }
+        let idx = PrefetchPlanner.startIndex(units, time: seconds)
+        let unit = units[idx]
+        let nextUnit = units.indices.contains(idx + 1) ? units[idx + 1] : nil
         if speculativeKey == unit.key, let f = feeds[unit.key], !f.hasFailed, !f.isAbandoned {
             lock.unlock()
             return true
@@ -826,18 +921,31 @@ final class Prefetcher: @unchecked Sendable {
         }
         cancelSpeculationLocked(except: unit.key)
         speculativeKey = unit.key
+        speculativeNextKey = nextUnit?.key
+        // Warm-up pauses bulk (1.0.52b): the pump used to keep pulling
+        // ahead-segments at the old position while the scrub target waited
+        // at bulk priority 0.1 behind them.
+        cancelBulkLocked(exceptKeys: Set([unit.key, nextUnit?.key].compactMap { $0 }))
         lock.unlock()
-        // Low priority (`open`, not `openUrgent`); blocked (nil) while another
-        // seek target owns the CDN — speculation must never steal from it.
         if cached(unit.key) != nil {
-            lock.withLock { if speculativeKey == unit.key { speculativeKey = nil } }
+            lock.withLock { if speculativeKey == unit.key { speculativeKey = nil; speculativeNextKey = nil } }
+            pump()
             return true
         }
-        guard follow(unit) != nil else {
-            lock.withLock { if speculativeKey == unit.key { speculativeKey = nil } }
+        // Raised priority (0.75, below the player's 1.0); speculative feeds
+        // are exempt from this prefetcher's own urgent gate (steady-state
+        // handover held it almost permanently) but not another stream's.
+        guard follow(unit, priority: 0.75, speculative: true) != nil else {
+            lock.withLock {
+                if speculativeKey == unit.key { speculativeKey = nil; speculativeNextKey = nil }
+            }
+            pump()
             return false
         }
-        stvDiag("scrub speculate \(stvDiagTarget(unit.url))")
+        if let nextUnit, cached(nextUnit.key) == nil {
+            _ = follow(nextUnit, priority: 0.5, speculative: true)
+        }
+        stvDiag("scrub speculate \(stvDiagTarget(unit.url)) +next=\(nextUnit != nil)")
         return true
     }
 
@@ -847,15 +955,18 @@ final class Prefetcher: @unchecked Sendable {
         pendingSpeculativePosition = nil
         cancelSpeculationLocked(except: nil)
         lock.unlock()
+        pump()   // bulk was paused for the warm-up; resume it
     }
 
     /// `lock` is held. Cancel the speculative feed unless it is `except` (being
     /// boosted to urgent), already urgent/chain, or being read by a relay.
     private func cancelSpeculationLocked(except: String?) {
-        guard let key = speculativeKey else { return }
+        let keys = [speculativeKey, speculativeNextKey].compactMap { $0 }
         speculativeKey = nil
-        guard key != except, key != urgentKey, !urgentChainKeys.contains(key) else { return }
-        feeds[key]?.cancelIfUnread()
+        speculativeNextKey = nil
+        for key in keys where key != except && key != urgentKey && !urgentChainKeys.contains(key) {
+            feeds[key]?.cancelIfUnread()
+        }
     }
 
     /// `lock` is held. Force-cancel feeds a relay is still reading outside `[s, s+2]`
@@ -948,7 +1059,7 @@ final class Prefetcher: @unchecked Sendable {
                     }
                     self.urgentUntil = now.addingTimeInterval(max(self.urgentExclusiveSeconds, 15))
                     if firstByte { return 3 }
-                    return ((self.urgentFirstFrameSeen || self.urgentFirstByteSeen) && self.urgentChainStage < 2) ? 4 : 1
+                    return (self.urgentFirstByteSeen && self.urgentChainStage < 2) ? 4 : 1
                 }
                 if outcome == 0 { return }
                 if outcome == 2 {
@@ -1013,11 +1124,18 @@ final class Prefetcher: @unchecked Sendable {
     func evaluateChain(for key: String) {
         let toStart: [PrefetchUnit] = lock.withLock {
             guard urgentUntil != nil, urgentKey == key, let i = index[key] else { return [] }
-            let feed = feeds[key]
-            let received = feed?.progress.received ?? 0
-            let expected = feed?.progress.expected ?? -1
-            let completed = sizes[i] != nil || (expected > 0 && Int64(received) >= expected)
-            guard urgentFirstFrameSeen || completed else { return [] }
+            func progressOf(_ j: Int) -> (fraction: Double, headroom: Bool, done: Bool) {
+                if sizes[j] != nil { return (1, true, true) }
+                guard units.indices.contains(j), let feed = feeds[units[j].key] else { return (0, false, false) }
+                let pr = feed.progress
+                let fraction = pr.expected > 0 ? Double(pr.received) / Double(pr.expected) : 0
+                let headroom = SeekChainPolicy.hasRateHeadroom(
+                    received: pr.received, expected: pr.expected,
+                    duration: units[j].duration, firstByteAge: feed.firstByteAge)
+                return (fraction, headroom, pr.expected > 0 && Int64(pr.received) >= pr.expected)
+            }
+            let target = progressOf(i)
+            let completed = target.done
             var out: [PrefetchUnit] = []
             // A chain segment with a retained partial / active tail-resume is
             // already being recovered by its relay: starting it here would
@@ -1027,25 +1145,34 @@ final class Prefetcher: @unchecked Sendable {
                     && partials[units[j].key] == nil && tailFeeds[units[j].key] == nil
             }
             if urgentChainStage < 1,
-               SeekChainPolicy.shouldStartNext(completed: completed, firstFrameSeen: urgentFirstFrameSeen) {
+               SeekChainPolicy.shouldStartNext(completed: completed, firstFrameSeen: urgentFirstFrameSeen,
+                                               receivedFraction: target.fraction,
+                                               rateHeadroom: target.headroom) {
                 urgentChainStage = 1
                 if chainable(i + 1) {
                     urgentChainKeys.insert(units[i + 1].key)
                     out.append(units[i + 1])
                 }
             }
-            if urgentChainStage < 2, SeekChainPolicy.shouldStartSecond(completed: completed) {
-                urgentChainStage = 2
-                if chainable(i + 2) {
-                    urgentChainKeys.insert(units[i + 2].key)
-                    out.append(units[i + 2])
+            if urgentChainStage < 2 {
+                let next = progressOf(i + 1)
+                if SeekChainPolicy.shouldStartSecond(completed: completed,
+                                                     nextReceivedFraction: next.fraction,
+                                                     nextRateHeadroom: next.headroom) {
+                    urgentChainStage = 2
+                    if chainable(i + 2) {
+                        urgentChainKeys.insert(units[i + 2].key)
+                        out.append(units[i + 2])
+                    }
                 }
             }
             return out
         }
         for unit in toStart where cached(unit.key) == nil {
             stvDiag("urgent chain prefetch \(stvDiagTarget(unit.url))")
-            _ = follow(unit)   // chain keys are exempt from the urgent block in `follow`
+            // Chain priority 0.75 (1.0.52b): at bulk 0.1 the chain lost to
+            // every player relay and arrived after the playhead did.
+            _ = follow(unit, priority: 0.75)   // chain keys are exempt from the urgent block in `follow`
         }
     }
 
@@ -1082,7 +1209,11 @@ final class Prefetcher: @unchecked Sendable {
         guard !stopped else { lock.unlock(); return }
         beginUrgentLocked(key: key)
         let target = index[key]
-        cancelBulkLocked(exceptKey: key)
+        // Joining an already-flowing chain/pump feed (normal segment
+        // boundary): keep the ahead downloads building the lead instead of
+        // cancelling them every segment (1.0.52b connection churn).
+        let flowing = (feeds[key]?.progress.received ?? 0) > 0
+        if !flowing { cancelBulkLocked(exceptKey: key) }
         cancelSpeculationLocked(except: key)
         lock.unlock()
         flushGateNotify()
@@ -1104,7 +1235,16 @@ final class Prefetcher: @unchecked Sendable {
             let next = i + 1
             let bufferAhead = units.indices.contains(next) && units.indices.contains(next + 1)
                 && sizes[next] != nil && sizes[next + 1] != nil
-            if completed, units.indices.contains(next), !bufferAhead, start <= next {
+            // Steady state (1.0.52b): next segment already cached or flowing
+            // via the chain — release the gate so the pump builds a
+            // multi-segment lead. Handing the gate segment-to-segment held
+            // it almost permanently and prefetch never got ahead.
+            let nextFlowingOrCached = units.indices.contains(next)
+                && (sizes[next] != nil || (feeds[units[next].key]?.progress.received ?? 0) > 0
+                    || urgentChainKeys.contains(units[next].key))
+            if completed, nextFlowingOrCached, !bufferAhead {
+                clearUrgentLocked()
+            } else if completed, units.indices.contains(next), !bufferAhead, start <= next {
                 handover = units[next].key
                 // Seamless transfer: same gate, new target, fresh progress window. The
                 // chain for the new target starts on its first byte (or immediately if
@@ -1159,6 +1299,7 @@ final class Prefetcher: @unchecked Sendable {
         urgentTrickleRetries = [:]
         partials = [:]; partialOrder = []; tailFeeds = [:]
         speculativeKey = nil
+        speculativeNextKey = nil
         pendingSeekPosition = nil
         pendingSpeculativePosition = nil
         clearUrgentLocked()
@@ -1190,7 +1331,8 @@ final class Prefetcher: @unchecked Sendable {
     }
 
     /// Joins (or starts) the download of a whole segment so its bytes can be relayed as they arrive.
-    func follow(_ unit: PrefetchUnit, urgent: Bool = false) -> SegmentFeed? {
+    func follow(_ unit: PrefetchUnit, urgent: Bool = false, priority: Float? = nil,
+                speculative: Bool = false) -> SegmentFeed? {
         // MP4 chunk units never enter the urgent state; they are served chunk-wise, not relayed.
         guard unit.range == nil else { return nil }
         lock.lock()
@@ -1205,18 +1347,24 @@ final class Prefetcher: @unchecked Sendable {
         if urgent {
             beginUrgentLocked(key: unit.key)
             let target = index[unit.key]
-            // Absolute priority: cancel all bulk, this instance included — the s+1 bulk
-            // download inside the old window no longer survives a seek (1.0.42). Chain
-            // segments of a *previous* target are bulk now too and go with it.
-            cancelBulkLocked(exceptKey: unit.key)
-            cancelSpeculationLocked(except: unit.key)
-            for key in Array(feeds.keys) where key != unit.key && !urgentChainKeys.contains(key) {
-                if let j = index[key], let t = target, j < t || j > t + 2 {
-                    feeds[key]?.cancelIfUnread()
+            // Joining a flowing chain/pump feed at a normal segment boundary
+            // is not a seek: cancelling the ahead downloads here every
+            // segment was the steady-state churn that kept the lead at zero
+            // (1.0.52b). A cold target (seek / stall) still gets absolute
+            // priority over all bulk, chain of a previous target included.
+            let joiningFlowing = (feeds[unit.key]?.progress.received ?? 0) > 0
+            if !joiningFlowing {
+                cancelBulkLocked(exceptKey: unit.key)
+                for key in Array(feeds.keys) where key != unit.key && !urgentChainKeys.contains(key) {
+                    if let j = index[key], let t = target, j < t || j > t + 2 {
+                        feeds[key]?.cancelIfUnread()
+                    }
                 }
             }
+            cancelSpeculationLocked(except: unit.key)
             stvDiag("urgent follow \(stvDiagTarget(unit.url)) index=\(target.map(String.init) ?? "miss") pumpInFlight=\(inFlight.count)")
-        } else if let until = urgentUntil, until > Date(), urgentKey != unit.key, !urgentChainKeys.contains(unit.key) {
+        } else if let until = urgentUntil, until > Date(), urgentKey != unit.key,
+                  !urgentChainKeys.contains(unit.key), !speculative {
             // A pump task started before the exclusive state must not open a competing download
             // now. Returning nil makes the pump task abort instead of falling back to `fetch`.
             // Chain segments (target+1/+2 after the target's first byte) are exempt.
@@ -1236,12 +1384,14 @@ final class Prefetcher: @unchecked Sendable {
         guard let open else { lock.unlock(); flushGateNotify(); return nil }
         if let f = feeds[unit.key], !f.hasFailed, !f.isAbandoned {
             if urgent { f.boostPriority() }
+            else if let priority, !f.hasReaders { f.setPriority(priority) }
             lock.unlock()
             flushGateNotify()
             stvDiag("follow join \(stvDiagTarget(unit.url)) urgent=\(urgent)")
             return f
         }
         let feed = (urgent ? (openUrgent ?? open) : open)(unit, headers)
+        if !urgent, let priority { feed.setPriority(priority) }
         feeds[unit.key] = feed
         let i = index[unit.key]
         lock.unlock()
@@ -1257,6 +1407,7 @@ final class Prefetcher: @unchecked Sendable {
             self.lock.withLock {
                 if self.feeds[unit.key] === feed { self.feeds[unit.key] = nil }
                 if self.speculativeKey == unit.key { self.speculativeKey = nil }
+                if self.speculativeNextKey == unit.key { self.speculativeNextKey = nil }
                 if let d, cacheable, let i {
                     self.sizes[i] = d.count
                     // Trickle budget kept even after completion (1.0.45):
@@ -1276,6 +1427,10 @@ final class Prefetcher: @unchecked Sendable {
                     self.endUrgentExclusive(for: unit.key)
                 }
                 self.pump()
+            } else {
+                // Failed feed may have been the scrub warm-up holding the
+                // pump paused; pump() re-checks gate/speculation itself.
+                self.pump()
             }
         }
         watchTrickle(unit, feed)
@@ -1292,9 +1447,12 @@ final class Prefetcher: @unchecked Sendable {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard let self, !feed.isFinished, !feed.hasFailed, !feed.isAbandoned else { return }
-                let relevant: Bool = self.lock.withLock {
-                    self.urgentKey == unit.key || self.urgentChainKeys.contains(unit.key)
-                }
+                // Only the segment the player is waiting on (1.0.52b): a
+                // chain segment's rate is depressed by design (it shares
+                // with the target) and cancelling it discards its bytes —
+                // there is no partial retention for chain feeds — so the
+                // lead was repeatedly thrown away and re-downloaded.
+                let relevant: Bool = self.lock.withLock { self.urgentKey == unit.key }
                 guard relevant else { return }
                 let progress = feed.progress
                 guard feed.firstByteAge != nil else { continue }
@@ -1350,6 +1508,9 @@ final class Prefetcher: @unchecked Sendable {
     private func pump() {
         lock.lock()
         guard !stopped, !paused, budget > 0, !units.isEmpty else { lock.unlock(); return }
+        // Scrub warm-up owns the CDN until it lands or is abandoned
+        // (1.0.52b); pump resumes from speculation completion/cancel.
+        if speculativeKey != nil { lock.unlock(); return }
         // Urgent-exclusive: a seek target is waiting on the CDN; start no bulk prefetch until
         // the target segment completes / the no-progress watchdog fires (release re-pumps all).
         if let until = urgentUntil {
@@ -1376,7 +1537,10 @@ final class Prefetcher: @unchecked Sendable {
         let estimate = known.isEmpty ? 1_500_000 : known.reduce(0, +) / known.count
         // Segments being tail-resumed or holding a retained partial are
         // excluded: pump would duplicate their download (1.0.45).
-        var skip = Set(failures.filter { $0.value >= 2 }.keys)
+        // Failure skip decays at the playhead (1.0.52b): a segment that
+        // failed twice far ahead must be retried as playback approaches,
+        // or it becomes a permanent hole the player hits cold.
+        var skip = Set(failures.filter { $0.value >= 2 && $0.key > start + 1 }.keys)
         for (j, u) in units.enumerated() where partials[u.key] != nil || tailFeeds[u.key] != nil {
             skip.insert(j)
         }
@@ -1398,7 +1562,11 @@ final class Prefetcher: @unchecked Sendable {
                     if followable {
                         // A nil feed here means urgent-exclusive (or stopped): abort rather than
                         // opening a competing bulk download through `fetch`.
-                        guard let feed = self?.follow(u) else { throw CancellationError() }
+                        // Graded priority by distance (1.0.52b): nearest
+                        // segment first, far lead last.
+                        let dist = max(0, i - (self?.startSnapshot ?? i))
+                        let prio: Float = dist == 0 ? 0.6 : dist == 1 ? 0.5 : 0.4
+                        guard let feed = self?.follow(u, priority: prio) else { throw CancellationError() }
                         d = try await feed.data()      // `follow` stores it
                         try Task.checkCancellation()
                     } else {
