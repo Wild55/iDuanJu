@@ -186,6 +186,24 @@ struct PlayerScreen: View {
                         }
                     }
                     .frame(width: full.width, height: full.height)
+                    // Buffering frozen frame ABOVE the feed (1.0.51): the held
+                    // overlay under episodeFeed was covered by the stage's
+                    // black surface during normal rebuffering, so buffering
+                    // showed black instead of the current frame. Show it
+                    // whenever buffering/recovering/seeking, both kernels;
+                    // never the poster.
+                    if let held = co.heldFrame, held.index == co.current,
+                       co.waitingForMedia || co.recoveringIndex == held.index || !co.hasFirstFrame {
+                        ZStack {
+                            Color.black
+                            Image(uiImage: held.image).resizable()
+                                .aspectRatio(contentMode: fillScreen ? .fill : .fit)
+                        }
+                        .frame(width: area.width, height: area.height)
+                        .clipped()
+                        .offset(x: area.minX, y: area.minY)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                    }
                     let inPiP = co.pipActive && !co.restoringPiP
                     if !inPiP {
                         PlayerSubtitleOverlay(telemetry: co.telemetry, landscape: landscape, bottom: (landscape ? 70 : 200) + ins.bottom)
@@ -684,7 +702,7 @@ struct PlayerScreen: View {
 
     /// Drop the previous episode's still once the new one has rendered frame 0 and the page has stopped moving.
     private func releaseHeldIfSettled() {
-        guard co.heldFrame != nil, co.hasFirstFrame, let r = revealedIndex, r == co.current, feedSettled else { return }
+        guard co.heldFrame != nil, co.hasFirstFrame, !co.waitingForMedia, co.recoveringIndex == nil, let r = revealedIndex, r == co.current, feedSettled else { return }
         co.releaseHeldFrame()
     }
     @State private var feedSettled = true

@@ -404,13 +404,15 @@ import UIKit
               item.status == .readyToPlay, item.presentationSize.width > 0 else {
             return latestFrozenFrame
         }
+        // While buffering/paused there is no NEW pixel buffer, and host-time
+        // mapping can miss; fall back to the item's current time so the
+        // frame already on screen is captured (1.0.51).
         let hostTime = CACurrentMediaTime()
-        let itemTime = output.itemTime(forHostTime: hostTime)
-        guard itemTime.isNumeric,
-              output.hasNewPixelBuffer(forItemTime: itemTime),
-              let buffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) else {
-            return latestFrozenFrame
-        }
+        let hostItemTime = output.itemTime(forHostTime: hostTime)
+        let buffer = (hostItemTime.isNumeric && output.hasNewPixelBuffer(forItemTime: hostItemTime)
+            ? output.copyPixelBuffer(forItemTime: hostItemTime, itemTimeForDisplay: nil) : nil)
+            ?? output.copyPixelBuffer(forItemTime: item.currentTime(), itemTimeForDisplay: nil)
+        guard let buffer else { return latestFrozenFrame }
         lastFrozenCaptureAt = Date()
         let ci = CIImage(cvPixelBuffer: buffer)
         guard let cg = frozenCIContext.createCGImage(ci, from: ci.extent) else { return latestFrozenFrame }

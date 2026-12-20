@@ -313,7 +313,9 @@ extension PlaybackCoordinator {
             // not seeking, not waiting, soft window passed, still far from the target.
             if !inFlightSeek && !waiting && abs(t - hold.target) < 1.5 {
                 seekHold = nil
-                if hasFirstFrame { recoveringIndex = nil; heldFrame = nil }
+                // Keep frozen frame until actually playing (1.0.51): clearing
+                // on arrival while stopped/waiting exposed the black surface.
+                if hasFirstFrame, wantsPlayback, !engine.isPaused { recoveringIndex = nil; heldFrame = nil }
             } else if !inFlightSeek && !waiting && now > hold.until && !wantsPlayback {
                 // Paused seek that never landed: release. While playback is
                 // wanted, keep the target — dropping it here made the clock,
@@ -368,9 +370,12 @@ extension PlaybackCoordinator {
         // starts so the spinner sits over the actual picture, not a poster.
         if hasFirstFrame {
             (engine as? FrozenFrameProviding)?.refreshFrozenFrameCache()
-            if waiting, heldFrame == nil, let i = readyIndex, openedIndex == i {
+            if (waiting || recoveringIndex != nil || seekHold != nil), heldFrame == nil,
+               let i = readyIndex ?? current, openedIndex == i {
+                // Retry every tick: MPV screenshot is async and AVPlayer may
+                // have no new buffer on the first attempt (1.0.51).
                 freezeFrame(for: i)
-            } else if !waiting, engine.hasRenderedFrame, seekHold == nil, recoveringIndex != nil, readyIndex == recoveringIndex {
+            } else if !waiting, !engine.isPaused, engine.hasRenderedFrame, seekHold == nil, recoveringIndex != nil, readyIndex == recoveringIndex {
                 recoveringIndex = nil
                 heldFrame = nil
             }
@@ -393,8 +398,9 @@ extension PlaybackCoordinator {
             || (openedContainer == .audio && t > startPosition + 0.15) {
             hasFirstFrame = true
             watchdog?.cancel()
-            recoveringIndex = nil
-            heldFrame = nil
+            // First frame while still waiting/stopped is not yet playing:
+            // keep the frozen frame over the black surface (1.0.51).
+            if !waiting, !stopped { recoveringIndex = nil; heldFrame = nil }
             if let i = readyIndex {
                 attempts[i]?.engines = []
                 if let tok = prefetchTokens[i] { LocalHLSProxy.shared.noteFirstFrame(tok) }
