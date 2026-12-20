@@ -374,13 +374,17 @@ final class MPVMetalView: UIView {
         setOpt("demuxer-max-bytes", "64MiB")
         setOpt("demuxer-max-back-bytes", "16MiB")
         setOpt("demuxer-seekable-cache", "yes")
-        // Start as soon as there is something to show: standard 5s probe (finishes immediately on valid streams
-        // while avoiding premature -17 errors on delayed keyframes), no initial cache pause, small stall refill.
-        setOpt("demuxer-lavf-analyzeduration", "5")
+        // Start as soon as there is something to show (user: MPV buffering
+        // waits far longer than AVPlayer): short probe, no initial cache
+        // pause, resume on 0.2 s cached, modest readahead so post-seek
+        // bandwidth goes to the target segment first, keyframe seeks.
+        setOpt("demuxer-lavf-analyzeduration", "2")
         setOpt("demuxer-lavf-o", "allowed_extensions=ALL")
         setOpt("cache-pause-initial", "no")
-        setOpt("cache-pause-wait", "0.5")   // 1.0.45: resume on 0.5 s cached, not 1.5 s
-        setOpt("demuxer-readahead-secs", "12")
+        setOpt("cache-pause-wait", "0.2")
+        setOpt("demuxer-readahead-secs", "6")
+        setOpt("hr-seek", "no")
+        setOpt("stream-buffer-size", "1MiB")
         // Frozen-frame cache (1.0.45): screenshot-to-file at ~1 fps.
         setOpt("screenshot-format", "jpg")
         setOpt("screenshot-jpeg-quality", "70")
@@ -965,11 +969,12 @@ final class MPVMetalView: UIView {
             $0.time = clamped
             $0.eofReached = false
         }
-        // HLS: keyframe seek (like AVPlayer tolerance) — exact seek waits for
-        // bytes up to the precise target point inside the segment. Async so
-        // repeated fast-forwards never queue behind a sync mpv_command.
-        commandAsync(["seek", String(format: "%.3f", clamped),
-                      currentIsHLS ? "absolute+keyframes" : "absolute"])
+        // Keyframe seek for every container (like AVPlayer tolerance):
+        // exact seek waits for bytes up to the precise target point inside
+        // the segment before showing anything. Land on the keyframe, show
+        // picture first. Async so repeated fast-forwards never queue
+        // behind a sync mpv_command.
+        commandAsync(["seek", String(format: "%.3f", clamped), "absolute+keyframes"])
         // A seek issued while playing must land playing (1.0.46): cache
         // pause around a long seek stall could leave `pause` set when the
         // target segment arrived. Re-assert unpaused; a user-paused seek
@@ -1086,7 +1091,7 @@ final class MPVMetalView: UIView {
             guard !self.shuttingDown, !self.state.read({ $0.backgroundSuspended }) else { return }
             _ = mpv_set_property_string(handle, "vid", "auto")
             if let seekPos {
-                Self.runCommand(handle, ["seek", String(format: "%.3f", seekPos), self.currentIsHLS ? "absolute+keyframes" : "absolute"])
+                Self.runCommand(handle, ["seek", String(format: "%.3f", seekPos), "absolute+keyframes"])
             }
         }
     }
