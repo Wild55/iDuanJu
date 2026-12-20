@@ -731,7 +731,7 @@ final class Prefetcher: @unchecked Sendable {
     /// it (joining beats restarting); a byte-less bulk feed is dropped so the urgent
     /// request opens a fresh high-priority connection instead of inheriting a stuck socket.
     private func cancelBulkLocked(exceptKey: String?) {
-        cancelBulkLocked(exceptKeys: exceptKey.map { [$0] } ?? [])
+        cancelBulkLocked(exceptKeys: exceptKey.map { Set([$0]) } ?? Set<String>())
     }
     private func cancelBulkLocked(exceptKeys: Set<String>) {
         for i in Array(inFlight.keys) {

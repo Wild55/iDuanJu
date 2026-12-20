@@ -438,7 +438,7 @@ extension PlaybackCoordinator {
                 // Clear held/recovering only after ~0.5 s of stable playing
                 // with the clock actually advancing (1.0.52b).
                 if t > lastTickTime + 0.05 { stablePlayingTicks += 1 } else { stablePlayingTicks = 0 }
-                if stablePlayingTicks >= 2, recoveringIndex != nil || heldFrame != nil {
+                if stablePlayingTicks >= 2 && (recoveringIndex != nil || heldFrame != nil) {
                     recoveringIndex = nil
                     if heldFrame?.index == readyIndex { heldFrame = nil }
                 }

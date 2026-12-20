@@ -810,7 +810,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                                headTimeout: RelayPacing.headFirstWindowSeconds, token: segs[0],
                                claimTrickleCancel: rt.prefetcher.map { pf in { pf.claimTrickleCancel(for: sliceKey) } },
                                onTailFeed: rt.prefetcher.map { pf in { pf.registerTailFeed(key: sliceKey, feed: $0) } },
-                               hedgeOpen: isRenditionSeg ? nil : { open() }, upstream: url, retry: open)
+                               hedgeOpen: isRenditionSeg ? nil : { () -> SegmentFeed? in open() }, upstream: url, retry: open)
         }
         if segs[1] == "s.ts", !isRenditionSeg, !needsImageNormalize, let pf = rt.prefetcher {
             let unit = pf.resolveUnit(upstream: url)
@@ -862,7 +862,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             let urgentReq = req
             // Rendition segments use the control session, isolated from bulk/urgent video.
             func open() -> SegmentFeed { SegmentFeed(session: isRenditionSeg ? controlSession : session, request: urgentReq, keep: false, lan: lan, priority: 1.0) }
-            return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), headTimeout: RelayPacing.headFirstWindowSeconds, token: segs[0], hedgeOpen: isRenditionSeg ? nil : { open() }, upstream: url, retry: open)
+            return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), headTimeout: RelayPacing.headFirstWindowSeconds, token: segs[0], hedgeOpen: isRenditionSeg ? nil : { () -> SegmentFeed? in open() }, upstream: url, retry: open)
         }
         if segs[1] == "r" {
             if let cached = route(segs[0])?.resources[upstream] {
@@ -1327,7 +1327,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             { do { return .success(f, try await f.head()) }
               catch { return .failure(f, (error as? SegmentFeed.Status)?.code) } }
         }
-        let winner: (SegmentFeed, HTTPURLResponse)? = await withTaskGroup(of: HeadRace.self) { group in
+        let winner: (SegmentFeed, HTTPURLResponse)? = await withTaskGroup(of: HeadRace.self, returning: (SegmentFeed, HTTPURLResponse)?.self) { group in
             group.addTask(operation: headTask(first))
             if hedgeOpen != nil {
                 group.addTask {
