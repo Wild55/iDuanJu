@@ -116,6 +116,7 @@ final class MPVMetalView: UIView {
     private(set) var latestFrozenFrame: UIImage?
     private var lastFrozenCaptureAt = Date.distantPast
     private var frozenCaptureInFlight = false
+    private var frozenEpoch = 0
 
     private func syncEDR() {
         if hostView.metalLayer.wantsExtendedDynamicRangeContent != detectedHDR {
@@ -927,6 +928,7 @@ final class MPVMetalView: UIView {
             return latestFrozenFrame
         }
         frozenCaptureInFlight = true
+        let epoch = frozenEpoch
         lastFrozenCaptureAt = Date()
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("stv-frozen-\(UUID().uuidString).jpg")
@@ -950,13 +952,13 @@ final class MPVMetalView: UIView {
             let captured = image
             await MainActor.run {
                 engine.frozenCaptureInFlight = false
-                if !engine.shuttingDown, let captured { engine.latestFrozenFrame = captured }
+                if !engine.shuttingDown, epoch == engine.frozenEpoch, let captured { engine.latestFrozenFrame = captured }
             }
         }
         return latestFrozenFrame
     }
 
-    func clearFrozenFrameCache() { latestFrozenFrame = nil }
+    func clearFrozenFrameCache() { frozenEpoch += 1; latestFrozenFrame = nil }
 
     func seek(to seconds: Double) async {
         _ = captureFrozenFrameNow()
@@ -974,7 +976,11 @@ final class MPVMetalView: UIView {
         // the segment before showing anything. Land on the keyframe, show
         // picture first. Async so repeated fast-forwards never queue
         // behind a sync mpv_command.
-        commandAsync(["seek", String(format: "%.3f", clamped), "absolute+keyframes"])
+        // Exact landing when the target is already buffered (1.0.52):
+        // keyframe landing replayed up to a GOP on every +10 s. Cold
+        // long seeks keep keyframes for fast first picture.
+        let mode = clamped <= bufferedUntil + 0.5 ? "absolute+exact" : "absolute+keyframes"
+        commandAsync(["seek", String(format: "%.3f", clamped), mode])
         // A seek issued while playing must land playing (1.0.46): cache
         // pause around a long seek stall could leave `pause` set when the
         // target segment arrived. Re-assert unpaused; a user-paused seek

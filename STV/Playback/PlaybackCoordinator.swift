@@ -445,11 +445,15 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var openedIndex: Int?
     /// Freeze the current picture for episode `i` from the engine's decoded
     /// frame cache (never the compositor surface snapshot, 1.0.45).
-    func freezeFrame(for i: Int) {
+    func freezeFrame(for i: Int, recovering: Bool = true) {
         if let img = (engine as? FrozenFrameProviding)?.captureFrozenFrameNow() {
             heldFrame = (img, i)
         }
-        recoveringIndex = i
+        // Ordinary seek (1.0.52): do not mark recovering — that made the
+        // pre-seek frame cover the live picture unconditionally until the
+        // next tick, so every fast-forward looked like it jumped back.
+        // The overlay still shows while genuinely waiting.
+        if recovering { recoveringIndex = i }
     }
     var backgroundedAt: Date?
     var midStallSeconds = 0.0

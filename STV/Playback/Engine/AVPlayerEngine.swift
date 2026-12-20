@@ -67,6 +67,7 @@ import UIKit
     private(set) var latestFrozenFrame: UIImage?
     private var lastFrozenCaptureAt = Date.distantPast
     private var frozenCaptureInFlight = false
+    private var frozenEpoch = 0
     private let frozenCIContext = CIContext(options: [.useSoftwareRenderer: false])
     /// Frame processing (CI render + downsample + black check) runs here,
     /// never on the main thread: at ~1 fps it hitched rotation/back
@@ -425,6 +426,7 @@ import UIKit
         // thread every second stuttered rotation and back transitions.
         guard !frozenCaptureInFlight else { return latestFrozenFrame }
         frozenCaptureInFlight = true
+        let epoch = frozenEpoch
         let context = frozenCIContext
         frozenQueue.async { [weak self] in
             let ci = CIImage(cvPixelBuffer: buffer)
@@ -436,13 +438,13 @@ import UIKit
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.frozenCaptureInFlight = false
-                if let image { self.latestFrozenFrame = image }
+                if let image, epoch == self.frozenEpoch { self.latestFrozenFrame = image }
             }
         }
         return latestFrozenFrame
     }
 
-    func clearFrozenFrameCache() { latestFrozenFrame = nil }
+    func clearFrozenFrameCache() { frozenEpoch += 1; latestFrozenFrame = nil }
 
     func play(rate: Double) {
         let r = safeAVRate(rate)
@@ -527,9 +529,13 @@ import UIKit
         item.cancelPendingSeeks()
         // 0.75 s tolerance: frame-exact seeks force AVPlayer to fetch/decode from a precise
         // point on a slow CDN; landing within a GOP of the target starts far sooner.
-        let tol = CMTime(seconds: 0.75, preferredTimescale: 600)
+        // Asymmetric tolerance (1.0.52): never land before the target —
+        // landing up to 0.75 s early replayed that slice on every
+        // fast-forward. After-tolerance keeps the fast start.
+        let tolBefore = CMTime(seconds: 0.05, preferredTimescale: 600)
+        let tolAfter = CMTime(seconds: 0.75, preferredTimescale: 600)
         item.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600),
-                  toleranceBefore: tol, toleranceAfter: tol) { [weak self] finished in
+                  toleranceBefore: tolBefore, toleranceAfter: tolAfter) { [weak self] finished in
             Task { @MainActor in
                 guard let self else { return }
                 self.outstandingSeeks.remove(serial)

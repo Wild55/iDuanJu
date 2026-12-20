@@ -191,7 +191,11 @@ extension PlaybackCoordinator {
         // Freeze the current frame NOW (1.0.44), while it is still on screen:
         // a snapshot taken after the stall watchdog fires captures black.
         if hasFirstFrame, let i = readyIndex ?? current, openedIndex == i {
-            freezeFrame(for: i)
+            freezeFrame(for: i, recovering: false)
+            // Drop the engine's pre-seek frame cache (1.0.52): a waiting
+            // flip after landing re-froze from it and the picture jumped
+            // back to before the seek. New captures are post-seek frames.
+            (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
         }
         clock.update { $0.time = target }
         seekHold = (target, now + 3.0, now + 10.0)
@@ -311,17 +315,18 @@ extension PlaybackCoordinator {
             // prefetch backwards and cancelled the seek target segment). The hold is
             // dropped early only when the engine has demonstrably settled elsewhere:
             // not seeking, not waiting, soft window passed, still far from the target.
-            if !inFlightSeek && !waiting && abs(t - hold.target) < 1.5 {
+            if !inFlightSeek && !waiting && t >= hold.target - 0.1 && t < hold.target + 1.5 {
                 seekHold = nil
-                // Keep frozen frame until actually playing (1.0.51): clearing
-                // on arrival while stopped/waiting exposed the black surface.
-                if hasFirstFrame, wantsPlayback, !engine.isPaused { recoveringIndex = nil; heldFrame = nil }
-            } else if !inFlightSeek && !waiting && now > hold.until && !wantsPlayback {
-                // Paused seek that never landed: release. While playback is
-                // wanted, keep the target — dropping it here made the clock,
-                // prefetch and any failover carry fall back to the old position
-                // before the seek watchdog could reopen at the target.
+                // Landed at/after target (1.0.52): reveal live picture even
+                // when paused; keeping the pre-seek frame up was the
+                // backward jump. Waiting case still keeps it (above).
+                if hasFirstFrame { recoveringIndex = nil; heldFrame = nil }
+            } else if !inFlightSeek && !waiting && now > hold.until {
+                // Engine settled short of target (MPV keyframe landing,
+                // 1.0.52): reveal the live picture instead of freezing
+                // the pre-seek frame until playback catches up.
                 seekHold = nil
+                if hasFirstFrame { recoveringIndex = nil; heldFrame = nil }
             } else {
                 if waiting || inFlightSeek, now > hold.hardUntil {
                     seekHold = (hold.target, now + 3.0, now + 10.0)
