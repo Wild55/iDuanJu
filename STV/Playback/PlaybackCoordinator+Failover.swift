@@ -37,6 +37,48 @@ enum AddressRefreshPolicy {
     }
 }
 
+/// Connection-lost recovery (1.0.50): -1005 (network connection lost) /
+/// -1004 (cannot connect) after a seek — loopback proxy socket or upstream
+/// CDN alike — retries automatically at the same position instead of
+/// spending the generic maxFailures budget: heal the proxy listener and
+/// reopen on the same token/address twice, then refresh the address
+/// (fresh play() token) once, with 0.5/1.5/3 s backoff. The budget is
+/// per position bucket and independent of `Attempts.failures`; it is
+/// cleared once playback progresses again (Controls tick), so repeated
+/// fast-forwards that each recover never accumulate into the retry card.
+/// Only when all three retries fail at the same spot does the failure
+/// fall through to the generic ladder (other core/stream/line, then card).
+enum ConnectionLostRecoveryPolicy {
+    static let maxRetriesPerPosition = 3
+    static let backoffSeconds: [Double] = [0.5, 1.5, 3.0]
+    enum Action: Equatable { case healAndSameTokenReopen, refreshAddress, fallThrough }
+
+    /// -1004/-1005 anywhere in the underlying-error chain, or the MPV
+    /// equivalent (END_FILE -13/-17). A stale loopback route is treated
+    /// the same by the caller: its socket is gone whatever the code says.
+    static func isConnectionLost(_ error: Error?) -> Bool {
+        if MPVPlayerEngine.Failure.isConnectionLostEquivalent(error) { return true }
+        guard let ns = error as NSError? else { return false }
+        if ns.domain == NSURLErrorDomain,
+           ns.code == NSURLErrorCannotConnectToHost || ns.code == NSURLErrorNetworkConnectionLost {
+            return true
+        }
+        return (ns.userInfo[NSUnderlyingErrorKey] as? NSError).map { isConnectionLost($0) } ?? false
+    }
+
+    static func action(retriesAtPosition: Int) -> Action {
+        switch retriesAtPosition {
+        case 0, 1: return .healAndSameTokenReopen
+        case 2: return .refreshAddress
+        default: return .fallThrough
+        }
+    }
+
+    static func delay(retriesAtPosition: Int) -> Double {
+        backoffSeconds[min(max(retriesAtPosition, 0), backoffSeconds.count - 1)]
+    }
+}
+
 @MainActor
 extension PlaybackCoordinator {
     // MARK: Rate
@@ -287,12 +329,21 @@ extension PlaybackCoordinator {
         // silently landing on the next one. `time` is the last tick of the previous episode.
         if !isLive, Self.endsEarly(at: time, of: prevDur) {
             earlyEnd = (prevIndex, time)
-            attempts[prevIndex, default: Attempts()].failures += 1
-            if attempts[prevIndex, default: Attempts()].failures > Self.maxFailures {
-                fail(prevIndex, error: URLError(.networkConnectionLost), stalled: false)
+            // An early end is a connection that died (1.0.50): same
+            // independent per-position retry budget as -1005, not the
+            // generic failure budget.
+            if let src = openedSource ?? prepared[prevIndex] {
+                if time > 0.05 { carryPosition = (prevIndex, time) }
+                playbackFailed(prevIndex, src: src, container: openedContainer,
+                               engine: engine.kind, error: URLError(.networkConnectionLost))
             } else {
-                carryPosition = (prevIndex, time)
-                activate(prevIndex)
+                attempts[prevIndex, default: Attempts()].failures += 1
+                if attempts[prevIndex, default: Attempts()].failures > Self.maxFailures {
+                    fail(prevIndex, error: URLError(.networkConnectionLost), stalled: false)
+                } else {
+                    carryPosition = (prevIndex, time)
+                    activate(prevIndex)
+                }
             }
             return
         }
@@ -318,15 +369,10 @@ extension PlaybackCoordinator {
                 return
             }
             if self.isLive {
-                // A live source that "ends" dropped its connection: reconnect twice, then treat it as dead.
-                var a = self.attempts[i] ?? Attempts()
-                if a.failures < 2 {
-                    a.failures += 1
-                    self.attempts[i] = a
-                    self.activate(i)
-                } else {
-                    self.playbackFailed(i, src: src, container: container, engine: next.kind, error: URLError(.networkConnectionLost))
-                }
+                // A live source that "ends" dropped its connection (1.0.50):
+                // the connection-lost retry budget (heal/same-token/refresh
+                // with backoff) owns reconnects, then the generic ladder.
+                self.playbackFailed(i, src: src, container: container, engine: next.kind, error: URLError(.networkConnectionLost))
                 return
             }
             if self.sleepMode == -1 {
@@ -355,6 +401,13 @@ extension PlaybackCoordinator {
 
     func activate(_ i: Int) {
         guard i == current, episodes.indices.contains(i), observer != nil else { return }
+        // Single owner (1.0.50): a pending connection-lost backoff retry is
+        // superseded by any explicit (re)activation — manual select/retry/
+        // quality or another failover path. The retry itself clears its
+        // task/index before calling activate(), so it never cancels itself.
+        connectionLostRetryTask?.cancel()
+        connectionLostRetryTask = nil
+        connectionLostRetryIndex = nil
         // Same-episode reopen funnel (1.0.44): EVERY reopen of the opened
         // episode is a recovery — keep the last frame (or poster fallback in
         // the view) plus buffering, never the black episode-load screen.
@@ -529,6 +582,28 @@ extension PlaybackCoordinator {
                 publishNowPlaying()
             } catch {
                 guard activation == token, !(error is CancellationError) else { return }
+                // Resolving itself dropped the connection (1.0.50) — e.g.
+                // the refresh retry's play() hit -1005: same independent
+                // per-position auto-retry budget, no error card until it is
+                // spent. (When this activation WAS the last retry, the
+                // bucket is already at the cap and this falls through.)
+                if ConnectionLostRecoveryPolicy.isConnectionLost(error) {
+                    // The opening point is the resume point; the engine
+                    // clock may still read the pre-seek position.
+                    let resumePos = startPosition > 0.05 ? startPosition : failureResumePosition(i)
+                    let bucket = AddressRefreshPolicy.positionBucket(resumePos)
+                    let retries = attempts[i]?.connectionLostRetries[bucket] ?? 0
+                    let action = ConnectionLostRecoveryPolicy.action(retriesAtPosition: retries)
+                    if action != .fallThrough {
+                        attempts[i, default: Attempts()].connectionLostRetries[bucket] = retries + 1
+                        attempts[i]?.engines = []
+                        scheduleConnectionLostRetry(i, src: openedSource ?? prepared[i], action: action,
+                                                    delay: ConnectionLostRecoveryPolicy.delay(retriesAtPosition: retries),
+                                                    bucket: bucket, attempt: retries + 1,
+                                                    resumePosition: resumePos)
+                        return
+                    }
+                }
                 // Resolving failed (dead line, parser down): the same episode on another line may be fine.
                 // But a plugin script timeout/memory blow-up will repeat identically on the
                 // other line and burn the auto-disable watchdog quota, so do not auto-retry.
@@ -654,10 +729,10 @@ extension PlaybackCoordinator {
     /// 401/403/404 proved the baked-in token dead, or playback stalled on it — age no
     /// longer matters, but the same position may refresh at most twice so a genuinely
     /// dead source still falls through to stream/line switching.
-    func refreshAddress(_ i: Int, force: Bool = false) -> Bool {
+    func refreshAddress(_ i: Int, force: Bool = false, resumePosition: Double? = nil) -> Bool {
         guard sourceResolver == nil, replay == nil else { return false }
         if !force { guard series.source.isDynamic else { return false } }
-        let pos = failureResumePosition(i)
+        let pos = resumePosition ?? failureResumePosition(i)
         let bucket = AddressRefreshPolicy.positionBucket(pos)
         let refreshes = attempts[i]?.addressRefreshes[bucket] ?? 0
         let at = resolvedAt[i]
@@ -705,8 +780,10 @@ extension PlaybackCoordinator {
     func reopenAfterEarlyEnd(_ i: Int, _ core: PlayerEngine) -> Bool {
         let at = core.currentTime, end = core.duration
         // No same-position dedupe: a reopen that stalls and ends at the same place again must
-        // keep reopening (bounded by maxFailures, then it stops on this episode with an error)
-        // instead of falling through to the next episode.
+        // keep reopening instead of falling through to the next episode.
+        // Bounded by the connection-lost per-position budget (1.0.50), then
+        // the generic ladder/card — an early end is a died connection, so
+        // it must not spend the generic maxFailures budget either.
         guard !isLive, Self.endsEarly(at: at, of: end) else { return false }
         // A seek that has not landed yet leaves the engine clock at the OLD
         // position; reopening there would undo the seek. Prefer the target.
@@ -715,12 +792,18 @@ extension PlaybackCoordinator {
         if current == i, openedIndex == i {
             if heldFrame?.index != i { freezeFrame(for: i) } else { recoveringIndex = i }
         }
-        attempts[i, default: Attempts()].failures += 1
-        if attempts[i, default: Attempts()].failures > Self.maxFailures {
-            fail(i, error: URLError(.networkConnectionLost), stalled: false)
+        if let src = openedSource ?? prepared[i] {
+            if resumeAt > 0.05 { carryPosition = (i, resumeAt) }
+            playbackFailed(i, src: src, container: openedContainer,
+                           engine: core.kind, error: URLError(.networkConnectionLost))
         } else {
-            carryPosition = (i, resumeAt)
-            activate(i)
+            attempts[i, default: Attempts()].failures += 1
+            if attempts[i, default: Attempts()].failures > Self.maxFailures {
+                fail(i, error: URLError(.networkConnectionLost), stalled: false)
+            } else {
+                carryPosition = (i, resumeAt)
+                activate(i)
+            }
         }
         return true
     }
@@ -950,10 +1033,66 @@ extension PlaybackCoordinator {
     /// still read 0 (the reopen seek has not landed), so fall back to the frozen
     /// early-end position / reopen start instead of restarting from the beginning.
     func failureResumePosition(_ i: Int) -> Double {
+        // An explicit carry (early-end/seamless-advance caller) is the
+        // position that stopped; the engine clock may already belong to
+        // the queued next episode.
+        if let c = carryPosition, c.index == i, c.seconds > 0.05 { return c.seconds }
         let pos = max(0, seekHold?.target ?? engine.currentTime)
         if pos > 0.05 { return pos }
         if let e = earlyEnd, e.index == i, e.at > 0.05 { return e.at }
         return startPosition
+    }
+
+    /// Schedules one connection-lost auto-retry after its backoff (1.0.50).
+    /// Position and playback intent are preserved: the frozen frame +
+    /// buffering stay up (recoveringIndex, no poster), `wantsPlayback` is
+    /// untouched, and activate()/refreshAddress() carry the resume point
+    /// captured at the failure (a seek during the backoff still wins; the
+    /// engine clock alone cannot be trusted here — before a reopen lands
+    /// it still reads the pre-seek position).
+    /// The proxy heal runs off the main actor — ensureListening() can
+    /// block ~1 s probing a dead listener.
+    func scheduleConnectionLostRetry(_ i: Int, src: Source?,
+                                     action: ConnectionLostRecoveryPolicy.Action,
+                                     delay: Double, bucket: Int, attempt: Int,
+                                     resumePosition: Double) {
+        connectionLostRetryTask?.cancel()
+        connectionLostRetryIndex = i
+        let token = activation
+        stvDiag("connection-lost retry bucket=\(bucket) attempt=\(attempt)/\(ConnectionLostRecoveryPolicy.maxRetriesPerPosition) action=\(action) delay=\(delay)s")
+        connectionLostRetryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, !Task.isCancelled, self.activation == token,
+                  self.current == i, self.connectionLostRetryIndex == i else { return }
+            if src.map(Self.isLoopback) == true || self.prefetchTokens[i] != nil {
+                await Task.detached(priority: .userInitiated) {
+                    _ = LocalHLSProxy.shared.ensureListening()
+                }.value
+                guard !Task.isCancelled, self.activation == token,
+                      self.current == i, self.connectionLostRetryIndex == i else { return }
+            }
+            self.connectionLostRetryTask = nil
+            self.connectionLostRetryIndex = nil
+            let pos = self.seekHold?.target ?? resumePosition
+            if action == .refreshAddress, self.refreshAddress(i, force: true, resumePosition: pos) { return }
+            // Heal + same-token/same-address reopen (also the fallback when
+            // an address refresh is unavailable or its budget is spent):
+            // prepared source, proxy route, segment cache and partials
+            // survive; only a truly stale route (dead port/token) is
+            // rebuilt from the same chosen stream.
+            if case .direct(let u)? = src, !LocalHLSProxy.shared.isLiveProxyURL(u) {
+                if let tok = self.prefetchTokens.removeValue(forKey: i) {
+                    // Keep the segment cache for adoption by the rebuilt
+                    // route (1.0.48 orphan mechanism), as dropAddress does.
+                    self.orphanCacheTokens[i] = tok
+                    LocalHLSProxy.shared.release(tok, keepCache: true)
+                }
+                self.prepared[i] = nil
+            }
+            self.attempts[i]?.engines = []
+            if !self.isLive, pos > 0.05 { self.carryPosition = (i, pos) }
+            self.activate(i)
+        }
     }
 
     func playbackFailed(_ i: Int, src: Source, container: MediaContainer, engine kind: PlayerEngineKind, error: Error?, stalled: Bool = false) {
@@ -969,48 +1108,56 @@ extension PlaybackCoordinator {
         waitingForMedia = false
         watchdog?.cancel()
         seekWatchdog?.cancel()
+        let loopback = Self.isLoopback(src)
+        // Connection lost (1.0.50): -1004/-1005 (loopback proxy socket or
+        // upstream CDN — the old branch only handled direct+token loopback
+        // and let everything else fall into the generic ladder), the MPV
+        // equivalent, or a torn-down local route. These retry on their own
+        // per-position budget and never spend `failures`: previously every
+        // recovered seek still counted toward maxFailures, refunded only
+        // by 60 s of steady playback, so a few fast-forwards popped the
+        // 「片源服务器连接失败 (-1005)」 card on a source that was fine.
+        let staleLocalHLS: Bool = {
+            if case .direct(let u) = src { return !LocalHLSProxy.shared.isLiveProxyURL(u) }
+            return false
+        }()
+        let connectionLost = ConnectionLostRecoveryPolicy.isConnectionLost(error) || staleLocalHLS
+        // Duplicate failure for the incident already backing off (item
+        // status + load throw, ended + failed): the scheduled retry owns
+        // it; do not spend another retry or touch the budgets.
+        if connectionLost, connectionLostRetryTask != nil, connectionLostRetryIndex == i { return }
         var a = attempts[i] ?? Attempts()
         a.engines.insert(kind)
-        a.failures += 1
+        if !connectionLost { a.failures += 1 }
         attempts[i] = a
         #if DEBUG
-        NSLog("%@", "[STV] playback failed engine=\(kind.short) stalled=\(stalled) \(error?.localizedDescription ?? "-")")
+        NSLog("%@", "[STV] playback failed engine=\(kind.short) stalled=\(stalled) connectionLost=\(connectionLost) \(error?.localizedDescription ?? "-")")
         #endif
-        guard a.failures <= Self.maxFailures else { return fail(i, error: error, stalled: stalled) }
-        let loopback = Self.isLoopback(src)
-        // Loopback `-1004` / `-1005` or a torn-down local listener means our local proxy lost its socket (e.g. after
-        // backgrounding), NOT that the upstream CDN is dead. Heal the listener and rebuild the proxy route first.
-        if loopback {
-            let ns = error as NSError?
-            let under = ns?.userInfo[NSUnderlyingErrorKey] as? NSError
-            let code = (ns?.domain == NSURLErrorDomain ? ns?.code : under?.code) ?? 0
-            let connError = code == NSURLErrorCannotConnectToHost || code == NSURLErrorNetworkConnectionLost
-            let staleLocalHLS: Bool = {
-                if case .direct(let u) = src { return !LocalHLSProxy.shared.isLiveProxyURL(u) }
-                return false
-            }()
-            if connError || staleLocalHLS {
-                if case .direct(let u) = src, LocalHLSProxy.token(of: u.absoluteString) != nil {
-                    _ = LocalHLSProxy.shared.ensureListening()
-                    // Heal + same-token reopen first (1.0.45): only a truly
-                    // stale route (dead port/token) is rebuilt, deleting cache.
-                    if !staleLocalHLS, LocalHLSProxy.shared.isLiveProxyURL(u) {
-                        attempts[i]?.engines = []
-                        let pos = failureResumePosition(i)
-                        if !isLive, pos > 0.05 { carryPosition = (i, pos) }
-                        activate(i)
-                        return
-                    }
-                    if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
-                    prepared[i] = nil
-                    attempts[i]?.engines = []
-                    let pos = failureResumePosition(i)
-                    if !isLive, pos > 0.05 { carryPosition = (i, pos) }
-                    activate(i)
-                    return
-                }
+        if connectionLost {
+            let resumePos = failureResumePosition(i)
+            let bucket = AddressRefreshPolicy.positionBucket(resumePos)
+            let retries = a.connectionLostRetries[bucket] ?? 0
+            let action = ConnectionLostRecoveryPolicy.action(retriesAtPosition: retries)
+            if action != .fallThrough {
+                attempts[i, default: Attempts()].connectionLostRetries[bucket] = retries + 1
+                // Same core may reopen: this was a dropped connection,
+                // not a core that cannot play the source.
+                attempts[i]?.engines = []
+                scheduleConnectionLostRetry(i, src: src, action: action,
+                                            delay: ConnectionLostRecoveryPolicy.delay(retriesAtPosition: retries),
+                                            bucket: bucket, attempt: retries + 1,
+                                            resumePosition: resumePos)
+                return
             }
+            // All auto-retries at this spot failed: fall through to the
+            // generic ladder below (other core → refresh → bypass →
+            // stream/line → card). `engines` keeps this core marked, and
+            // the ladder's own budgets bound it, so it cannot loop here.
+            stvDiag("connection-lost retries exhausted bucket=\(bucket), generic ladder")
         }
+        // Generic budget gate, after connection-lost recovery above: its
+        // independent budget is not blocked by a spent generic one.
+        guard a.failures <= Self.maxFailures else { return fail(i, error: error, stalled: stalled) }
         let preferred = PlayerEngineSettings.preferred
         let locked = PlayerEngineSettings.isLocked(preferred)
         // Dead baked-in token: the proxy recorded an upstream segment 401/403/404, or

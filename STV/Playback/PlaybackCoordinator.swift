@@ -297,6 +297,13 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         /// first reopens on the same proxy token/cache; only auth failure
         /// or zero target bytes may refresh the address (deleting cache).
         var sameTokenReopens: [Int: Int] = [:]
+        /// Connection-lost (-1004/-1005 and the MPV equivalent) retries per
+        /// position bucket (1.0.50). Independent of `failures`: a seek whose
+        /// connection drops and recovers must not spend the generic
+        /// maxFailures budget, which only steady 60 s playback refunded —
+        /// a few fast-forwards exhausted it and popped the retry card.
+        /// Cleared once playback demonstrably progresses again (Controls tick).
+        var connectionLostRetries: [Int: Int] = [:]
     }
     static let maxFailures = 6
     var attempts: [Int: Attempts] = [:]
@@ -308,6 +315,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var watchdog: Task<Void, Never>?
     /// Seek watchdog: re-armed on every seek, renews while bytes keep arriving.
     var seekWatchdog: Task<Void, Never>?
+    /// Pending connection-lost auto-retry (1.0.50 backoff). Single owner:
+    /// any activate() (manual select/retry/quality, another failover) or
+    /// teardown cancels it, and a duplicate failure for the same incident
+    /// while it is pending does not spend another retry.
+    var connectionLostRetryTask: Task<Void, Never>?
+    var connectionLostRetryIndex: Int?
     /// True once the current item has actually rendered a frame or begun advancing playback
     /// (not merely loaded playlist metadata / duration).
     @Published var hasFirstFrame = false
@@ -579,6 +592,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         watchdog = nil
         seekWatchdog?.cancel()
         seekWatchdog = nil
+        connectionLostRetryTask?.cancel()
+        connectionLostRetryTask = nil
+        connectionLostRetryIndex = nil
         sleepTimerTask?.cancel()
         sleepTimerTask = nil
         mediaPrefetchTask?.cancel()

@@ -469,6 +469,17 @@ extension PlaybackCoordinator {
         }
         // a minute without trouble earns a fresh failure budget
         if hasFirstFrame, !stopped, !waiting { steady += 0.25 }
+        // Connection-lost budget refund (1.0.50): once a recovery is
+        // actually playing and progressing — clock 2 s past the reopen
+        // point, or 3 s steady — its per-position retries clear, so the
+        // next seek's dropped connection starts fresh instead of
+        // accumulating toward the retry card. A recovery that dies again
+        // before progressing keeps spending the same spot's budget.
+        if hasFirstFrame, !stopped, !waiting, let i = readyIndex,
+           !(attempts[i]?.connectionLostRetries.isEmpty ?? true),
+           steady >= 3 || (seekHold == nil && t >= startPosition + 2) {
+            attempts[i]?.connectionLostRetries = [:]
+        }
         if steady >= 60, let i = readyIndex, attempts[i] != nil { attempts[i] = nil }
         let sub = engine.subtitleText ?? externalSubtitles.text(at: shown)
         if sub != telemetry.subtitle { telemetry.subtitle = sub }

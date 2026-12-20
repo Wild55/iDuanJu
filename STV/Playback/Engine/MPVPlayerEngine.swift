@@ -170,6 +170,22 @@ final class MPVMetalView: UIView {
             case .engine(let m): return m
             }
         }
+
+        /// MPV's equivalent of AVPlayer -1004/-1005 (1.0.50): a connection
+        /// that dies mid-open/mid-play surfaces as END_FILE error -13
+        /// (MPV_ERROR_LOADING_FAILED), and a truncated/RST body as -17
+        /// (MPV_ERROR_UNKNOWN_FORMAT, cf. LocalHLSProxy graceful-FIN note).
+        /// `handleEndFile` appends the mpv code as a trailing "(code)".
+        /// A connection that dies cleanly is END_FILE EOF instead, which
+        /// the coordinator already routes as an early end. Other engine
+        /// messages (init/command failures) never match.
+        static func isConnectionLostEquivalent(_ error: Error?) -> Bool {
+            guard let failure = error as? Failure, case .engine(let message) = failure,
+                  message.hasSuffix(")"), let open = message.lastIndex(of: "("),
+                  let code = Int32(String(message[message.index(after: open)..<message.index(before: message.endIndex)]))
+            else { return false }
+            return code == -13 || code == -17
+        }
     }
 
     init() throws {

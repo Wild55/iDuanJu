@@ -557,6 +557,37 @@ final class PrefetchTests: XCTestCase {
                        .fallThrough)
     }
 
+    /// Connection-lost recovery (1.0.50): -1004/-1005 (incl. underlying)
+    /// and the MPV equivalent retry heal/same-token twice, then refresh,
+    /// with backoff; a fourth failure at the same spot falls through.
+    func testConnectionLostRecoveryPolicy() {
+        XCTAssertTrue(ConnectionLostRecoveryPolicy.isConnectionLost(URLError(.networkConnectionLost)))
+        XCTAssertTrue(ConnectionLostRecoveryPolicy.isConnectionLost(URLError(.cannotConnectToHost)))
+        let wrapped = NSError(domain: AVFoundationErrorDomain, code: -11800,
+                              userInfo: [NSUnderlyingErrorKey: URLError(.networkConnectionLost)])
+        XCTAssertTrue(ConnectionLostRecoveryPolicy.isConnectionLost(wrapped),
+                      "underlying -1005 must be recognised")
+        XCTAssertFalse(ConnectionLostRecoveryPolicy.isConnectionLost(URLError(.timedOut)))
+        XCTAssertFalse(ConnectionLostRecoveryPolicy.isConnectionLost(URLError(.fileDoesNotExist)))
+        XCTAssertFalse(ConnectionLostRecoveryPolicy.isConnectionLost(nil))
+        // MPV equivalent: END_FILE -13 loading failed / -17 unknown format.
+        XCTAssertTrue(ConnectionLostRecoveryPolicy.isConnectionLost(
+            MPVPlayerEngine.Failure.engine("MPV 播放中断：loading failed (-13)")))
+        XCTAssertTrue(ConnectionLostRecoveryPolicy.isConnectionLost(
+            MPVPlayerEngine.Failure.engine("MPV 播放错误：unknown format (-17)")))
+        XCTAssertFalse(ConnectionLostRecoveryPolicy.isConnectionLost(
+            MPVPlayerEngine.Failure.engine("MPV 加载命令失败 (-12)")))
+        XCTAssertFalse(ConnectionLostRecoveryPolicy.isConnectionLost(MPVPlayerEngine.Failure.timeout))
+        XCTAssertEqual(ConnectionLostRecoveryPolicy.action(retriesAtPosition: 0), .healAndSameTokenReopen)
+        XCTAssertEqual(ConnectionLostRecoveryPolicy.action(retriesAtPosition: 1), .healAndSameTokenReopen)
+        XCTAssertEqual(ConnectionLostRecoveryPolicy.action(retriesAtPosition: 2), .refreshAddress)
+        XCTAssertEqual(ConnectionLostRecoveryPolicy.action(retriesAtPosition: 3), .fallThrough)
+        XCTAssertEqual(ConnectionLostRecoveryPolicy.maxRetriesPerPosition, 3)
+        XCTAssertEqual(ConnectionLostRecoveryPolicy.delay(retriesAtPosition: 0), 0.5)
+        XCTAssertEqual(ConnectionLostRecoveryPolicy.delay(retriesAtPosition: 1), 1.5)
+        XCTAssertEqual(ConnectionLostRecoveryPolicy.delay(retriesAtPosition: 2), 3.0)
+    }
+
     /// Partial retention + tail registration (1.0.45): progress sample sees
     /// partial bytes, completed assembly lands in cache/sizes, and the
     /// trickle budget survives gate release across relays.
