@@ -66,7 +66,12 @@ import UIKit
     private weak var videoOutputItem: AVPlayerItem?
     private(set) var latestFrozenFrame: UIImage?
     private var lastFrozenCaptureAt = Date.distantPast
+    private var frozenCaptureInFlight = false
     private let frozenCIContext = CIContext(options: [.useSoftwareRenderer: false])
+    /// Frame processing (CI render + downsample + black check) runs here,
+    /// never on the main thread: at ~1 fps it hitched rotation/back
+    /// animations (1.0.51 rotation-lag fix).
+    private let frozenQueue = DispatchQueue(label: "stv.frozen.avplayer", qos: .utility)
 
     init() {
         view.backgroundColor = .black
@@ -414,12 +419,27 @@ import UIKit
             ?? output.copyPixelBuffer(forItemTime: item.currentTime(), itemTimeForDisplay: nil)
         guard let buffer else { return latestFrozenFrame }
         lastFrozenCaptureAt = Date()
-        let ci = CIImage(cvPixelBuffer: buffer)
-        guard let cg = frozenCIContext.createCGImage(ci, from: ci.extent) else { return latestFrozenFrame }
-        let image = FrozenFrameImage.downsampled(UIImage(cgImage: cg))
-        guard !FrozenFrameImage.isNearBlack(image) else { return latestFrozenFrame }
-        latestFrozenFrame = image
-        return image
+        // Process off-main and publish back; callers get the cache (≤1 s
+        // old) and the coordinator tick retries freeze until it lands.
+        // Synchronous CI render + downsample of a 1080p frame on the main
+        // thread every second stuttered rotation and back transitions.
+        guard !frozenCaptureInFlight else { return latestFrozenFrame }
+        frozenCaptureInFlight = true
+        let context = frozenCIContext
+        frozenQueue.async { [weak self] in
+            let ci = CIImage(cvPixelBuffer: buffer)
+            var image: UIImage?
+            if let cg = context.createCGImage(ci, from: ci.extent) {
+                let down = FrozenFrameImage.downsampled(UIImage(cgImage: cg))
+                if !FrozenFrameImage.isNearBlack(down) { image = down }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.frozenCaptureInFlight = false
+                if let image { self.latestFrozenFrame = image }
+            }
+        }
+        return latestFrozenFrame
     }
 
     func clearFrozenFrameCache() { latestFrozenFrame = nil }

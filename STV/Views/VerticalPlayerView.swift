@@ -389,21 +389,29 @@ struct PlayerScreen: View {
             UIApplication.shared.isIdleTimerDisabled = awake
         }
         .compatOnChange(of: landscape || !controlsVisible || panel == .danmaku) { hideBar in
+            // Not animated: this fires on every rotation, and a second
+            // status-bar animation competing with the rotation transition
+            // dropped frames (1.0.51 fix).
             StatusBarGate.shared.update(
                 owner: statusBarOwner,
                 hidden: hideBar,
                 style: .lightContent,
                 homeIndicatorAutoHidden: true,
-                animated: true
+                animated: false
             )
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             MusicPlayerEngine.shared.leaveImmersive("video")
-            StatusBarGate.shared.release(owner: statusBarOwner, animated: true)
-            co.teardown()
+            StatusBarGate.shared.release(owner: statusBarOwner, animated: false)
             adjuster.restoreBrightness()
             OrientationGate.lockPortrait()
+            // Deferred (see exitPlayer): synchronous teardown here ran
+            // inside the pop/rotation transition and stuttered it.
+            let coordinator = co
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                coordinator.teardown()
+            }
         }
         .compatOnChange(of: co.notice) { text in
             guard let text else { return }
@@ -831,11 +839,21 @@ struct PlayerScreen: View {
 
     private func exitPlayer() {
         UIApplication.shared.isIdleTimerDisabled = false
-        StatusBarGate.shared.release(owner: statusBarOwner, animated: true)
-        co.teardown()
+        StatusBarGate.shared.release(owner: statusBarOwner, animated: false)
         adjuster.restoreBrightness()
-        OrientationGate.lockPortrait()
+        // Dismiss first, tear down after the pop/rotation transition:
+        // teardown synchronously saves progress, flushes the library,
+        // stops both engines (MPV shutdown can block on its video queue)
+        // and releases every prefetch token — running it before dismiss
+        // froze the back tap, worst from landscape (1.0.51 fix).
+        // onDisappear schedules the same deferred teardown; the
+        // coordinator's own guard makes the second call a no-op.
         dismiss()
+        OrientationGate.lockPortrait()
+        let coordinator = co
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            coordinator.teardown()
+        }
     }
 
     private func portraitControls(_ full: CGSize, ins: EdgeInsets, chrome: Bool, interactive: Bool) -> some View {

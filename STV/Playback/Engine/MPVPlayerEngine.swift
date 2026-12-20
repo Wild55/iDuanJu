@@ -927,22 +927,27 @@ final class MPVMetalView: UIView {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("stv-frozen-\(UUID().uuidString).jpg")
         commandAsync(["screenshot-to-file", url.path, "video"])
-        Task { @MainActor [weak self] in
-            defer { self?.frozenCaptureInFlight = false }
+        // Decode + downsample off-main: doing it in this MainActor task
+        // every second hitched rotation/back animations (1.0.51 fix).
+        let engine = self
+        Task.detached(priority: .utility) {
+            var image: UIImage?
             // Poll briefly for the file; screenshot is async in libmpv.
             for _ in 0..<10 {
                 try? await Task.sleep(for: .milliseconds(100))
-                guard let self, !self.shuttingDown else { break }
                 if let data = try? Data(contentsOf: url), data.count > 1024,
                    let raw = UIImage(data: data) {
-                    let image = FrozenFrameImage.downsampled(raw)
-                    if !FrozenFrameImage.isNearBlack(image) {
-                        self.latestFrozenFrame = image
-                    }
+                    let down = FrozenFrameImage.downsampled(raw)
+                    if !FrozenFrameImage.isNearBlack(down) { image = down }
                     break
                 }
             }
             try? FileManager.default.removeItem(at: url)
+            let captured = image
+            await MainActor.run {
+                engine.frozenCaptureInFlight = false
+                if !engine.shuttingDown, let captured { engine.latestFrozenFrame = captured }
+            }
         }
         return latestFrozenFrame
     }
@@ -1030,7 +1035,11 @@ final class MPVMetalView: UIView {
         pendingVideoRefit = false
         refitTask?.cancel()
         refitTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            // Wait out the rotation animation (~0.3–0.5 s) before toggling
+            // vid: rebuilding the VO at 200 ms landed mid-animation and
+            // stuttered the landscape/portrait switch. contentsGravity
+            // keeps the picture centred meanwhile (1.0.51 fix).
+            try? await Task.sleep(nanoseconds: 650_000_000)
             guard !Task.isCancelled, let self, !self.shuttingDown, !self.suspendedForBackground else { return }
             guard self.mounted else {
                 self.pendingVideoRefit = true
