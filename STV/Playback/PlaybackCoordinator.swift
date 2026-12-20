@@ -339,6 +339,15 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// Consecutive seconds where audio/clock kept advancing while the inline video surface reported unhealthy (black screen).
     var blackScreenSeconds = 0.0
     var surfaceRecoveryAttempted = false
+    /// Frozen-picture watchdog (1.0.52c): armed on foreground return.
+    /// Clock/subtitles advancing while the decoded-frame sample does not
+    /// change means the surface/VO died in background — health checks
+    /// only see isReadyForDisplay/vid level, never frame progress.
+    var surfaceWatchUntil = 0.0
+    var frozenSampleHash: Int?
+    var frozenSampleAt = 0.0
+    var frozenClockAtSample = 0.0
+    var frozenRecoveries = 0
     /// Where a file stopped long before its end.
     var earlyEnd: (index: Int, at: Double)?
     var nextPrepared = false

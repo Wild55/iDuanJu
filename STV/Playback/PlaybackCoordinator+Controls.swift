@@ -303,6 +303,25 @@ extension PlaybackCoordinator {
         if next != telemetry.prebuffer { telemetry.prebuffer = next }
     }
 
+    /// Cheap 16x16 luminance hash of a decoded frame sample, for the
+    /// frozen-picture watchdog. Static scenes hash equal too, which is
+    /// why the watchdog only runs in the 90 s after a foreground return
+    /// and its first action is a harmless surface rebuild.
+    static func frameSampleHash(_ image: UIImage) -> Int {
+        let side = 16
+        var pixels = [UInt8](repeating: 0, count: side * side)
+        guard let ctx = CGContext(data: &pixels, width: side, height: side,
+                                  bitsPerComponent: 8, bytesPerRow: side,
+                                  space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let cg = image.cgImage else { return 0 }
+        ctx.interpolationQuality = .low
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var hash = 5381
+        for p in pixels { hash = (hash &* 33) &+ Int(p) }
+        return hash
+    }
+
     func tick() {
         guard readyIndex != nil else { return }
         let t = engine.currentTime
@@ -427,7 +446,13 @@ extension PlaybackCoordinator {
                 stablePlayingTicks = 0
                 // User-paused and not waiting: live paused frame shows;
                 // recovering must not keep the frozen overlay up.
-                if !waiting, !wantsPlayback, engine.isPaused { recoveringIndex = nil }
+                if !waiting, !wantsPlayback, engine.isPaused, seekHold == nil {
+                    recoveringIndex = nil
+                    // Paused live frame must show (1.0.52c): clearing only
+                    // recovering left heldFrame latched, so a paused seek
+                    // moved subtitles but not the picture.
+                    if heldFrame?.index == readyIndex { heldFrame = nil }
+                }
             }
         }
         lastTickTime = t
@@ -521,9 +546,50 @@ extension PlaybackCoordinator {
                 }
                 return
             }
-        } else if blackScreenSeconds > 0 || surfaceRecoveryAttempted {
-            blackScreenSeconds = 0
-            surfaceRecoveryAttempted = false
+        } else if blackScreenSeconds > 0 {
+            // Decay, don't reset (1.0.52c): playing/waiting jitter after a
+            // background return reset the count every other tick, so the
+            // 1.5 s recover / 3.5 s reopen thresholds were never reached.
+            blackScreenSeconds = max(0, blackScreenSeconds - 0.125)
+            if blackScreenSeconds == 0 { surfaceRecoveryAttempted = false }
+        }
+        // Frozen-picture watchdog (1.0.52c), armed 90 s after foreground
+        // return: playing, clock advancing, but the decoded-frame sample
+        // unchanged for 3 s = surface/VO died in background (subtitles
+        // keep moving, seeks don't help). First rebuild the surface,
+        // then reopen at the same position. Held frame clears only via
+        // stable-playing ticks above, i.e. after real frames return.
+        if CACurrentMediaTime() < surfaceWatchUntil, hasFirstFrame, wantsPlayback,
+           !waiting, !engine.isPaused, !backgrounded, !pipActive, seekHold == nil,
+           openedContainer != .audio, let i = readyIndex, readyIndex == current,
+           let img = (engine as? FrozenFrameProviding)?.latestFrozenFrame {
+            let now = CACurrentMediaTime()
+            if now - frozenSampleAt >= 1.0 {
+                let hash = Self.frameSampleHash(img)
+                if frozenSampleHash == hash, t > frozenClockAtSample + 2.5 {
+                    frozenRecoveries += 1
+                    frozenSampleHash = nil
+                    frozenSampleAt = now
+                    frozenClockAtSample = t
+                    if frozenRecoveries == 1 {
+                        engine.recoverVideoSurface()
+                    } else if let src = openedSource {
+                        frozenRecoveries = 0
+                        surfaceWatchUntil = now + 90
+                        if !isLive { carryPosition = (i, t) }
+                        freezeFrame(for: i)
+                        playbackFailed(i, src: src, container: openedContainer,
+                                       engine: engine.kind,
+                                       error: AVError(.decoderNotFound), stalled: false)
+                        return
+                    }
+                } else if frozenSampleHash != hash {
+                    frozenSampleHash = hash
+                    frozenSampleAt = now
+                    frozenClockAtSample = t
+                    frozenRecoveries = 0
+                }
+            }
         }
         // a minute without trouble earns a fresh failure budget
         if hasFirstFrame, !stopped, !waiting { steady += 0.25 }

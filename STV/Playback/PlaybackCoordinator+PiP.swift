@@ -213,7 +213,20 @@ extension PlaybackCoordinator {
         }
         blackScreenSeconds = 0
         surfaceRecoveryAttempted = false
-        if !pipActive, !restoringPiP, readyIndex != nil, !engine.isVideoSurfaceHealthy {
+        // Arm the frozen-picture watchdog for 90 s after every return
+        // (1.0.52c) and reset its sample so pre-background frames do not
+        // count as progress.
+        surfaceWatchUntil = CACurrentMediaTime() + 90
+        frozenSampleHash = nil
+        frozenRecoveries = 0
+        // The old health check ran here, before resume, while still
+        // paused — isVideoSurfaceHealthy short-circuits to true when not
+        // playing, so it never fired (1.0.52c). AVPlayer: rebind the
+        // layer unconditionally once per return; it is cheap and does
+        // not disturb audio/position. MPV restores vid in its own
+        // foreground handler; its dead-VO case is caught by the
+        // frame-progress watchdog in tick().
+        if !pipActive, !restoringPiP, readyIndex != nil, engine.kind == .avplayer {
             engine.recoverVideoSurface()
         }
         // Background return (1.0.46, widened 1.0.49): the loopback

@@ -159,8 +159,13 @@ struct PlayerScreen: View {
                     }
                     .offset(x: area.minX, y: area.minY)
                     .allowsHitTesting(false)
-                    if let held = co.heldFrame {
+                    if let held = co.heldFrame, held.index != co.current {
                         // Previous episode's last frame, riding with the swipe until the next one is on screen.
+                        // Same-episode held frames must NOT use this unconditional
+                        // layer (1.0.52c): it latched over the live picture after
+                        // background returns — clock/subtitles moved, picture
+                        // stayed frozen, seeks never refreshed it. Same-episode
+                        // buffering uses the conditional layer below.
                         FeedDrift(feed: feed, index: held.index, page: full.height, active: !feedSettled) {
                             // True frozen frame (decoded picture, 1.0.45):
                             // keep its aspect, black bars like the video.
