@@ -276,8 +276,8 @@ final class LocalHLSProxy: @unchecked Sendable {
             r.timeoutInterval = 8
             return SegmentFeed(session: session, request: r, lan: lan, priority: 1.0)
         }
-        let open = strip ? nil : follow
-        let openUrgent = strip ? nil : followUrgent
+        let open: (@Sendable (PrefetchUnit, [String: String]) -> SegmentFeed)? = strip ? nil : follow
+        let openUrgent: (@Sendable (PrefetchUnit, [String: String]) -> SegmentFeed)? = strip ? nil : followUrgent
         return Prefetcher(token: token, budget: budget, headers: headers, open: open, openUrgent: openUrgent) { unit, headers in
             var r = Self.request(unit.url, headers)
             if let rg = unit.range { r.setValue("bytes=\(rg.lowerBound)-\(rg.upperBound)", forHTTPHeaderField: "Range") }
@@ -804,13 +804,29 @@ final class LocalHLSProxy: @unchecked Sendable {
             req.timeoutInterval = 8
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
             let sliced = req
-            func open() -> SegmentFeed { SegmentFeed(session: isRenditionSeg ? controlSession : session, request: sliced, keep: false, lan: lan, priority: 1.0) }
-            return await relay(c, open(), slice: slice, type: segs[1] == "s.ts" ? "video/mp2t" : "application/octet-stream", own: true, head: isHead,
-                               onRelayEnd: { if noteUrgent { rt.prefetcher?.endUrgentExclusive(for: sliceKey) } },
+            let sliceSession: URLSession = isRenditionSeg ? controlSession : session
+            let openSlice: @Sendable () -> SegmentFeed? = {
+                SegmentFeed(session: sliceSession, request: sliced, keep: false, lan: lan, priority: 1.0)
+            }
+            let sliceType: String = segs[1] == "s.ts" ? "video/mp2t" : "application/octet-stream"
+            let slicePrefetcher = rt.prefetcher
+            var claimSlice: (@Sendable () -> Bool)? = nil
+            var tailSlice: (@Sendable (SegmentFeed?) -> Void)? = nil
+            if let pf = slicePrefetcher {
+                claimSlice = { pf.claimTrickleCancel(for: sliceKey) }
+                tailSlice = { feed in pf.registerTailFeed(key: sliceKey, feed: feed) }
+            }
+            var hedgeSlice: (@Sendable () -> SegmentFeed?)? = nil
+            if !isRenditionSeg { hedgeSlice = openSlice }
+            let endSlice: @Sendable () -> Void = {
+                if noteUrgent { slicePrefetcher?.endUrgentExclusive(for: sliceKey) }
+            }
+            return await relay(c, openSlice(), slice: slice, type: sliceType, own: true, head: isHead,
+                               onRelayEnd: endSlice,
                                headTimeout: RelayPacing.headFirstWindowSeconds, token: segs[0],
-                               claimTrickleCancel: rt.prefetcher.map { pf in { pf.claimTrickleCancel(for: sliceKey) } },
-                               onTailFeed: rt.prefetcher.map { pf in { pf.registerTailFeed(key: sliceKey, feed: $0) } },
-                               hedgeOpen: isRenditionSeg ? nil : { () -> SegmentFeed? in open() }, upstream: url, retry: open)
+                               claimTrickleCancel: claimSlice,
+                               onTailFeed: tailSlice,
+                               hedgeOpen: hedgeSlice, upstream: url, retry: openSlice)
         }
         if segs[1] == "s.ts", !isRenditionSeg, !needsImageNormalize, let pf = rt.prefetcher {
             let unit = pf.resolveUnit(upstream: url)
@@ -829,7 +845,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                                    onPartial: { pf.storePartial(key: unit.key, data: $0, expected: $1) },
                                    onComplete: { pf.storeCompletedSegment(key: unit.key, data: $0, mime: $1) },
                                    initialPartial: partial,
-                                   retry: { nil })
+                                   retry: { () -> SegmentFeed? in nil })
             }
             if !isHead, let feed = pf.follow(unit, urgent: true) {
                 return await relay(c, feed, resume: (url, headers, lan, rt.direct),
@@ -861,8 +877,13 @@ final class LocalHLSProxy: @unchecked Sendable {
             req.timeoutInterval = 8
             let urgentReq = req
             // Rendition segments use the control session, isolated from bulk/urgent video.
-            func open() -> SegmentFeed { SegmentFeed(session: isRenditionSeg ? controlSession : session, request: urgentReq, keep: false, lan: lan, priority: 1.0) }
-            return await relay(c, open(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), headTimeout: RelayPacing.headFirstWindowSeconds, token: segs[0], hedgeOpen: isRenditionSeg ? nil : { () -> SegmentFeed? in open() }, upstream: url, retry: open)
+            let urgentSession: URLSession = isRenditionSeg ? controlSession : session
+            let openUrgent: @Sendable () -> SegmentFeed? = {
+                SegmentFeed(session: urgentSession, request: urgentReq, keep: false, lan: lan, priority: 1.0)
+            }
+            var hedgeUrgent: (@Sendable () -> SegmentFeed?)? = nil
+            if !isRenditionSeg { hedgeUrgent = openUrgent }
+            return await relay(c, openUrgent(), own: true, head: isHead, resume: (url, headers, lan, rt.direct), headTimeout: RelayPacing.headFirstWindowSeconds, token: segs[0], hedgeOpen: hedgeUrgent, upstream: url, retry: openUrgent)
         }
         if segs[1] == "r" {
             if let cached = route(segs[0])?.resources[upstream] {
