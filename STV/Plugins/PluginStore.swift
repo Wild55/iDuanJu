@@ -701,6 +701,95 @@ enum PluginInstaller {
         return try validate(manifest: m, source: Data(js.utf8), origin: origin)
     }
 
+    struct LocalFilePayload {
+        let name: String
+        let result: Result<Data, Error>
+    }
+
+    enum LocalFileBatchOutcome {
+        case backup(Data)
+        case single(PendingInstall)
+        case batch(items: [PendingInstall], failed: [String])
+        case failed([String])
+    }
+
+    /// Prepares one or more locally selected files (`.idjplugin`, `.m3u`, or a single app backup file).
+    /// Multi-selection isolates per-file errors, rejects mixed backup files safely, and deduplicates by plugin ID.
+    static func prepareLocalFiles(_ files: [LocalFilePayload]) -> LocalFileBatchOutcome {
+        guard !files.isEmpty else { return .failed(["未选择任何文件"]) }
+        if files.count == 1 {
+            let f = files[0]
+            switch f.result {
+            case .failure(let err):
+                if (err as? CocoaError)?.code == .fileReadTooLarge {
+                    return .failed(["文件过大（超过 64 MB）"])
+                }
+                return .failed([err.localizedDescription])
+            case .success(let d):
+                if AppBackup.isBackupData(d) { return .backup(d) }
+                do {
+                    if let list = String(data: d, encoding: .utf8), M3UImport.isChannelList(list) {
+                        let baseName = (f.name as NSString).deletingPathExtension
+                        return .single(try prepareM3U(list, url: nil, name: baseName, origin: "文件：" + f.name))
+                    }
+                    return .single(try prepare(bundle: d, origin: "文件：" + f.name))
+                } catch {
+                    return .failed([error.localizedDescription])
+                }
+            }
+        }
+
+        var prepared: [PendingInstall] = []
+        var seenIndexByID: [String: Int] = [:]
+        var failures: [String] = []
+
+        for f in files {
+            let d: Data
+            switch f.result {
+            case .failure(let err):
+                let reason = (err as? CocoaError)?.code == .fileReadTooLarge ? "文件过大（超过 64 MB）" : err.localizedDescription
+                failures.append("\(f.name)：\(reason)")
+                continue
+            case .success(let loaded):
+                d = loaded
+            }
+
+            if AppBackup.isBackupData(d) {
+                failures.append("\(f.name)：备份文件请单独导入")
+                continue
+            }
+
+            do {
+                let p: PendingInstall
+                if let list = String(data: d, encoding: .utf8), M3UImport.isChannelList(list) {
+                    let baseName = (f.name as NSString).deletingPathExtension
+                    p = try prepareM3U(list, url: nil, name: baseName, origin: "文件：" + f.name)
+                } else {
+                    p = try prepare(bundle: d, origin: "文件：" + f.name)
+                }
+
+                if let existingIdx = seenIndexByID[p.manifest.id] {
+                    let prev = prepared[existingIdx]
+                    if PluginManifest.compare(p.manifest.version, prev.manifest.version) > 0 {
+                        prepared[existingIdx] = p
+                        failures.append("\(prev.origin)：同批次存在更新版本 v\(p.manifest.version)，已替换")
+                    } else {
+                        failures.append("\(f.name)：与同批次插件「\(p.manifest.name)」重复，已跳过")
+                    }
+                } else {
+                    seenIndexByID[p.manifest.id] = prepared.count
+                    prepared.append(p)
+                }
+            } catch {
+                failures.append("\(f.name)：\(error.localizedDescription)")
+            }
+        }
+
+        if prepared.isEmpty { return .failed(failures) }
+        if prepared.count == 1 && failures.isEmpty { return .single(prepared[0]) }
+        return .batch(items: prepared, failed: failures)
+    }
+
     @MainActor static func validateOnMain(manifest m: PluginManifest, source: Data, origin: String) throws -> PendingInstall {
         try validate(manifest: m, source: source, origin: origin)
     }

@@ -1372,8 +1372,7 @@ final class PluginAccountManager: ObservableObject {
                     cloudFavs.append((series, Int64(updMs)))
                 }
                 if !cloudFavs.isEmpty {
-                    LibraryStore.shared.mergeCloudFavorites(cloudFavs)
-                    syncedFav = cloudFavs.count
+                    syncedFav = LibraryStore.shared.mergeCloudFavorites(cloudFavs, restoreCleared: force)
                 }
             } catch {
                 if firstErr == nil { firstErr = error.localizedDescription }
@@ -1407,6 +1406,19 @@ final class PluginAccountManager: ObservableObject {
             lastSyncNote[pluginID] = "同步未生效：\(err)"
         } else if force {
             lastSyncNote[pluginID] = "已是最新状态"
+        }
+    }
+
+    /// Pulls cloud history & favorites for all logged-in account plugins (throttled unless `force == true`).
+    func syncAllLoggedIn(force: Bool = false) async {
+        let ids = profiles.keys.sorted()
+        for pid in ids where isLoggedIn(pid) {
+            let supports = PluginRuntime.supportsCapability(pid, "accountFavorites")
+                || PluginRuntime.supportsCapability(pid, "accountHistory")
+                || PluginRuntime.supportsCapability(pid, "account")
+            if supports {
+                await syncAccount(pid, force: force)
+            }
         }
     }
 

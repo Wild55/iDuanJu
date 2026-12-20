@@ -140,6 +140,13 @@ final class TGStore: ObservableObject {
 
     func move(from: IndexSet, to: Int) { channels.move(fromOffsets: from, toOffset: to); saveChannels() }
 
+    func moveToTop(_ id: String) {
+        guard let idx = channels.firstIndex(where: { $0.id == id }), idx > 0 else { return }
+        let c = channels.remove(at: idx)
+        channels.insert(c, at: 0)
+        saveChannels()
+    }
+
     // MARK: Loading
 
     func refresh(_ only: String? = nil) async {

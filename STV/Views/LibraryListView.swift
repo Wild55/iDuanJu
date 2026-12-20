@@ -19,6 +19,7 @@ struct LibraryListView: View {
                 favoritesBody(favorites)
             } else if history.isEmpty {
                 ScrollView { DSEmptyState("还没有观看记录", systemImage: "clock").padding(.top, 60) }
+                    .refreshable { await PluginAccountManager.shared.syncAllLoggedIn(force: true) }
             } else {
                 // Deleting a record (issue #3): ✕ on every row, swipe left, or long-press anywhere on the row;
                 // 清空 in the bar removes all of them after a confirmation. (A List for its native swipe; nothing of its
@@ -28,8 +29,12 @@ struct LibraryListView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
+                .refreshable { await PluginAccountManager.shared.syncAllLoggedIn(force: true) }
                 .animation(DS.motion(DS.select, reduce: reduceMotion), value: history.map(\.id))
             }
+        }
+        .task {
+            await PluginAccountManager.shared.syncAllLoggedIn(force: false)
         }
         .dsNavigation(kind == .favorites ? "我的收藏" : "观看历史") {
             if kind == .favorites, !favorites.isEmpty {
@@ -60,8 +65,9 @@ struct LibraryListView: View {
     private func favoritesBody(_ favorites: [HGSeries]) -> some View {
         if favorites.isEmpty {
             ScrollView {
-                DSEmptyState("还没有收藏", systemImage: "heart", message: "在详情页或播放页点 ♥，就会出现在这里。").padding(.top, 60)
+                DSEmptyState("还没有收藏", systemImage: "heart", message: "在详情页或播放页点 ♥，就会出现在这里；已登录云端账号可下拉同步。").padding(.top, 60)
             }
+            .refreshable { await PluginAccountManager.shared.syncAllLoggedIn(force: true) }
         } else {
             let landscape = favorites.first?.isLandscapeCover ?? false
             let cols = landscape ? layout.wideGridItems(spacing: 10) : layout.posterGridItems(spacing: 10)
@@ -104,6 +110,7 @@ struct LibraryListView: View {
                     .padding(.vertical, 8)
                     .padding(.bottom, managingFavorites ? 84 : 16)
                 }
+                .refreshable { await PluginAccountManager.shared.syncAllLoggedIn(force: true) }
 
                 if managingFavorites {
                     favoritesManageBar(favorites)

@@ -1559,4 +1559,133 @@ final class PluginTests: XCTestCase {
         XCTAssertEqual(s720.subtitles[0].language, "zh")
         XCTAssertEqual(s720.subtitles[0].format, "vtt")
     }
+
+    func testPrepareLocalFilesBatchMixedAndDedup() throws {
+        func makeBundle(id: String, name: String, version: String) throws -> Data {
+            let manifest: [String: Any] = [
+                "schema": 1, "id": id, "name": name, "version": version,
+                "author": ["name": "t"], "type": "video", "adult": false, "minAppVersion": "1.5",
+                "entry": "main.js",
+                "permissions": ["http": ["example.com"]],
+                "capabilities": ["home", "detail", "play"],
+            ]
+            let src = "export default { async home(){ return { items: [] }; }, async detail(){ return {}; }, async play(){ return { streams: [] }; } };"
+            return try JSONSerialization.data(withJSONObject: ["manifest": manifest, "files": ["main.js": src]])
+        }
+
+        let b1Old = try makeBundle(id: "com.test.batch.a", name: "插件A", version: "1.0.0")
+        let b1New = try makeBundle(id: "com.test.batch.a", name: "插件A", version: "1.2.0")
+        let b2 = try makeBundle(id: "com.test.batch.b", name: "插件B", version: "1.0.0")
+        let m3u = Data("#EXTM3U\n#EXTINF:-1,CCTV-1\nhttps://example.com/live/cctv1.m3u8\n".utf8)
+        let backup = Data("{\"magic\":\"\(AppBackup.magicString)\",\"schema\":1,\"exportedAt\":\"2026-12-20T00:00:00Z\"}".utf8)
+        let broken = Data("not-json".utf8)
+
+        // Single backup stays .backup
+        let singleBackup = PluginInstaller.prepareLocalFiles([.init(name: "backup.json", result: .success(backup))])
+        if case .backup(let data) = singleBackup {
+            XCTAssertEqual(data, backup)
+        } else {
+            XCTFail("Expected .backup for single backup file")
+        }
+
+        // Single plugin stays .single
+        let singlePlugin = PluginInstaller.prepareLocalFiles([.init(name: "a.idjplugin", result: .success(b1Old))])
+        if case .single(let p) = singlePlugin {
+            XCTAssertEqual(p.manifest.id, "com.test.batch.a")
+        } else {
+            XCTFail("Expected .single for single plugin file")
+        }
+
+        // Multi-file batch: mixes plugins, M3U, duplicate upgrade, backup rejection, invalid JSON, and oversized error
+        let batchOutcome = PluginInstaller.prepareLocalFiles([
+            .init(name: "a_old.idjplugin", result: .success(b1Old)),
+            .init(name: "b.idjplugin", result: .success(b2)),
+            .init(name: "a_new.idjplugin", result: .success(b1New)),
+            .init(name: "tv.m3u", result: .success(m3u)),
+            .init(name: "backup.json", result: .success(backup)),
+            .init(name: "bad.idjplugin", result: .success(broken)),
+            .init(name: "huge.idjplugin", result: .failure(CocoaError(.fileReadTooLarge))),
+        ])
+        if case .batch(let items, let failed) = batchOutcome {
+            XCTAssertEqual(items.count, 3, "should prepare A(upgraded), B, and M3U")
+            XCTAssertEqual(items[0].manifest.id, "com.test.batch.a")
+            XCTAssertEqual(items[0].manifest.version, "1.2.0")
+            XCTAssertEqual(items[1].manifest.id, "com.test.batch.b")
+            XCTAssertEqual(items[2].manifest.name, "tv")
+            XCTAssertEqual(failed.count, 4, "should report replaced duplicate, skipped backup, invalid bundle, and oversized file")
+            XCTAssertTrue(failed.contains { $0.contains("备份文件请单独导入") })
+            XCTAssertTrue(failed.contains { $0.contains("文件过大") })
+            XCTAssertTrue(failed.contains { $0.contains("已替换") })
+        } else {
+            XCTFail("Expected .batch outcome for multi-file selection")
+        }
+    }
+
+    func testMergeFavoritesRestoreClearedOnManualSync() {
+        let localAlive = HGSeries(source: .plugin("com.iduanju.hongguo"), seriesId: "local1", title: "本地新收藏", cover: "")
+        let cloudCleared = HGSeries(source: .plugin("com.iduanju.hongguo"), seriesId: "cloud1", title: "红果旧收藏1", cover: "")
+        let cloudDeleted = HGSeries(source: .plugin("com.iduanju.hongguo"), seriesId: "cloud2", title: "红果旧收藏2", cover: "")
+
+        let ckLocal = LibraryStore.portableSid(for: localAlive)
+        let ckCloud1 = LibraryStore.portableSid(for: cloudCleared)
+        let ckCloud2 = LibraryStore.portableSid(for: cloudDeleted)
+
+        let clearTs: Int64 = 1_760_000_000_000
+        let localMeta = FavoritesMeta(
+            added: [ckLocal: clearTs + 5000],
+            deleted: [ckCloud2: clearTs + 1000],
+            clearedAt: clearTs
+        )
+        let incomingMeta = FavoritesMeta(
+            added: [ckCloud1: 100, ckCloud2: clearTs - 5000],
+            deleted: [:],
+            clearedAt: 0
+        )
+
+        // Automatic background sync respects clearedAt and per-item tombstones.
+        let (autoList, _) = LibraryStore.mergeFavorites(
+            localItems: [localAlive],
+            localMeta: localMeta,
+            incomingItems: [cloudCleared, cloudDeleted],
+            incomingMeta: incomingMeta,
+            restoreCleared: false
+        )
+        XCTAssertEqual(autoList.map(\.seriesId), ["local1"])
+
+        // Manual sync (`restoreCleared: true`) restores suppressed cloud favorites while keeping newer local favorite on top.
+        let (manualList, manualMeta) = LibraryStore.mergeFavorites(
+            localItems: [localAlive],
+            localMeta: localMeta,
+            incomingItems: [cloudCleared, cloudDeleted],
+            incomingMeta: incomingMeta,
+            restoreCleared: true
+        )
+        XCTAssertEqual(manualList.map(\.seriesId), ["local1", "cloud2", "cloud1"])
+        XCTAssertNil(manualMeta.deleted[ckCloud2], "restored cloud favorite should clear stale tombstone")
+        XCTAssertGreaterThan(manualMeta.added[ckCloud1] ?? 0, clearTs)
+        XCTAssertGreaterThan(manualMeta.added[ckCloud2] ?? 0, clearTs)
+    }
+
+    @MainActor
+    func testTGStoreMoveToTop() {
+        let suite = UserDefaults(suiteName: "TGStoreMoveToTopTests-\(UUID().uuidString)")!
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("tg-move-test-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            suite.removePersistentDomain(forName: suite.description)
+            try? FileManager.default.removeItem(at: tmpDir)
+        }
+        let store = TGStore(defaults: suite, cacheDir: tmpDir)
+        // Clear any presets first
+        for c in store.channels { store.remove(c) }
+        XCTAssertEqual(store.add("gamma_chan"), "gamma_chan")
+        XCTAssertEqual(store.add("beta_chan"), "beta_chan")
+        XCTAssertEqual(store.add("alpha_chan"), "alpha_chan")
+        XCTAssertEqual(store.channels.map(\.username), ["alpha_chan", "beta_chan", "gamma_chan"])
+
+        store.moveToTop("gamma_chan")
+        XCTAssertEqual(store.channels.map(\.username), ["gamma_chan", "alpha_chan", "beta_chan"])
+        // Moving already-first channel is a no-op.
+        store.moveToTop("gamma_chan")
+        XCTAssertEqual(store.channels.map(\.username), ["gamma_chan", "alpha_chan", "beta_chan"])
+    }
 }

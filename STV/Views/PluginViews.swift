@@ -273,8 +273,11 @@ struct PluginsView: View {
                 var installed = 0
                 var failures = b.failed
                 for p in b.items {
-                    do { try store.commit(p); installed += 1 }
-                    catch { failures.append("\(p.manifest.name)：\(error.localizedDescription)") }
+                    do {
+                        try store.commit(p)
+                        updates.removeAll { $0.manifest.id == p.manifest.id }
+                        installed += 1
+                    } catch { failures.append("\(p.manifest.name)：\(error.localizedDescription)") }
                 }
                 message = "已安装 \(installed) 个插件" + (failures.isEmpty ? "" : "；跳过 \(failures.count) 个：\(failures.joined(separator: "；"))")
             }
@@ -382,7 +385,7 @@ struct PluginsView: View {
                     }
                     .accessibilityIdentifier("plugins.add.url")
                     Button { Task { await pickPluginFile() } } label: {
-                        Label("导入文件 (.idjplugin / .m3u / 备份)", systemImage: "doc.badge.plus")
+                        Label("导入文件 (.idjplugin / .m3u / 备份，支持多选)", systemImage: "doc.badge.plus")
                     }
                     .accessibilityIdentifier("plugins.add.file")
                     Button { showPaste = true } label: {
@@ -1060,37 +1063,40 @@ struct PluginsView: View {
     }
 
     private func pickPluginFile() async {
-        let urls = await SystemFilePicker.pick(types: [.json, .data, .plainText, .item])
-        guard let url = urls.first else { return }
+        let urls = await SystemFilePicker.pick(types: [.json, .data, .plainText, .item], multiple: true)
+        guard !urls.isEmpty else { return }
         busy = "prepare"; message = nil
-        do {
-            let loaded = try await Task.detached(priority: .userInitiated) {
-                try SystemFilePicker.readAndClean(url, maxBytes: 64 << 20)
-            }.value
-            let d = loaded.data
-            let file = loaded.name
-            if AppBackup.isBackupData(d) {
+        let outcome = await Task.detached(priority: .userInitiated) { () -> PluginInstaller.LocalFileBatchOutcome in
+            let payloads: [PluginInstaller.LocalFilePayload] = urls.map { url in
+                do {
+                    let loaded = try SystemFilePicker.readAndClean(url, maxBytes: 64 << 20)
+                    return PluginInstaller.LocalFilePayload(name: loaded.name, result: .success(loaded.data))
+                } catch {
+                    return PluginInstaller.LocalFilePayload(name: url.lastPathComponent, result: .failure(error))
+                }
+            }
+            return PluginInstaller.prepareLocalFiles(payloads)
+        }.value
+
+        switch outcome {
+        case .backup(let d):
+            do {
                 let summary = try await AppBackup.restore(from: d)
                 busy = nil
                 message = summary.toastText
-                return
-            }
-            if let list = String(data: d, encoding: .utf8), M3UImport.isChannelList(list) {
-                let baseName = (file as NSString).deletingPathExtension
-                let p = try await Task.detached { try PluginInstaller.prepareM3U(list, url: nil, name: baseName, origin: "文件：" + file) }.value
+            } catch {
                 busy = nil
-                pending = p
-                return
+                message = error.localizedDescription
             }
-            let p = try await Task.detached { try PluginInstaller.prepare(bundle: d, origin: "文件：" + file) }.value
+        case .single(let p):
             busy = nil
             pending = p
-        } catch CocoaError.fileReadTooLarge {
+        case .batch(let items, let failed):
             busy = nil
-            message = "文件过大（超过 64 MB）"
-        } catch {
+            batch = BatchInstall(items: items, failed: failed)
+        case .failed(let failures):
             busy = nil
-            message = error.localizedDescription
+            message = failures.count == 1 ? failures[0] : "全部导入失败：" + failures.joined(separator: "；")
         }
     }
 

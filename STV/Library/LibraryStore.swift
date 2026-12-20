@@ -227,9 +227,10 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    /// Merges cloud favorites (e.g. from a logged-in plugin account) while respecting local LWW deletion tombstones.
-    func mergeCloudFavorites(_ items: [(series: HGSeries, updatedAtMs: Int64)]) {
-        guard !items.isEmpty else { return }
+    /// Merges cloud favorites (e.g. from a logged-in plugin account); manual sync (`restoreCleared: true`) restores cleared/deleted cloud entries.
+    @discardableResult
+    func mergeCloudFavorites(_ items: [(series: HGSeries, updatedAtMs: Int64)], restoreCleared: Bool = false) -> Int {
+        guard !items.isEmpty else { return 0 }
         var addedMap: [String: Int64] = [:]
         var seriesList: [HGSeries] = []
         for (idx, entry) in items.enumerated() {
@@ -238,15 +239,18 @@ final class LibraryStore: ObservableObject {
             if ts > (addedMap[ck] ?? 0) { addedMap[ck] = ts }
             seriesList.append(entry.series)
         }
+        let incomingCanonicals = Set(seriesList.map { Self.portableSid(for: $0) })
         let (merged, mergedMeta) = Self.mergeFavorites(
             localItems: allFavorites,
             localMeta: favoritesMeta,
             incomingItems: seriesList,
-            incomingMeta: FavoritesMeta(added: addedMap, deleted: [:], clearedAt: 0)
+            incomingMeta: FavoritesMeta(added: addedMap, deleted: [:], clearedAt: 0),
+            restoreCleared: restoreCleared
         )
         allFavorites = merged
         favoritesMeta = mergedMeta
         saveFavoritesState()
+        return merged.filter { incomingCanonicals.contains(Self.portableSid(for: $0)) }.count
     }
 
     func removeFavorites(_ ids: Set<String>) {
@@ -643,7 +647,8 @@ final class LibraryStore: ObservableObject {
         localItems: [HGSeries],
         localMeta: FavoritesMeta,
         incomingItems: [HGSeries],
-        incomingMeta: FavoritesMeta
+        incomingMeta: FavoritesMeta,
+        restoreCleared: Bool = false
     ) -> ([HGSeries], FavoritesMeta) {
         let clearedAt = max(localMeta.clearedAt, incomingMeta.clearedAt)
         var added: [String: Int64] = [:]
@@ -665,6 +670,9 @@ final class LibraryStore: ObservableObject {
             if v > (deleted[nk] ?? 0) { deleted[nk] = v }
         }
 
+        let aliveLocalCanonicals = Set(localItems.map { portableSid(for: $0) })
+        let incomingCanonicals = Set(incomingItems.map { portableSid(for: $0) })
+
         var byCanonical: [String: HGSeries] = [:]
         var order: [String] = []
         for s in incomingItems + localItems {
@@ -678,9 +686,12 @@ final class LibraryStore: ObservableObject {
         }
 
         var aliveKeys: [String] = []
+        var suppressedRestores: [(String, Int64)] = []
+        var restoreFloor = clearedAt
         for ck in order {
             let addTs = added[ck] ?? 0
             let delTs = deleted[ck] ?? 0
+            let effectiveDelTs = max(delTs, clearedAt)
             let alive: Bool
             if delTs > 0 {
                 alive = addTs > delTs && addTs > clearedAt
@@ -692,6 +703,27 @@ final class LibraryStore: ObservableObject {
             if alive {
                 aliveKeys.append(ck)
                 if let d = deleted[ck], addTs > d { deleted.removeValue(forKey: ck) }
+            } else if restoreCleared && incomingCanonicals.contains(ck) && !aliveLocalCanonicals.contains(ck) && effectiveDelTs > 0 {
+                suppressedRestores.append((ck, addTs))
+                if effectiveDelTs > restoreFloor { restoreFloor = effectiveDelTs }
+            }
+        }
+        if !suppressedRestores.isEmpty {
+            let ordered = suppressedRestores.sorted { a, b in
+                if a.1 != b.1 { return a.1 > b.1 }
+                return a.0 < b.0
+            }
+            let count = Int64(ordered.count)
+            let maxLifted = restoreFloor + count
+            for ck in aliveLocalCanonicals {
+                if let curTs = added[ck], curTs > clearedAt && curTs <= maxLifted {
+                    added[ck] = curTs + count
+                }
+            }
+            for (idx, pair) in ordered.enumerated() {
+                added[pair.0] = restoreFloor + (count - Int64(idx))
+                deleted.removeValue(forKey: pair.0)
+                aliveKeys.append(pair.0)
             }
         }
         aliveKeys.sort { (added[$0] ?? 0) > (added[$1] ?? 0) }

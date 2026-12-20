@@ -137,62 +137,76 @@ struct TGManageView: View {
 
     var body: some View {
         // A List only for native swipe-to-delete and reordering of the channels; every row draws the app's own surfaces.
+        // In edit mode, collapse setup sections above/below so native edge auto-scroll drags smoothly all the way to top.
         List {
-            plain {
-                DSSection("添加公开频道", footer: "通过 t.me/s/<频道> 网页预览读取，无需登录。关闭了网页预览的频道只能用 TDLib 登录后读取。") {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 10) {
-                            DSTextField("频道用户名 / t.me 链接", text: $addText, icon: "at", id: "tg.add.field")
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            Button { add() } label: { PillButtonLabel(title: "订阅", height: 46) }
-                                .buttonStyle(PressScale()).disabled(addText.isEmpty).opacity(addText.isEmpty ? 0.4 : 1).accessibilityIdentifier("tg.add.button")
+            if !editMode.isEditing {
+                plain {
+                    DSSection("添加公开频道", footer: "通过 t.me/s/<频道> 网页预览读取，无需登录。关闭了网页预览的频道只能用 TDLib 登录后读取。") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 10) {
+                                DSTextField("频道用户名 / t.me 链接", text: $addText, icon: "at", id: "tg.add.field")
+                                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                Button { add() } label: { PillButtonLabel(title: "订阅", height: 46) }
+                                    .buttonStyle(PressScale()).disabled(addText.isEmpty).opacity(addText.isEmpty ? 0.4 : 1).accessibilityIdentifier("tg.add.button")
+                            }
+                            if let message { Text(message).dsFont(13, .medium, relativeTo: .footnote).foregroundStyle(STVTheme.accent) }
                         }
-                        if let message { Text(message).dsFont(13, .medium, relativeTo: .footnote).foregroundStyle(STVTheme.accent) }
+                        .dsRow(vertical: 14)
+                        DSToggleRow("标记为成人频道", isOn: $addAdult)
                     }
-                    .dsRow(vertical: 14)
-                    DSToggleRow("标记为成人频道", isOn: $addAdult)
                 }
             }
-            plain { Text("已订阅（\(store.channels.count)）").dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary).padding(.horizontal, 20).padding(.top, 8) }
+            plain {
+                Text(editMode.isEditing ? "按住右侧手柄可上下拖动排序，或点击置顶（\(store.channels.count)）" : "已订阅（\(store.channels.count)）")
+                    .dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary).padding(.horizontal, 20).padding(.top, 8)
+            }
             let channels = store.channels
             ForEach(channels) { c in
                 let first = c.id == channels.first?.id
                 Group {
-                    if c.isAdult && !gate.showAdultChannels {
+                    if editMode.isEditing {
+                        channelEditRow(c, isFirst: first)
+                    } else if c.isAdult && !gate.showAdultChannels {
                         HStack(spacing: 10) { Image(systemName: "lock"); Text("成人频道（已隐藏）") }.dsFont(15).foregroundStyle(STVTheme.secondary).frame(minHeight: 52)
                     } else {
                         channelRow(c)
                     }
                 }
-                .overlay(alignment: .top) { if !first { Hairline() } }
+                .overlay(alignment: .top) { if !first && !editMode.isEditing { Hairline() } }
                 .padding(.horizontal, 14)
-                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-                .listRowSeparator(.hidden)
-                .listRowBackground(CardSlice(first: first, last: c.id == channels.last?.id).padding(.horizontal, 16))
+                .listRowInsets(EdgeInsets(top: editMode.isEditing ? 2 : 0, leading: 16, bottom: editMode.isEditing ? 2 : 0, trailing: 16))
+                .listRowSeparator(editMode.isEditing ? .visible : .hidden)
+                .listRowBackground(
+                    editMode.isEditing
+                        ? AnyView(STVTheme.surface.padding(.horizontal, 16))
+                        : AnyView(CardSlice(first: first, last: c.id == channels.last?.id).padding(.horizontal, 16))
+                )
             }
             .onDelete { idx in idx.map { store.channels[$0] }.forEach(store.remove) }
             .onMove { store.move(from: $0, to: $1) }
-            plain {
-                VStack(alignment: .leading, spacing: 22) {
-                    DSSection("过滤", separatorInset: 58) {
-                        // Buttons, not NavigationLinks: a List row adds its own chevron to links and fires all of them.
-                        DSRow("屏蔽规则与广告过滤", icon: "hand.raised", value: "\(store.rules.count) 条", chevron: true) { Router.push(.tgRules) }.accessibilityIdentifier("tg.rules")
-                    }
-                    DSSection("账号（私有频道 / 机器人）", separatorInset: 58) {
-                        DSRow("TDLib 登录", icon: "person.crop.circle", value: TDLibService.shared.state.label, chevron: true) { Router.push(.tdlib) }.accessibilityIdentifier("tg.tdlib")
-                        DSRow("下载管理", icon: "arrow.down.circle", chevron: true) { Router.push(.downloads) }
-                    }
-                    DSSection("t.me 访问地址", footer: "t.me 在部分网络不可达时，可填自建的 t.me 反向代理（路径与 t.me 相同）。留空 = https://t.me") {
-                        HStack(spacing: 10) {
-                            DSTextField("https://t.me", text: $base, icon: "link").textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                                .onSubmit { saveBase() }
-                            Button { saveBase() } label: { PillButtonLabel(title: "保存", height: 46) }.buttonStyle(PressScale())
+            if !editMode.isEditing {
+                plain {
+                    VStack(alignment: .leading, spacing: 22) {
+                        DSSection("过滤", separatorInset: 58) {
+                            // Buttons, not NavigationLinks: a List row adds its own chevron to links and fires all of them.
+                            DSRow("屏蔽规则与广告过滤", icon: "hand.raised", value: "\(store.rules.count) 条", chevron: true) { Router.push(.tgRules) }.accessibilityIdentifier("tg.rules")
                         }
-                        .dsRow(vertical: 14)
+                        DSSection("账号（私有频道 / 机器人）", separatorInset: 58) {
+                            DSRow("TDLib 登录", icon: "person.crop.circle", value: TDLibService.shared.state.label, chevron: true) { Router.push(.tdlib) }.accessibilityIdentifier("tg.tdlib")
+                            DSRow("下载管理", icon: "arrow.down.circle", chevron: true) { Router.push(.downloads) }
+                        }
+                        DSSection("t.me 访问地址", footer: "t.me 在部分网络不可达时，可填自建的 t.me 反向代理（路径与 t.me 相同）。留空 = https://t.me") {
+                            HStack(spacing: 10) {
+                                DSTextField("https://t.me", text: $base, icon: "link").textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                                    .onSubmit { saveBase() }
+                                Button { saveBase() } label: { PillButtonLabel(title: "保存", height: 46) }.buttonStyle(PressScale())
+                            }
+                            .dsRow(vertical: 14)
+                        }
+                        DSSection { DSRow("清空频道缓存", icon: "trash", role: .destructive) { confirmClear = true } }
                     }
-                    DSSection { DSRow("清空频道缓存", icon: "trash", role: .destructive) { confirmClear = true } }
+                    .padding(.top, 14).padding(.bottom, 32)
                 }
-                .padding(.top, 14).padding(.bottom, 32)
             }
         }
         .listStyle(.plain)
@@ -218,6 +232,37 @@ struct TGManageView: View {
         guard let n = store.add(addText, adult: addAdult) else { message = "无效的频道名"; return }
         addText = ""; message = "已订阅 @\(n)"
         Task { await store.refresh(n) }
+    }
+
+    private func channelEditRow(_ c: TGChannel, isFirst: Bool) -> some View {
+        HStack(spacing: 10) {
+            if c.isAdult && !gate.showAdultChannels {
+                Image(systemName: "lock").foregroundStyle(STVTheme.secondary)
+                Text("成人频道（已隐藏）").dsFont(15).foregroundStyle(STVTheme.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(c.displayName).dsFont(15, .medium).foregroundStyle(STVTheme.text).lineLimit(1)
+                    Text("@" + c.username).dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            if !isFirst {
+                Button {
+                    withAnimation(DS.panel) { store.moveToTop(c.id) }
+                    DS.tick()
+                } label: {
+                    Image(systemName: "arrow.up.to.line")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(STVTheme.accent)
+                        .frame(width: 30, height: 30)
+                        .background(STVTheme.accentSoft, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("置顶 \(c.displayName)")
+            }
+        }
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func channelRow(_ c: TGChannel) -> some View {
