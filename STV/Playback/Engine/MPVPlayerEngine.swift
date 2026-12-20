@@ -329,6 +329,14 @@ final class MPVMetalView: UIView {
         }
         videoQueue.async { [weak self] in
             guard let self, !self.shuttingDown, !self.state.read({ $0.backgroundSuspended }) else { return }
+            // Force VO rebuild (1.0.52c): willEnterForeground already set
+            // vid=auto before the app was active; if MoltenVK failed to
+            // build its swapchain in that window, repeating the same
+            // value is a no-op and the picture stays frozen while the
+            // audio clock/subtitles advance. Toggle no -> restoreVid on
+            // the video queue so the VO is genuinely recreated.
+            _ = mpv_set_property_string(handle, "vid", "no")
+            guard !self.shuttingDown, !self.state.read({ $0.backgroundSuspended }) else { return }
             _ = mpv_set_property_string(handle, "vid", restoreVid)
             // No restore seek (1.0.48): seeking to the current position
             // flushed MPV's demuxer cache, so every foreground return
@@ -1290,6 +1298,11 @@ final class MPVMetalView: UIView {
     func setPiPActive(_ active: Bool) {}
     func setBackgroundAudioOnly(_ enabled: Bool) {
         guard let handle = mpv else { return }
+        // While suspended for background, VO restore is owned solely by
+        // restoreFromBackgroundIfNeeded (1.0.52c): setting vid=auto from
+        // willEnterForeground, before the app is active, could build a
+        // dead swapchain that later same-value writes never retry.
+        if !enabled, suspendedForBackground { return }
         _ = mpv_set_property_string(handle, "vid", enabled ? "no" : "auto")
     }
 
