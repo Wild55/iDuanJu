@@ -1,6 +1,7 @@
 import SwiftUI
 import Combine
 import Network
+import CoreTelephony
 import AVFoundation
 import AVKit
 import UIKit
@@ -1771,7 +1772,7 @@ final class PlayerStatusBarModel: ObservableObject {
             UIDevice.current.isBatteryMonitoringEnabled = true
             refresh()
             let t = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refreshTime() }
+                MainActor.assumeIsolated { self?.refreshTime(); self?.refreshRadioLabel() }
             }
             RunLoop.main.add(t, forMode: .common)
             timer = t
@@ -1843,6 +1844,40 @@ final class PlayerStatusBarModel: ObservableObject {
         }
     }
 
+    /// 1.0.56: actual radio generation (5G/4G/...) instead of 蜂窝.
+    /// Dual SIM: prefer the current data service.
+    private static func radioAccessLabel() -> String? {
+        let info = CTTelephonyNetworkInfo()
+        let techs = info.serviceCurrentRadioAccessTechnology ?? [:]
+        var tech: String?
+        if let dataID = info.dataServiceIdentifier, let t = techs[dataID] {
+            tech = t
+        } else {
+            tech = techs.values.first
+        }
+        guard let tech else { return nil }
+        switch tech {
+        case CTRadioAccessTechnologyNR, CTRadioAccessTechnologyNRNSA:
+            return "5G"
+        case CTRadioAccessTechnologyLTE:
+            return "4G"
+        case CTRadioAccessTechnologyWCDMA, CTRadioAccessTechnologyHSDPA,
+             CTRadioAccessTechnologyHSUPA, CTRadioAccessTechnologyCDMA1x,
+             CTRadioAccessTechnologyCDMAEVDORev0, CTRadioAccessTechnologyCDMAEVDORevA,
+             CTRadioAccessTechnologyCDMAEVDORevB, CTRadioAccessTechnologyeHRPD:
+            return "3G"
+        case CTRadioAccessTechnologyGPRS, CTRadioAccessTechnologyEdge:
+            return "2G"
+        default:
+            return nil
+        }
+    }
+
+    private func refreshRadioLabel() {
+        guard networkSymbol == "antenna.radiowaves.left.and.right" else { return }
+        networkLabel = Self.radioAccessLabel()
+    }
+
     private func applyNetwork(status: NWPath.Status, usesWiFi: Bool,
                               usesCellular: Bool, usesWired: Bool) {
         guard status == .satisfied else {
@@ -1855,7 +1890,7 @@ final class PlayerStatusBarModel: ObservableObject {
             networkLabel = nil
         } else if usesCellular {
             networkSymbol = "antenna.radiowaves.left.and.right"
-            networkLabel = "蜂窝"
+            networkLabel = Self.radioAccessLabel()
         } else if usesWired {
             networkSymbol = "cable.connector"
             networkLabel = nil
