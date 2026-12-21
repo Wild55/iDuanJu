@@ -67,6 +67,14 @@ import UIKit
     private(set) var subtitleTracks: [MediaTrack] = []
     private(set) var selectedAudio: Int?
     private(set) var selectedSubtitle: Int?
+    /// Coordinator's desired legible selection (1.0.57), remembered
+    /// across item replacement and applied as soon as the legible
+    /// group loads: selectSubtitle used to no-op before the group was
+    /// known, so a synthetic rendition's DEFAULT=YES auto-selection
+    /// rendered inline (double subtitles) until the next tech refresh
+    /// killed it, and a user-picked embedded track could be dropped.
+    private var subtitleSelectionDesired = false
+    private var desiredSubtitleID: Int? = nil
     /// Decoded-frame output for the frozen-frame cache (1.0.45).
     private var videoOutput: AVPlayerItemVideoOutput?
     private weak var videoOutputItem: AVPlayerItem?
@@ -597,6 +605,8 @@ import UIKit
     func stop() {
         playIntentRate = nil
         explicitPlayPending = false
+        subtitleSelectionDesired = false
+        desiredSubtitleID = nil
         bufferObservation = nil
         keepUpObservation = nil
         outstandingSeeks = []
@@ -724,7 +734,11 @@ import UIKit
         if let g = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
             legibleGroup = g
             subtitleTracks = g.options.enumerated().map { MediaTrack(id: $0.offset, title: Self.title($0.element, "字幕 \($0.offset + 1)"), language: $0.element.extendedLanguageTag) }
-            selectedSubtitle = item.currentMediaSelection.selectedMediaOption(in: g).flatMap { g.options.firstIndex(of: $0) }
+            if subtitleSelectionDesired {
+                applyDesiredSubtitleSelection(item: item, group: g)
+            } else {
+                selectedSubtitle = item.currentMediaSelection.selectedMediaOption(in: g).flatMap { g.options.firstIndex(of: $0) }
+            }
         }
     }
 
@@ -734,9 +748,27 @@ import UIKit
     }
 
     func selectSubtitle(_ id: Int?) {
+        subtitleSelectionDesired = true
+        desiredSubtitleID = id
         guard let item = player.currentItem, let g = legibleGroup else { return }
-        if let id, g.options.indices.contains(id) { item.select(g.options[id], in: g); selectedSubtitle = id }
-        else { item.select(nil, in: g); selectedSubtitle = nil }
+        applyDesiredSubtitleSelection(item: item, group: g)
+    }
+
+    /// Forget the desired selection (embedded-only source after an
+    /// external-route episode): the rendition's own DEFAULT stands.
+    func resetSubtitleSelectionPreference() {
+        subtitleSelectionDesired = false
+        desiredSubtitleID = nil
+    }
+
+    private func applyDesiredSubtitleSelection(item: AVPlayerItem, group g: AVMediaSelectionGroup) {
+        if let id = desiredSubtitleID, g.options.indices.contains(id) {
+            item.select(g.options[id], in: g)
+            selectedSubtitle = id
+        } else {
+            item.select(nil, in: g)
+            selectedSubtitle = nil
+        }
     }
 
     var subtitleText: String? { nil }   // AVPlayer renders legible output itself

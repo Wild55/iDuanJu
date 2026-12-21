@@ -204,6 +204,19 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// External subtitles of the current stream (drawn by the host, listed after the embedded tracks).
     var externalSubtitles = ExternalSubtitles()
     var externalSubtitlesDisabled = false
+    /// User's subtitle route choice (1.0.57): the menu lists BOTH the
+    /// host-drawn external track （外挂） and the embedded/synthesized
+    /// legible rendition （内嵌， system-rendered, the only one that can
+    /// show in PiP). nil = automatic, which defaults to the external
+    /// track exactly as before; PiP then temporarily flips to the
+    /// embedded duplicate and back. `.embedded` renders system
+    /// subtitles inline too; `.off` silences both routes. Kept across
+    /// episode switch / reopen / PiP entry-exit within the session.
+    enum SubtitleRoutePreference { case external, embedded, off }
+    var subtitleRoutePreference: SubtitleRoutePreference? = nil
+    /// Language of the track the user picked, so the same language is
+    /// re-matched on the next episode instead of track indexes.
+    var preferredSubtitleLanguage: String? = nil
     /// Core playing the current episode (the view mounts its surface).
     @Published var engineKind: PlayerEngineKind = .avplayer
     @Published var muted = false
@@ -697,6 +710,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         telemetry.prebuffer = nil
         externalSubtitles.clear()
         externalSubtitlesDisabled = false
+        subtitleRoutePreference = nil
+        preferredSubtitleLanguage = nil
         LibraryStore.shared.flush()
         let removedOwner = Self.activeAudioOwners.remove(ObjectIdentifier(self)) != nil
         if removedOwner && Self.activeAudioOwners.isEmpty {

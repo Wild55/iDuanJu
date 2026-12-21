@@ -125,42 +125,148 @@ extension PlaybackCoordinator {
     func attachExternalSubtitles(for index: Int) {
         externalSubtitles.attach(chosen[index]?.subtitles ?? [], lan: chosen[index]?.lan)
         telemetry.subtitle = nil
-        if !externalSubtitlesDisabled,
-           let preferred = externalSubtitles.preferredTrackID() {
-            // The external track is the same subtitle the manifest rendition carries, but
-            // host-drawn and reliable; the embedded rendition stalls/misrenders on some
-            // cores, and the engine may have auto-selected it before we attached.
+        switch subtitleRoutePreference {
+        case .off:
+            if externalSubtitles.selected != nil { externalSubtitles.select(nil) }
             engine.selectSubtitle(nil)
-            externalSubtitles.select(preferred) { _ in }
+        case .embedded:
+            // System-rendered route chosen by the user: host-drawn stays
+            // off, the embedded track is (re)selected by
+            // refreshMediaOptions once the engine reports its tracks.
+            if externalSubtitles.selected != nil { externalSubtitles.select(nil) }
+        case .external, nil:
+            let preferred: Int? = preferredExternalTrackID()
+            if let preferred {
+                // Default route (unchanged): host-drawn external track.
+                // The embedded duplicate stays off inline (double
+                // subtitles / stall-misrender); PiP flips it on through
+                // syncPiPSubtitleSelection.
+                if !pipActive { engine.selectSubtitle(nil) }
+                externalSubtitles.select(preferred) { _ in }
+            } else {
+                // Embedded-only source: drop any stale "no subtitle"
+                // desire from a previous external-route episode so the
+                // rendition's own DEFAULT selection can stand.
+                (engine as? AVPlayerEngine)?.resetSubtitleSelectionPreference()
+            }
         }
         refreshMediaOptions()
+    }
+
+    /// External track to auto-select: the language the user last picked,
+    /// else the external list's own preferred (Chinese/default) track.
+    private func preferredExternalTrackID() -> Int? {
+        if let lang = preferredSubtitleLanguage,
+           let match = externalSubtitles.tracks.first(where: { Self.subtitleLanguageMatches($0.language, lang) }) {
+            return match.id
+        }
+        return externalSubtitles.preferredTrackID()
+    }
+
+    static func subtitleLanguageMatches(_ a: String?, _ b: String?) -> Bool {
+        guard let a = a?.lowercased(), let b = b?.lowercased(), !a.isEmpty, !b.isEmpty else { return false }
+        if a == b { return true }
+        let chinese: Set<String> = ["zh", "zh-cn", "zh-hans", "chi", "zho"]
+        let chineseTraditional: Set<String> = ["zh-tw", "zh-hk", "zh-hant"]
+        if chinese.contains(a), chinese.contains(b) { return true }
+        if chineseTraditional.contains(a), chineseTraditional.contains(b) { return true }
+        return false
+    }
+
+    /// Embedded track matching the user's language / chosen external
+    /// track, else the first embedded track.
+    private func preferredEmbeddedTrack() -> MediaTrack? {
+        let embedded: [MediaTrack] = engine.subtitleTracks
+        guard !embedded.isEmpty else { return nil }
+        if let lang = preferredSubtitleLanguage,
+           let match = embedded.first(where: { Self.subtitleLanguageMatches($0.language, lang) }) {
+            return match
+        }
+        if let extID = externalSubtitles.selected ?? preferredExternalTrackID(),
+           let ext = externalSubtitles.tracks.first(where: { $0.id == extID }),
+           let match = embedded.first(where: { Self.subtitleTracksDuplicate($0, ext) }) {
+            return match
+        }
+        return embedded.first
     }
 
     func refreshMediaOptions() {
         let a = engine.audioTracks, st = engine.subtitleTracks
         if a != audioOptions { audioOptions = a }
-        // Drop embedded renditions that duplicate an external track (same name, e.g.
-        // "繁體中文 · Chinese" in the manifest vs external "繁體中文"): the embedded
-        // copy stalls/misrenders, the external one is host-drawn. Sources with only
-        // embedded subtitles keep theirs.
-        let external = externalSubtitles.tracks
-        let embedded = external.isEmpty ? st : st.filter { track in
-            !external.contains { ext in Self.subtitleTracksDuplicate(track, ext) }
+        // Menu lists BOTH routes (1.0.57): embedded/synthesized legible
+        // renditions （内嵌， system-rendered, shows in PiP) and external
+        // host-drawn tracks （外挂）. Duplicates are no longer hidden —
+        // the user can pick either; suffixes keep same-name pairs
+        // apart. Default selection stays the external track.
+        let external: [MediaTrack] = externalSubtitles.tracks
+        let bothRoutes: Bool = !external.isEmpty && !st.isEmpty
+        let embeddedOptions: [MediaTrack] = st.map { track in
+            guard bothRoutes else { return track }
+            let duplicate: MediaTrack? = external.first { ext in Self.subtitleTracksDuplicate(track, ext) }
+            let base: String = duplicate?.title ?? track.title
+            return MediaTrack(id: track.id, title: base + "（内嵌）", language: track.language)
         }
-        let all = embedded + external
+        let externalOptions: [MediaTrack] = external.map { track in
+            bothRoutes
+                ? MediaTrack(id: track.id, title: track.title + "（外挂）", language: track.language)
+                : track
+        }
+        let all: [MediaTrack] = embeddedOptions + externalOptions
         if all != subtitleOptions { subtitleOptions = all }
         if engine.selectedAudio != audioSelected { audioSelected = engine.selectedAudio }
-        // Inline, the host-drawn external track wins and the embedded
-        // rendition stays off (double subtitles / stall-misrender). In
-        // PiP the host layer cannot enter the window, so the embedded
-        // duplicate is selected instead — syncPiPSubtitleSelection owns
-        // that flip; do not kill it here every tech refresh (1.0.57).
-        if !pipActive, externalSubtitles.selected != nil, engine.selectedSubtitle != nil {
-            engine.selectSubtitle(nil)
+        // Selection reconciliation: subtitleRoutePreference is the
+        // user's route choice; externalSubtitles.selected /
+        // engine.selectedSubtitle are its two actuators and must never
+        // both render inline. PiP is the one exception for the external
+        // route, where the embedded duplicate is temporarily selected
+        // (syncPiPSubtitleSelection owns that flip).
+        switch subtitleRoutePreference {
+        case .off:
+            if externalSubtitles.selected != nil { externalSubtitles.select(nil) }
+            if engine.selectedSubtitle != nil { engine.selectSubtitle(nil) }
+            if subtitleSelected != nil { subtitleSelected = nil }
+        case .embedded:
+            if st.isEmpty, !external.isEmpty, readyIndex != nil {
+                // Embedded route unavailable on this source (MP4 /
+                // non-proxy route / tracks not reported yet): fall back
+                // to host-drawn for now without changing the preference;
+                // once embedded tracks appear the branch below takes
+                // over again. Subtitles present beats route purity.
+                if externalSubtitles.selected == nil, let preferred = preferredExternalTrackID() {
+                    externalSubtitles.select(preferred) { _ in }
+                }
+                if subtitleSelected != externalSubtitles.selected {
+                    subtitleSelected = externalSubtitles.selected
+                }
+                break
+            }
+            if externalSubtitles.selected != nil { externalSubtitles.select(nil) }
+            if let current = engine.selectedSubtitle,
+               let lang = preferredSubtitleLanguage,
+               let currentTrack = st.first(where: { $0.id == current }),
+               !Self.subtitleLanguageMatches(currentTrack.language, lang),
+               let match = preferredEmbeddedTrack(), match.id != current {
+                engine.selectSubtitle(match.id)
+            } else if engine.selectedSubtitle == nil, let match = preferredEmbeddedTrack() {
+                engine.selectSubtitle(match.id)
+            }
+            if subtitleSelected != engine.selectedSubtitle { subtitleSelected = engine.selectedSubtitle }
+        case .external, nil:
+            if externalSubtitles.selected != nil {
+                if subtitleSelected != externalSubtitles.selected {
+                    subtitleSelected = externalSubtitles.selected
+                }
+                if pipActive {
+                    syncPiPSubtitleSelection()
+                } else if engine.selectedSubtitle != nil {
+                    engine.selectSubtitle(nil)
+                }
+            } else if subtitleSelected != engine.selectedSubtitle {
+                // No external track (embedded-only source, or the
+                // external fetch failed): the embedded selection stands.
+                subtitleSelected = engine.selectedSubtitle
+            }
         }
-        syncPiPSubtitleSelection()
-        let sel = externalSubtitles.selected ?? engine.selectedSubtitle
-        if sel != subtitleSelected { subtitleSelected = sel }
     }
 
     /// Embedded rendition and external track carrying the same subtitle
@@ -174,32 +280,38 @@ extension PlaybackCoordinator {
 
     /// PiP subtitles (1.0.57): the window shows only the AVPlayerLayer,
     /// so host-drawn external subtitles never appear there. While PiP is
-    /// active, select the embedded legible rendition duplicating the
-    /// chosen external track so AVPlayer renders it inside the window;
-    /// on return to inline, deselect it again (host-drawn resumes, no
-    /// double subtitles). Routes with no embedded rendition at all
-    /// (Javrate 1.9.1 media-playlist + top-level subtitles, GetAV
-    /// menu-only mode) have nothing to select — synthesizing a master
-    /// for them is the old stall-prone route and is deliberately not
-    /// done here. User subtitles-off stays off in PiP.
+    /// active on the external route, select the embedded legible
+    /// rendition duplicating the chosen external track (synthesized by
+    /// the proxy when the source has none) so AVPlayer renders it
+    /// inside the window; on return to inline, deselect it again
+    /// (host-drawn resumes, no double subtitles). The embedded route
+    /// already renders everywhere; subtitles-off stays off in PiP.
     func syncPiPSubtitleSelection() {
         guard engine.kind == .avplayer else { return }
         if pipActive, !restoringPiP {
-            if externalSubtitlesDisabled || subtitleSelected == nil {
+            switch subtitleRoutePreference {
+            case .off:
                 if engine.selectedSubtitle != nil { engine.selectSubtitle(nil) }
-                return
+            case .embedded:
+                if engine.selectedSubtitle == nil, let match = preferredEmbeddedTrack() {
+                    engine.selectSubtitle(match.id)
+                }
+            case .external, nil:
+                guard let selectedExternal: Int = externalSubtitles.selected,
+                      let ext: MediaTrack = externalSubtitles.tracks.first(where: { $0.id == selectedExternal }) else {
+                    return   // embedded-only selection already renders in PiP
+                }
+                let embedded: [MediaTrack] = engine.subtitleTracks
+                let match: MediaTrack? = embedded.first { track in Self.subtitleTracksDuplicate(track, ext) }
+                    ?? (embedded.count == 1 ? embedded.first : nil)
+                if let match, engine.selectedSubtitle != match.id {
+                    engine.selectSubtitle(match.id)
+                }
             }
-            guard let selectedExternal: Int = externalSubtitles.selected,
-                  let ext: MediaTrack = externalSubtitles.tracks.first(where: { $0.id == selectedExternal }) else {
-                return   // embedded-only selection already renders in PiP
-            }
-            let embedded: [MediaTrack] = engine.subtitleTracks
-            let match: MediaTrack? = embedded.first { track in Self.subtitleTracksDuplicate(track, ext) }
-                ?? (embedded.count == 1 ? embedded.first : nil)
-            if let match, engine.selectedSubtitle != match.id {
-                engine.selectSubtitle(match.id)
-            }
-        } else if externalSubtitles.selected != nil, engine.selectedSubtitle != nil {
+        } else if subtitleRoutePreference == .off {
+            if engine.selectedSubtitle != nil { engine.selectSubtitle(nil) }
+        } else if subtitleRoutePreference != .embedded,
+                  externalSubtitles.selected != nil, engine.selectedSubtitle != nil {
             engine.selectSubtitle(nil)
         }
     }
@@ -210,20 +322,40 @@ extension PlaybackCoordinator {
             || track.title.contains("中文") || track.title.contains("繁") || track.title.contains("简")
     }
 
-    /// Track ids are `MediaTrack.id`; nil subtitle = off.
+    /// Track ids are `MediaTrack.id`; nil subtitle = off. Picking a
+    /// track also picks its route, remembered across episode switch /
+    /// reopen / PiP entry-exit (1.0.57).
     func selectAudio(_ id: Int) { engine.selectAudio(id); audioSelected = id }
     func selectSubtitle(_ id: Int?) {
         if let id, externalSubtitles.owns(id) {
+            subtitleRoutePreference = .external
             externalSubtitlesDisabled = false
-            engine.selectSubtitle(nil)
+            if let lang = externalSubtitles.tracks.first(where: { $0.id == id })?.language {
+                preferredSubtitleLanguage = lang
+            }
             externalSubtitles.select(id) { [weak self] message in self?.notice = message }
-        } else {
-            externalSubtitlesDisabled = (id == nil)
-            externalSubtitles.select(nil)
+            subtitleSelected = id
+            // In PiP the embedded duplicate renders instead; inline the
+            // host-drawn track is the only one on screen.
+            if pipActive { syncPiPSubtitleSelection() } else { engine.selectSubtitle(nil) }
+        } else if let id {
+            subtitleRoutePreference = .embedded
+            externalSubtitlesDisabled = false
+            if let lang = engine.subtitleTracks.first(where: { $0.id == id })?.language {
+                preferredSubtitleLanguage = lang
+            }
+            if externalSubtitles.selected != nil { externalSubtitles.select(nil) }
             engine.selectSubtitle(id)
+            subtitleSelected = id
+            telemetry.subtitle = nil
+        } else {
+            subtitleRoutePreference = .off
+            externalSubtitlesDisabled = true
+            if externalSubtitles.selected != nil { externalSubtitles.select(nil) }
+            engine.selectSubtitle(nil)
+            subtitleSelected = nil
             telemetry.subtitle = nil
         }
-        subtitleSelected = id
     }
 
     /// Scrub warm-up (1.0.43): dragging used to download nothing until release,

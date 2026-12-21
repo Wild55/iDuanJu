@@ -61,6 +61,19 @@ final class LocalHLSProxy: @unchecked Sendable {
         var rangeReusableHosts: Set<String> = []
         var rangeDisabledHosts: Set<String> = []
         var successPathsByHost: [String: Set<String>] = [:]
+        /// External subtitles to synthesize as HLS legible renditions for
+        /// AVPlayer (1.0.57 PiP subtitles): host-drawn subtitles cannot
+        /// enter the PiP window, and routes like Javrate (media playlist +
+        /// top-level subtitles) / GetAV menu mode have no embedded
+        /// rendition for AVPlayer to render there. Set only on the
+        /// AVPlayer path; MPV keeps the plain playlist route untouched.
+        var pipSubtitles: [HGSubtitle] = []
+        /// Normalized WebVTT per pipSubtitles index, fetched once.
+        var pipSubtitleData: [Int: Data] = [:]
+        /// Root playlist text fetched while inspecting it for the
+        /// synthetic master, reused by the variant request right after
+        /// (short TTL) so synthesis does not double-fetch the playlist.
+        var rootPlaylistCache: (upstream: String, data: Data, base: URL, at: Date)? = nil
     }
     struct InlineSubPlaylist {
         let text: String
@@ -235,6 +248,21 @@ final class LocalHLSProxy: @unchecked Sendable {
     #endif
 
     func tdSession(_ token: String) -> TDStreamSession? { route(token)?.td }
+
+    /// Register the external subtitles the synthetic master (see
+    /// `master.m3u8` in `handle`) should expose as legible renditions
+    /// on this route (1.0.57). Called by the coordinator only when the
+    /// AVPlayer core is about to load the route; the plain `p.m3u8`
+    /// route MPV uses is unaffected.
+    func setPiPSubtitles(token: String, subtitles: [HGSubtitle]) {
+        lock.lock()
+        if var cur = routes[token], cur.pipSubtitles != subtitles {
+            cur.pipSubtitles = subtitles
+            cur.pipSubtitleData = [:]
+            routes[token] = cur
+        }
+        lock.unlock()
+    }
 
     private func register(_ upstream: String, headers: [String: String], strip: Bool, budget: Int, kind: String,strongToken:Bool=false, lan: Bool? = nil, direct: Bool = false) -> String? {
         guard let port = start() else { return nil }
@@ -708,6 +736,16 @@ final class LocalHLSProxy: @unchecked Sendable {
             return reply(c, 200, "application/octet-stream", key, head: isHead)
         }
         let query = comps.count == 2 ? comps[1] : nil
+        // Synthetic subtitle master / rendition playlist / WebVTT segment
+        // (1.0.57 PiP subtitles). Only AVPlayer is handed master.m3u8;
+        // rendition requests ride the control session and never touch
+        // the urgent gate or prefetch units.
+        if segs.count == 2, segs[1] == "master.m3u8" {
+            return await serveSyntheticMaster(c, token: segs[0], query: query, head: isHead)
+        }
+        if segs.count == 2, segs[1] == "sub.m3u8" || segs[1] == "sub.vtt" {
+            return await serveSyntheticSubtitle(c, token: segs[0], kind: segs[1], query: query, head: isHead)
+        }
         if segs.count == 2, segs[1] == "p.m3u8", let inlineID = Self.queryValue("d", in: query) {
             guard let rt = route(segs[0]), let entry = rt.inlineSubPlaylists[inlineID] else {
                 return reply(c, 404, "text/plain", Data(), head: isHead)
@@ -899,7 +937,21 @@ final class LocalHLSProxy: @unchecked Sendable {
         let isControl = segs[1] == "p.m3u8" || segs[1] == "r"
         do {
             let d: Data, resp: URLResponse
-            if rt.guardedNet == nil {
+            // Root playlist already fetched seconds ago while building the
+            // synthetic subtitle master (1.0.57): serve the variant from
+            // that copy instead of fetching the same playlist twice.
+            let cachedRoot: (data: Data, base: URL)? = {
+                guard segs[1] == "p.m3u8", rt.guardedNet == nil,
+                      let cache = route(segs[0])?.rootPlaylistCache,
+                      cache.upstream == upstream,
+                      Date().timeIntervalSince(cache.at) < 60 else { return nil }
+                return (cache.data, cache.base)
+            }()
+            if let cachedRoot {
+                d = cachedRoot.data
+                resp = HTTPURLResponse(url: cachedRoot.base, statusCode: 200,
+                                       httpVersion: nil, headerFields: nil) ?? URLResponse()
+            } else if rt.guardedNet == nil {
                 let got = try await fetchWithRetry(r, session: isControl ? controlSession : session,
                                                    limit: segs[1] == "p.m3u8" ? Self.maxPlaylist : SegmentFeed.limit,
                                                    lan: lan, attempts: isControl ? 3 : 2)
@@ -1881,6 +1933,327 @@ final class LocalHLSProxy: @unchecked Sendable {
         var out = Data(headText.utf8)
         if !head { out.append(body) }
         c.send(content: out, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in c.cancel() })
+    }
+
+    // MARK: Synthetic subtitle master (PiP subtitles, 1.0.57)
+
+    /// Master playlist wrapping the existing route playlist plus one
+    /// `EXT-X-MEDIA TYPE=SUBTITLES` rendition per external subtitle, so
+    /// AVPlayer gets a legible group it can render inside PiP (the
+    /// host-drawn external subtitles never enter the window). The
+    /// variant still points at the plain `p.m3u8` route, so segment
+    /// prefetch / urgent gate / token handling are exactly as before;
+    /// only AVPlayer is handed this URL, MPV keeps the plain route.
+    /// Fallbacks keep playback on the original route: a playlist that
+    /// already carries subtitle renditions is served unchanged, and a
+    /// guarded (Legado) route never synthesizes.
+    private func serveSyntheticMaster(_ c: NWConnection, token: String, query: String?, head: Bool) async {
+        guard let rt = route(token) else { return reply(c, 404, "text/plain", Data(), head: head) }
+        let activePort: UInt16 = locked { port != 0 ? port : preferredPort }
+        let subs: [HGSubtitle] = rt.pipSubtitles
+        // Resolve the root playlist text + the variant URI that serves it.
+        let text: String
+        let base: URL
+        let variantURI: String
+        if let inlineID = Self.queryValue("d", in: query) {
+            guard let entry = rt.inlineSubPlaylists[inlineID] else {
+                return reply(c, 404, "text/plain", Data(), head: head)
+            }
+            if let root = rt.rootUpstream {
+                do { try await LanPolicy.check(root, lan: rt.lan) }
+                catch { return reply(c, 403, "text/plain", Data(error.localizedDescription.utf8), head: head) }
+            }
+            text = entry.isSubtitle ? entry.text : HLSAdFilter.apply(entry.text, base: entry.base)
+            base = entry.base
+            variantURI = "http://127.0.0.1:\(activePort)/\(token)/p.m3u8?d=\(inlineID)"
+        } else if let encoded = Self.queryValue("u", in: query),
+                  let upstream = Self.unb64(encoded),
+                  let url = URL(string: upstream),
+                  url.scheme == "https" || url.scheme == "http" {
+            do { try await LanPolicy.check(upstream, lan: rt.lan) }
+            catch { return reply(c, 403, "text/plain", Data(error.localizedDescription.utf8), head: head) }
+            variantURI = "http://127.0.0.1:\(activePort)/\(token)/p.m3u8?u=\(encoded)"
+            if let inline = rt.inlineManifest, rt.rootUpstream == upstream {
+                guard Self.isValidPlaylist(inline) else {
+                    return reply(c, 502, "text/plain", Data("upstream did not return a valid HLS playlist".utf8), head: head)
+                }
+                text = HLSAdFilter.apply(inline, base: url)
+                base = url
+            } else {
+                var req = Self.request(url, rt.headers)
+                req.timeoutInterval = 15
+                do {
+                    let got = try await fetchWithRetry(req, session: upstreamControlSession(direct: rt.direct),
+                                                       limit: Self.maxPlaylist, lan: rt.lan, attempts: 3)
+                    let status: Int = got.response.statusCode
+                    guard (200..<300).contains(status) else { throw SegmentFeed.Status(code: status) }
+                    var payload: Data = got.data
+                    if Self.isPNG(payload) {
+                        payload = Self.unwrapRoUdPNG(payload, maxBytes: Self.maxPlaylist)
+                        lock.lock(); routes[token]?.unwrapPNG = true; lock.unlock()
+                    }
+                    let raw: String = String(decoding: payload, as: UTF8.self)
+                    guard Self.isValidPlaylist(raw) else {
+                        return reply(c, 502, "text/plain", Data("upstream did not return a valid HLS playlist".utf8), head: head)
+                    }
+                    let final: URL = got.response.url ?? url
+                    // The variant request follows immediately; let it reuse
+                    // this fetch instead of hitting the CDN playlist twice.
+                    lock.lock()
+                    routes[token]?.rootPlaylistCache = (upstream: upstream, data: payload, base: final, at: Date())
+                    lock.unlock()
+                    text = rt.guardedNet != nil ? raw : HLSAdFilter.apply(raw, base: final)
+                    base = final
+                } catch {
+                    return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: head)
+                }
+            }
+        } else {
+            return reply(c, 404, "text/plain", Data(), head: head)
+        }
+        let upper: String = text.uppercased()
+        let mediaLines: [String] = Self.syntheticSubtitleMediaLines(token: token, port: activePort, subs: subs)
+        // Already has subtitle renditions (or nothing to synthesize, or a
+        // guarded route): serve the original playlist exactly as p.m3u8
+        // would — embedded route already works in PiP, and synthesis must
+        // never break playback.
+        if subs.isEmpty || rt.guardedNet != nil || upper.contains("TYPE=SUBTITLES") {
+            do {
+                let served: String = try rewriteAndStore(text, base: base, token: token, activePort: activePort, route: rt)
+                return reply(c, 200, "application/vnd.apple.mpegurl", Data(served.utf8), head: head)
+            } catch {
+                return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: head)
+            }
+        }
+        if upper.contains("#EXT-X-STREAM-INF") {
+            // Upstream master without subtitles: inject the renditions
+            // into the rewritten master and claim them on every variant.
+            do {
+                let rewritten: String = try rewriteAndStore(text, base: base, token: token, activePort: activePort, route: rt)
+                var lines: [String] = rewritten.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                var insertAt: Int = 1
+                for (idx, line) in lines.enumerated() where line.uppercased().hasPrefix("#EXT-X-VERSION") {
+                    insertAt = idx + 1
+                    break
+                }
+                lines.insert(contentsOf: mediaLines, at: min(insertAt, lines.count))
+                lines = lines.map { line in
+                    let up: String = line.uppercased()
+                    if up.hasPrefix("#EXT-X-STREAM-INF"), !up.contains("SUBTITLES=") {
+                        return line + ",SUBTITLES=\"subs\""
+                    }
+                    return line
+                }
+                return reply(c, 200, "application/vnd.apple.mpegurl", Data(lines.joined(separator: "\n").utf8), head: head)
+            } catch {
+                return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: head)
+            }
+        }
+        // Media playlist (Javrate / GetAV menu route): wrap it as the
+        // single variant of a synthetic master. Bandwidth/resolution are
+        // the coordinator's stream facts passed in the query; a single
+        // variant gives AVPlayer no ABR alternative to switch to.
+        let bandwidth: Int = Self.queryValue("bw", in: query).flatMap { Int($0) } ?? 2_500_000
+        var streamInf: String = "#EXT-X-STREAM-INF:BANDWIDTH=\(max(100_000, bandwidth))"
+        if let res = Self.queryValue("res", in: query),
+           res.range(of: #"^\d+x\d+$"#, options: .regularExpression) != nil {
+            streamInf += ",RESOLUTION=\(res)"
+        }
+        streamInf += ",SUBTITLES=\"subs\""
+        var master: [String] = ["#EXTM3U", "#EXT-X-VERSION:6"]
+        master.append(contentsOf: mediaLines)
+        master.append(streamInf)
+        master.append(variantURI)
+        return reply(c, 200, "application/vnd.apple.mpegurl", Data(master.joined(separator: "\n").utf8), head: head)
+    }
+
+    /// `EXT-X-MEDIA` lines for the synthetic renditions. NAME/LANGUAGE
+    /// mirror the external track so the coordinator's duplicate matching
+    /// (and the menu's （内嵌）/（外挂） pairing) lines up. First track
+    /// DEFAULT=YES/AUTOSELECT=YES: with DEFAULT=NO,AUTOSELECT=NO the
+    /// legible group stayed empty on device (GetAV plugin evidence).
+    private static func syntheticSubtitleMediaLines(token: String, port: UInt16, subs: [HGSubtitle]) -> [String] {
+        subs.enumerated().map { (i, sub) in
+            let rawName: String = sub.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name: String = (rawName.isEmpty ? "外挂字幕 \(i + 1)" : rawName)
+                .replacingOccurrences(of: "\"", with: "'")
+                .replacingOccurrences(of: "\n", with: " ")
+            var line: String = "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"\(name)\",DEFAULT=\(i == 0 ? "YES" : "NO"),AUTOSELECT=YES,FORCED=NO"
+            if let lang = normalizedSubtitleLanguage(sub.language, name: name) {
+                line += ",LANGUAGE=\"\(lang)\""
+            }
+            line += ",URI=\"http://127.0.0.1:\(port)/\(token)/sub.m3u8?n=\(i)&rend=1\""
+            return line
+        }
+    }
+
+    private static func normalizedSubtitleLanguage(_ raw: String?, name: String) -> String? {
+        let lang: String = (raw ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        switch lang {
+        case "zh-cn", "zh-hans", "chi", "zho": return "zh-Hans"
+        case "zh-tw", "zh-hk", "zh-hant": return "zh-Hant"
+        case "zh": return "zh"
+        default:
+            if !lang.isEmpty, lang.range(of: #"^[a-z]{2,3}(-[a-z0-9]+)*$"#, options: .regularExpression) != nil {
+                return lang
+            }
+            if name.contains("繁") { return "zh-Hant" }
+            if name.contains("简") { return "zh-Hans" }
+            if name.contains("中文") || name.contains("中字") { return "zh" }
+            return nil
+        }
+    }
+
+    /// Subtitle rendition playlist (single whole-film WebVTT segment,
+    /// the form the plugins already proved on device) and the segment
+    /// itself, normalized to WebVTT with `X-TIMESTAMP-MAP` — AVPlayer
+    /// requires the map in HLS WebVTT. Cue times are never shifted or
+    /// stretched: the segment carries exactly the external file's cues,
+    /// the same content the host-drawn route parses.
+    private func serveSyntheticSubtitle(_ c: NWConnection, token: String, kind: String, query: String?, head: Bool) async {
+        guard let rt = route(token),
+              let n = Self.queryValue("n", in: query).flatMap({ Int($0) }),
+              rt.pipSubtitles.indices.contains(n) else {
+            return reply(c, 404, "text/plain", Data(), head: head)
+        }
+        let activePort: UInt16 = locked { port != 0 ? port : preferredPort }
+        if kind == "sub.m3u8" {
+            let playlist: String = [
+                "#EXTM3U",
+                "#EXT-X-TARGETDURATION:36000",
+                "#EXT-X-VERSION:3",
+                "#EXT-X-MEDIA-SEQUENCE:0",
+                "#EXT-X-PLAYLIST-TYPE:VOD",
+                "#EXTINF:36000.0,",
+                "http://127.0.0.1:\(activePort)/\(token)/sub.vtt?n=\(n)&rend=1",
+                "#EXT-X-ENDLIST",
+            ].joined(separator: "\n")
+            return reply(c, 200, "application/vnd.apple.mpegurl", Data(playlist.utf8), head: head)
+        }
+        if let cached = rt.pipSubtitleData[n] {
+            return reply(c, 200, "text/vtt", cached, head: head)
+        }
+        let sub: HGSubtitle = rt.pipSubtitles[n]
+        guard let url = URL(string: sub.url), url.scheme == "https" || url.scheme == "http" else {
+            return reply(c, 404, "text/plain", Data(), head: head)
+        }
+        do { try await LanPolicy.check(sub.url, lan: rt.lan) }
+        catch { return reply(c, 403, "text/plain", Data(error.localizedDescription.utf8), head: head) }
+        var req = Self.request(url, rt.headers)
+        req.timeoutInterval = 8
+        do {
+            let got = try await fetchWithRetry(req, session: upstreamControlSession(direct: rt.direct),
+                                               limit: 8 << 20, lan: rt.lan, attempts: 2)
+            guard (200..<300).contains(got.response.statusCode),
+                  let vtt = Self.normalizedWebVTT(got.data, format: sub.format, name: url.lastPathComponent) else {
+                return reply(c, 502, "text/plain", Data("subtitle fetch failed".utf8), head: head)
+            }
+            lock.lock()
+            routes[token]?.pipSubtitleData[n] = vtt
+            lock.unlock()
+            return reply(c, 200, "text/vtt", vtt, head: head)
+        } catch {
+            return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: head)
+        }
+    }
+
+    /// External subtitle file → HLS-ready WebVTT. VTT passes through
+    /// with only the timestamp map inserted when missing; SRT timing
+    /// commas become dots; ASS dialogue cues are re-emitted as VTT.
+    /// Cue start/end values are copied verbatim in every path.
+    static func normalizedWebVTT(_ data: Data, format: String?, name: String) -> Data? {
+        let decoded: String
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]),
+           let s = String(data: data, encoding: .utf16) {
+            decoded = s
+        } else if let s = String(data: data, encoding: .utf8) {
+            decoded = s.hasPrefix("\u{FEFF}") ? String(s.dropFirst()) : s
+        } else {
+            let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+            decoded = String(data: data, encoding: gb) ?? String(decoding: data, as: UTF8.self)
+        }
+        let text: String = decoded
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let hint: String = ((format ?? "") + " " + name).lowercased()
+        let body: String
+        if hint.contains("ssa") || hint.contains(".ass") || hint.contains("/ass") || text.contains("[Events]") {
+            guard let converted = assToWebVTT(text) else { return nil }
+            body = converted
+        } else if text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("WEBVTT") {
+            body = text
+        } else {
+            // SRT: same cue blocks, timing commas → dots.
+            let lines: [String] = text.split(separator: "\n", omittingEmptySubsequences: false).map { raw in
+                let line: String = String(raw)
+                guard line.contains("-->") else { return line }
+                return line.replacingOccurrences(of: ",", with: ".")
+            }
+            body = "WEBVTT\n\n" + lines.joined(separator: "\n")
+        }
+        guard body.contains("-->") else { return nil }
+        if body.uppercased().contains("X-TIMESTAMP-MAP") {
+            return Data(body.utf8)
+        }
+        // Insert the map right after the WEBVTT header line (the form
+        // GetAV's native route already proved in this app).
+        var lines: [String] = body.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let headerIdx = lines.firstIndex(where: {
+            $0.trimmingCharacters(in: .whitespaces).uppercased().hasPrefix("WEBVTT")
+        }) else { return nil }
+        lines.insert("X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000", at: headerIdx + 1)
+        return Data(lines.joined(separator: "\n").utf8)
+    }
+
+    private static func assToWebVTT(_ text: String) -> String? {
+        var order: [String] = ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"]
+        var inEvents: Bool = false
+        var cues: [String] = []
+        func vttTime(_ raw: Substring) -> String? {
+            let parts: [Substring] = raw.trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: ",", with: ".").split(separator: ":")
+            guard (2...3).contains(parts.count) else { return nil }
+            var total: Double = 0
+            for p in parts {
+                guard let v = Double(p) else { return nil }
+                total = total * 60 + v
+            }
+            let ms: Int = Int((total * 1000).rounded())
+            let h: Int = ms / 3_600_000
+            let m: Int = (ms / 60_000) % 60
+            let s: Int = (ms / 1000) % 60
+            let milli: Int = ms % 1000
+            return String(format: "%02d:%02d:%02d.%03d", h, m, s, milli)
+        }
+        for raw in text.split(separator: "\n") {
+            let line: String = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") { inEvents = line.lowercased() == "[events]"; continue }
+            guard inEvents else { continue }
+            if line.lowercased().hasPrefix("format:") {
+                order = line.dropFirst(7).split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            } else if line.lowercased().hasPrefix("dialogue:") {
+                let fields: [Substring] = line.dropFirst(9)
+                    .split(separator: ",", maxSplits: order.count - 1, omittingEmptySubsequences: false)
+                guard let si = order.firstIndex(of: "start"),
+                      let ei = order.firstIndex(of: "end"),
+                      let ti = order.firstIndex(of: "text"),
+                      fields.count > max(si, max(ei, ti)),
+                      let start = vttTime(fields[si]),
+                      let end = vttTime(fields[ei]) else { continue }
+                var body: String = String(fields[ti])
+                    .replacingOccurrences(of: "\\N", with: "\n")
+                    .replacingOccurrences(of: "\\n", with: "\n")
+                body = body.replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !body.isEmpty {
+                    cues.append("\(start) --> \(end)\n\(body)")
+                }
+            }
+        }
+        guard !cues.isEmpty else { return nil }
+        return "WEBVTT\n\n" + cues.joined(separator: "\n\n") + "\n"
     }
 
     // MARK: Playlist rewrite

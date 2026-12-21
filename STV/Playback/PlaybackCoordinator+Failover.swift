@@ -206,7 +206,9 @@ extension PlaybackCoordinator {
         // Only queue into the active engine if the same engine would be chosen for `i + 1`.
         guard chooseEngine(target, src, nextContainer)?.kind == engine.kind else { return }
         let title = detail?.title ?? series.title
-        if engine.enqueueNext(src, stream: chosen[target], index: target, title: title) {
+        let enqueueSrc: Source = engine.kind == .avplayer
+            ? avPlayerSubtitleMasterSource(src, index: target) : src
+        if engine.enqueueNext(enqueueSrc, stream: chosen[target], index: target, title: title) {
             queuedNextIndex = target
             queuedNextSource = src
             queuedNextContainer = nextContainer
@@ -551,8 +553,14 @@ extension PlaybackCoordinator {
                 var opened = chosen[i]
                 if case .remote(let u, _) = src, MediaContainer.of(u, stream: opened) == .unknown, let mime = container.mime { opened?.format = mime }
                 if next.kind == .mpv { MPVPlayerEngine.loadTimeout = hasAlternative(i, src: src) ? (series.source.isDynamic ? patience : 10) : 25 }
+                // AVPlayer gets the synthetic subtitle master (PiP
+                // subtitles, 1.0.57); MPV and every fallback path keep
+                // the original source. openedSource/callbacks stay on
+                // the original so failover accounting is unchanged.
+                let loadSrc: Source = next.kind == .avplayer
+                    ? avPlayerSubtitleMasterSource(src, index: i) : src
                 do {
-                    try await next.load(src, stream: opened, start: start, title: title)
+                    try await next.load(loadSrc, stream: opened, start: start, title: title)
                 } catch is CancellationError {
                     return
                 } catch {
@@ -570,6 +578,7 @@ extension PlaybackCoordinator {
                 readyIndex = i
                 if continuePiP { engine.setPiPActive(true) }
                 refreshPiP()
+                refreshMediaOptions()
                 syncPiPSubtitleSelection()
                 if wantsPlayback, !interrupted { play() }
                 waitingForMedia = wantsPlayback && !interrupted && !next.hasRenderedFrame
@@ -1355,6 +1364,75 @@ extension PlaybackCoordinator {
             guard let u = URL(string: s), !MPVPlayerEngine.isPlaylist(u) else { return nil }
             return AVURLAsset(url: u, options: ["AVURLAssetHTTPHeaderFieldsKey": loader.headers])
         }
+    }
+
+    /// AVPlayer-only route transform for PiP subtitles (1.0.57): when
+    /// the chosen stream carries external subtitles but the playlist
+    /// route has no embedded legible rendition for AVPlayer to render
+    /// in the PiP window (Javrate media playlist + top-level subtitles,
+    /// GetAV menu mode), hand AVPlayer the proxy's synthetic master
+    /// (`master.m3u8`) wrapping the same variant playlist plus one
+    /// subtitle rendition per external track. The variant still serves
+    /// through the plain `p.m3u8` route, so prefetch/urgent/token
+    /// behaviour is unchanged; MPV never sees this URL. Any mismatch
+    /// (live, non-HLS, non-proxy, no usable subtitle URL) returns the
+    /// original source — synthesis must never break playback.
+    func avPlayerSubtitleMasterSource(_ src: Source, index i: Int) -> Source {
+        guard !isLive, !channelList,
+              let stream = chosen[i],
+              stream.kind == .hls || stream.kind == .hlsAES,
+              case .direct(let u) = src,
+              u.host == "127.0.0.1",
+              u.lastPathComponent == "p.m3u8",
+              let token = LocalHLSProxy.token(of: u.absoluteString)
+        else { return src }
+        let subs: [HGSubtitle] = Array(stream.subtitles.filter { sub in
+            guard let subURL = URL(string: sub.url),
+                  subURL.scheme == "https" || subURL.scheme == "http" else { return false }
+            let format: String = (sub.format ?? "").lowercased()
+            let path: String = subURL.path.lowercased()
+            // TTML cannot be re-emitted as WebVTT here (the host-drawn
+            // parser does not support it either).
+            return !format.contains("ttml") && !format.contains("dfxp")
+                && !path.hasSuffix(".ttml") && !path.hasSuffix(".dfxp")
+        }.prefix(4))
+        guard !subs.isEmpty else { return src }
+        LocalHLSProxy.shared.setPiPSubtitles(token: token, subtitles: subs)
+        guard var comps = URLComponents(url: u, resolvingAgainstBaseURL: false) else { return src }
+        comps.path = "/\(token)/master.m3u8"
+        var queryItems: [URLQueryItem] = comps.queryItems ?? []
+        let bandwidth: Int = {
+            if let bitrate = stream.bitrate, bitrate > 0 { return max(400_000, bitrate) }
+            switch stream.quality?.uppercased() {
+            case "4K", "2160P": return 12_000_000
+            case "1080P": return 4_500_000
+            case "720P": return 2_500_000
+            case "480P": return 1_200_000
+            case "240P": return 600_000
+            default: return 2_500_000
+            }
+        }()
+        queryItems.append(URLQueryItem(name: "bw", value: String(bandwidth)))
+        if let w = stream.width, let h = stream.height, w > 0, h > 0 {
+            queryItems.append(URLQueryItem(name: "res", value: "\(w)x\(h)"))
+        } else {
+            let resolution: String? = {
+                switch stream.quality?.uppercased() {
+                case "4K", "2160P": return "3840x2160"
+                case "1080P": return "1920x1080"
+                case "720P": return "1280x720"
+                case "480P": return "854x480"
+                case "240P": return "426x240"
+                default: return nil
+                }
+            }()
+            if let resolution {
+                queryItems.append(URLQueryItem(name: "res", value: resolution))
+            }
+        }
+        comps.queryItems = queryItems
+        guard let masterURL = comps.url else { return src }
+        return .direct(masterURL)
     }
 
     func prepare(_ i: Int) async throws -> Source {
