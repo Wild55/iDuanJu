@@ -280,7 +280,13 @@ struct PlayerTouchCatcher: UIViewRepresentable {
             tapped(at: g.location(in: view), in: view)
         }
 
-        /// Single tap now; second tap within 0.3 s near the first = double tap; side streak keeps seeking.
+        /// Single tap now; second tap near the first = double tap; side streak keeps seeking.
+        /// Window 0.45 s (1.0.55, was 0.3): timing runs recognition-to-
+        /// recognition and tap.require(toFail: longPress) defers each
+        /// recognition to finger-up, so a natural double tap with a
+        /// slightly long press per tap exceeded 0.3 s and degraded into
+        /// two singles that only flashed the chrome — paused users had
+        /// to double-tap several times to resume.
         private func tapped(at p: CGPoint, in view: UIView) {
             let x = p.x / max(1, view.bounds.width), now = Date()
             let side: Bool? = x < 1.0 / 3 ? false : (x > 2.0 / 3 ? true : nil)
@@ -290,7 +296,7 @@ struct PlayerTouchCatcher: UIViewRepresentable {
                 onDoubleTap(x); return
             }
             streak = nil
-            if let l = lastTap, now.timeIntervalSince(l.at) < 0.3, abs(l.x - x) < 0.2 {
+            if let l = lastTap, now.timeIntervalSince(l.at) < 0.45, abs(l.x - x) < 0.2 {
                 lastTap = nil
                 if let side { streak = (now.addingTimeInterval(0.7), side) }
                 onDoubleTap(x); return

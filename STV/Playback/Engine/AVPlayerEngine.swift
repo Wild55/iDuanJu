@@ -38,6 +38,12 @@ import UIKit
     private var keepUpObservation: NSKeyValueObservation?
     /// Play intent (1.0.47): with automaticallyWaitsToMinimizeStalling=false an empty buffer self-pauses to .paused; resume event-driven when data arrives instead of 1 s polling.
     private var playIntentRate: Float?
+    /// Explicit play() not yet actually playing (1.0.55): manual ▶ (and
+    /// the coordinator's already-gated auto-resume poke) must resume on
+    /// first data arrival, bypassing the 1.0.54 cushion hysteresis —
+    /// that gate is for unattended stall recovery only. Cleared when a
+    /// resume is issued, on pause() and on stop().
+    private var explicitPlayPending = false
     private var queuedStatusObservation: NSKeyValueObservation?
     private var currentItemObservation: NSKeyValueObservation?
     private var readyObservation: NSKeyValueObservation?
@@ -158,9 +164,11 @@ import UIKit
                 // (no frame at the new position yet) still starts fast.
                 // The keepUp observer and the coordinator tick remain as
                 // backstops if this gate never opens.
-                if self.hasRenderedFrame, self.currentTime > self.loadedStart + 0.5,
+                if !self.explicitPlayPending,
+                   self.hasRenderedFrame, self.currentTime > self.loadedStart + 0.5,
                    !item.isPlaybackLikelyToKeepUp,
                    self.bufferedUntil < self.currentTime + 2.0 { return }
+                self.explicitPlayPending = false
                 self.transport.suppress(for: 0.25)
                 self.player.playImmediately(atRate: rate)
             }
@@ -170,6 +178,7 @@ import UIKit
                 guard let self, self.generation == gen, item.isPlaybackLikelyToKeepUp,
                       let rate = self.playIntentRate, self.player.currentItem === item,
                       self.player.timeControlStatus != .playing else { return }
+                self.explicitPlayPending = false
                 self.transport.suppress(for: 0.25)
                 self.player.playImmediately(atRate: rate)
             }
@@ -460,6 +469,7 @@ import UIKit
     func play(rate: Double) {
         let r = safeAVRate(rate)
         playIntentRate = r
+        explicitPlayPending = player.timeControlStatus != .playing
         transport.expectPaused(false)
         transport.suppress()
         player.defaultRate = r
@@ -504,6 +514,7 @@ import UIKit
 
     func pause() {
         playIntentRate = nil
+        explicitPlayPending = false
         seekResumeIntent = false
         transport.expectPaused(true)
         transport.suppress()
@@ -585,6 +596,7 @@ import UIKit
 
     func stop() {
         playIntentRate = nil
+        explicitPlayPending = false
         bufferObservation = nil
         keepUpObservation = nil
         outstandingSeeks = []

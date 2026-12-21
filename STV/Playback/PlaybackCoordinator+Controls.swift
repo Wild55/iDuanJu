@@ -9,9 +9,24 @@ extension PlaybackCoordinator {
     // MARK: Controls
 
     func togglePause() {
-        // Interrupted: playback is already stopped whatever the button shows, so this tap means ▶.
+        // Manual toggle follows intent + actual engine state (1.0.55):
+        // - user-paused / failed / interrupted: this tap means ▶.
+        // - wants playback but the engine self-paused on an empty buffer
+        //   (stall, picture frozen, ⏸ icon still showing): this tap also
+        //   means ▶ — re-assert play now. The old rule required
+        //   !engine.isWaiting, so a stall tap fell through to
+        //   setPaused(wantsPlayback == true): it paused the intent AND
+        //   paused prefetch, the cushion never built, and the user had
+        //   to double-tap several times to get playback back.
+        // - wants playback and the engine is playing/waiting: ⏸.
         let failed = current.flatMap { errors[$0] } != nil
-        setPaused(failed || interrupted || (readyIndex != nil && engine.isPaused && !engine.isWaiting) ? false : wantsPlayback)
+        if failed || interrupted || !wantsPlayback {
+            setPaused(false)
+        } else if readyIndex != nil && engine.isPaused {
+            setPaused(false)
+        } else {
+            setPaused(true)
+        }
     }
 
     func setPaused(_ value: Bool) {
@@ -23,6 +38,17 @@ extension PlaybackCoordinator {
         } else { recoverInterruptedTransport = false }
         wantsPlayback = !value
         transportPaused = value
+        if !value {
+            // Explicit ▶ is highest priority (1.0.55): fresh stall
+            // budget and prefetch running, so the hysteresis/watchdog
+            // state from the stall the user is trying to escape cannot
+            // immediately re-pause or reopen under the manual play.
+            autoResumeStoppedSeconds = 0
+            midStallSeconds = 0
+            midStallTotalSeconds = 0
+            midStallSample = nil
+            setPrefetchPaused(false)
+        }
         if value {
             pipRestoreGraceUntil = .distantPast
             continuePiP = false
@@ -506,6 +532,9 @@ extension PlaybackCoordinator {
             // Segment-boundary stall: re-arm the s+1 chain (1.0.54) —
             // noteFirstFrame only fired on first frame / seek landing,
             // so mid-playback the next segment stayed cold.
+            // Prefetch must run while stalled (1.0.55): a prior toggle
+            // misroute could leave it paused, starving the cushion.
+            setPrefetchPaused(false)
             if let tok = prefetchTokens[i] { LocalHLSProxy.shared.noteFirstFrame(tok) }
             let sample = downloadProgressSample(i)
             midStallTotalSeconds += 0.25

@@ -795,7 +795,11 @@ struct PlayerScreen: View {
                 }
             }
             PlayerTouchCatcher(
-                playbackReady: co.readyIndex == i, edgeBackWidth: edgeBackWidth, speedMode: speedMode, locked: locked,
+                // Paused counts as ready for double-tap (1.0.55): during
+                // stall/recovery readyIndex can be nil, and gating the
+                // middle double-tap on it silently degraded resume taps
+                // to chrome flashes. Side seeks stay guarded in seek().
+                playbackReady: co.readyIndex == i || co.paused, edgeBackWidth: edgeBackWidth, speedMode: speedMode, locked: locked,
                 speedEnabled: !co.isLive,
                 onTap: handleTap,
                 onDoubleTap: handleDoubleTap,
@@ -1532,7 +1536,7 @@ struct PlayerScreen: View {
     /// Double tap: left third −10 s, right third +10 s, middle play / pause.
     private func handleDoubleTap(_ x: CGFloat) {
         guard !locked else { return }
-        if !co.isLive, x < 1.0 / 3 || x > 2.0 / 3 {
+        if !co.isLive && (x < 1.0 / 3 || x > 2.0 / 3) {
             let step = x > 2.0 / 3 ? 10 : -10, now = Date()
             // Same direction within the streak window adds up: +10, +20, +30 …
             let total = (seekRun.flatMap { now.timeIntervalSince($0.at) < 0.9 && ($0.total > 0) == (step > 0) ? $0.total : nil } ?? 0) + step
@@ -1780,10 +1784,17 @@ final class PlayerStatusBarModel: ObservableObject {
             }
             let m = NWPathMonitor()
             m.pathUpdateHandler = { [weak self] path in
+                // 1.0.55: availableInterfaces.first is often .other
+                // (VPN/utun) on a Wi-Fi phone, which rendered a globe.
+                // Ask the path which interface types it actually uses,
+                // in Wi-Fi > cellular > wired priority.
                 let status = path.status
-                let type = path.availableInterfaces.first?.type
+                let usesWiFi = path.usesInterfaceType(.wifi)
+                let usesCellular = path.usesInterfaceType(.cellular)
+                let usesWired = path.usesInterfaceType(.wiredEthernet)
                 Task { @MainActor [weak self] in
-                    self?.applyNetwork(status: status, type: type)
+                    self?.applyNetwork(status: status, usesWiFi: usesWiFi,
+                                       usesCellular: usesCellular, usesWired: usesWired)
                 }
             }
             m.start(queue: DispatchQueue(label: "stv.player.statusbar.net"))
@@ -1832,23 +1843,26 @@ final class PlayerStatusBarModel: ObservableObject {
         }
     }
 
-    private func applyNetwork(status: NWPath.Status, type: NWInterface.InterfaceType?) {
+    private func applyNetwork(status: NWPath.Status, usesWiFi: Bool,
+                              usesCellular: Bool, usesWired: Bool) {
         guard status == .satisfied else {
             networkSymbol = "wifi.slash"
             networkLabel = "无网络"
             return
         }
-        switch type {
-        case .wifi:
+        if usesWiFi {
             networkSymbol = "wifi"
             networkLabel = nil
-        case .cellular:
+        } else if usesCellular {
             networkSymbol = "antenna.radiowaves.left.and.right"
             networkLabel = "蜂窝"
-        case .wiredEthernet:
+        } else if usesWired {
             networkSymbol = "cable.connector"
             networkLabel = nil
-        default:
+        } else {
+            // Satisfied path over an unclassified interface (e.g. VPN
+            // tunnel with no typed underlay reported): keep the globe
+            // rather than claiming Wi-Fi/cellular we cannot prove.
             networkSymbol = "globe"
             networkLabel = nil
         }
