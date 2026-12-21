@@ -497,8 +497,16 @@ extension PlaybackCoordinator {
         // buffer / clock progress for 15 s (e.g. MPV segment connection died
         // across backgrounding) reopens at the same position instead of
         // buffering forever. Seek stalls have their own watchdog.
-        if hasFirstFrame, waiting, wantsPlayback, !interrupted, !backgrounded,
+        // Stall includes the AVPlayer self-pause flip (1.0.54): empty
+        // buffer drops to .paused, not waiting, and the old waiting-only
+        // condition let every paused tick reset the totals below — the
+        // 120 s cap never arrived and the stall loop ran forever.
+        if hasFirstFrame, waiting || engine.isPaused, wantsPlayback, !interrupted, !backgrounded,
            seekHold == nil, let i = readyIndex, let src = openedSource {
+            // Segment-boundary stall: re-arm the s+1 chain (1.0.54) —
+            // noteFirstFrame only fired on first frame / seek landing,
+            // so mid-playback the next segment stayed cold.
+            if let tok = prefetchTokens[i] { LocalHLSProxy.shared.noteFirstFrame(tok) }
             let sample = downloadProgressSample(i)
             midStallTotalSeconds += 0.25
             // Any byte progress on any path (tail-resume included) renews
@@ -514,7 +522,7 @@ extension PlaybackCoordinator {
             }
             midStallSample = (max(midStallSample?.bytes ?? 0, sample.bytes),
                               max(midStallSample?.bufferedUntil ?? 0, sample.bufferedUntil), t)
-            if midStallSeconds >= 15 || midStallTotalSeconds >= 120 {
+            if midStallSeconds >= 15 || midStallTotalSeconds >= 60 {
                 midStallSeconds = 0
                 midStallTotalSeconds = 0
                 midStallSample = nil
@@ -523,9 +531,18 @@ extension PlaybackCoordinator {
                 return
             }
         } else if midStallSeconds > 0 || midStallSample != nil {
+            // Decay, don't reset (1.0.54): waiting<->paused flips must
+            // not erase the stall total. Only ~2 s of stable playing
+            // (clock advancing) fully resets; otherwise the total
+            // decays at quarter rate so a genuine recovery still
+            // clears it, but a stall loop accumulates to the cap.
             midStallSeconds = 0
-            midStallTotalSeconds = 0
-            midStallSample = nil
+            if stablePlayingTicks >= 8 {
+                midStallTotalSeconds = 0
+                midStallSample = nil
+            } else {
+                midStallTotalSeconds = max(0, midStallTotalSeconds - 0.0625)
+            }
         }
         // Mid-playback black-screen watchdog (#87): if audio/clock keeps advancing while the inline video surface
         // lost its compositor or video track, rebuild the surface in-place first, then failover at the same timestamp.
