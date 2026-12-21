@@ -1,4 +1,6 @@
 import SwiftUI
+import Combine
+import Network
 import AVFoundation
 import AVKit
 import UIKit
@@ -1046,6 +1048,14 @@ struct PlayerScreen: View {
         let leadSide = layoutMetrics.isTabletCanvas ? max(ins.leading + 12, 24) : (max(ins.leading, ins.trailing, 64) + 2)
         let trailSide = layoutMetrics.isTabletCanvas ? max(ins.trailing + 12, 24) : (max(ins.leading, ins.trailing, 64) + 2)
         return VStack(spacing: 0) {
+            // Landscape status bar (1.0.54): time centered, network
+            // left, battery right; follows chrome via the enclosing
+            // ChromeFade, monitors run only while visible.
+            PlayerLandscapeStatusBar(visible: chrome)
+                .padding(.leading, max(ins.leading, 24))
+                .padding(.trailing, max(ins.trailing, 24))
+                .padding(.top, 6)
+                .opacity(dim)
             LiquidGlassGroup(spacing: 10) {
                 HStack(spacing: 10) {
                     PlayerIconButton(symbol: "chevron.left", label: "返回") { exitPlayer() }
@@ -1093,7 +1103,7 @@ struct PlayerScreen: View {
                 }
             }
             .frame(height: 44)
-            .padding(.leading, leadSide).padding(.trailing, trailSide).padding(.top, max(ins.top, 16))
+            .padding(.leading, leadSide).padding(.trailing, trailSide).padding(.top, 2)
             Spacer(minLength: 0)
             if let i = co.current, co.episodes.indices.contains(i) {
                 VStack(spacing: 12) {
@@ -1691,3 +1701,156 @@ struct PlayerScreen: View {
     }
 }
 
+
+// MARK: - Landscape status bar (1.0.54)
+
+/// Self-drawn status bar for landscape playback: the system bar stays
+/// hidden in landscape (StatusBarGate), so time (center), network
+/// (left) and battery (right) are rendered here, following the
+/// controls' chrome visibility via the enclosing ChromeFade.
+struct PlayerLandscapeStatusBar: View {
+    let visible: Bool
+    @StateObject private var model = PlayerStatusBarModel()
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: 6) {
+                Image(systemName: model.networkSymbol)
+                    .font(.system(size: 13, weight: .semibold))
+                if let label = model.networkLabel {
+                    Text(label).font(.system(size: 12, weight: .semibold))
+                }
+                Spacer(minLength: 0)
+                if let pct = model.batteryPercent {
+                    Text("\(pct)%").font(.system(size: 12, weight: .semibold))
+                }
+                Image(systemName: model.batterySymbol)
+                    .font(.system(size: 15, weight: .regular))
+            }
+            Text(model.timeText)
+                .font(.system(size: 13, weight: .semibold))
+        }
+        .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.55), radius: 2)
+        .frame(height: 20)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .onAppear { model.setActive(visible) }
+        .onDisappear { model.setActive(false) }
+        .compatOnChange(of: visible) { model.setActive($0) }
+    }
+}
+
+@MainActor
+final class PlayerStatusBarModel: ObservableObject {
+    @Published private(set) var timeText = ""
+    @Published private(set) var networkSymbol = "wifi.slash"
+    @Published private(set) var networkLabel: String?
+    @Published private(set) var batteryPercent: Int?
+    @Published private(set) var batterySymbol = "battery.100"
+
+    private var timer: Timer?
+    private var monitor: NWPathMonitor?
+    private var batteryObservers: [NSObjectProtocol] = []
+    private var active = false
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    func setActive(_ on: Bool) {
+        guard on != active else { if on { refresh() }; return }
+        active = on
+        if on {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            refresh()
+            let t = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshTime() }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+            let center = NotificationCenter.default
+            for name in [UIDevice.batteryLevelDidChangeNotification,
+                         UIDevice.batteryStateDidChangeNotification] {
+                batteryObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refreshBattery() }
+                })
+            }
+            let m = NWPathMonitor()
+            m.pathUpdateHandler = { [weak self] path in
+                let status = path.status
+                let type = path.availableInterfaces.first?.type
+                Task { @MainActor [weak self] in
+                    self?.applyNetwork(status: status, type: type)
+                }
+            }
+            m.start(queue: DispatchQueue(label: "stv.player.statusbar.net"))
+            monitor = m
+        } else {
+            timer?.invalidate()
+            timer = nil
+            monitor?.cancel()
+            monitor = nil
+            for o in batteryObservers { NotificationCenter.default.removeObserver(o) }
+            batteryObservers = []
+        }
+    }
+
+    private func refresh() {
+        refreshTime()
+        refreshBattery()
+    }
+
+    private func refreshTime() {
+        timeText = Self.timeFormatter.string(from: Date())
+    }
+
+    private func refreshBattery() {
+        let device = UIDevice.current
+        let level = device.batteryLevel
+        if level >= 0 {
+            batteryPercent = Int((level * 100).rounded())
+        } else {
+            batteryPercent = nil
+        }
+        if device.batteryState == .charging || device.batteryState == .full {
+            batterySymbol = "battery.100.bolt"
+        } else if level < 0 {
+            batterySymbol = "battery.100"
+        } else if level >= 0.875 {
+            batterySymbol = "battery.100"
+        } else if level >= 0.625 {
+            batterySymbol = "battery.75"
+        } else if level >= 0.375 {
+            batterySymbol = "battery.50"
+        } else if level >= 0.125 {
+            batterySymbol = "battery.25"
+        } else {
+            batterySymbol = "battery.0"
+        }
+    }
+
+    private func applyNetwork(status: NWPath.Status, type: NWInterface.InterfaceType?) {
+        guard status == .satisfied else {
+            networkSymbol = "wifi.slash"
+            networkLabel = "无网络"
+            return
+        }
+        switch type {
+        case .wifi:
+            networkSymbol = "wifi"
+            networkLabel = nil
+        case .cellular:
+            networkSymbol = "antenna.radiowaves.left.and.right"
+            networkLabel = "蜂窝"
+        case .wiredEthernet:
+            networkSymbol = "cable.connector"
+            networkLabel = nil
+        default:
+            networkSymbol = "globe"
+            networkLabel = nil
+        }
+    }
+}

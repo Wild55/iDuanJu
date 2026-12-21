@@ -150,6 +150,17 @@ import UIKit
                 guard let self, self.generation == gen, !item.isPlaybackBufferEmpty,
                       let rate = self.playIntentRate, self.player.currentItem === item,
                       self.player.timeControlStatus != .playing else { return }
+                // Stall hysteresis (1.0.54): mid-playback, bufferEmpty
+                // flipping false means *some* data, not enough — resuming
+                // on it re-emptied within a second and self-paused again
+                // (frequent stall / auto-pause loop). Require a cushion
+                // once a frame has rendered; first play / seek landing
+                // (no frame at the new position yet) still starts fast.
+                // The keepUp observer and the coordinator tick remain as
+                // backstops if this gate never opens.
+                if self.hasRenderedFrame, self.currentTime > self.loadedStart + 0.5,
+                   !item.isPlaybackLikelyToKeepUp,
+                   self.bufferedUntil < self.currentTime + 2.0 { return }
                 self.transport.suppress(for: 0.25)
                 self.player.playImmediately(atRate: rate)
             }
@@ -467,7 +478,7 @@ import UIKit
     private func restoreForwardBufferWhenPlaying(gen: Int) {
         guard !prefersLowLatency else { return }
         Task { @MainActor [weak self] in
-            for _ in 0..<240 {
+            for step in 0..<240 {
                 guard let self, self.generation == gen, let item = self.player.currentItem else { return }
                 if item.preferredForwardBufferDuration >= 6 { return }
                 // Delayed + capped (1.0.52b): raising to 12 s made
@@ -476,7 +487,13 @@ import UIKit
                 // and churning the urgent gate every segment. 6 s (~one
                 // segment, joining the chain feed) after 6 s of playback;
                 // the prefetcher owns the multi-segment lead.
-                if self.hasRenderedFrame, self.currentTime > self.loadedStart + 6 {
+                // Fallback (1.0.54): a stall-heavy start/seek may never
+                // advance 6 s past loadedStart, leaving the 1 s buffer
+                // in place for good — every segment then empties and
+                // self-pauses. Restore after ~10 s with a frame up
+                // regardless of clock progress.
+                if self.hasRenderedFrame,
+                   self.currentTime > self.loadedStart + 6 || step >= 40 {
                     item.preferredForwardBufferDuration = 6
                     return
                 }

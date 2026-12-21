@@ -394,8 +394,17 @@ extension PlaybackCoordinator {
         if wantsPlayback, !interrupted, !backgrounded, readyIndex != nil, readyIndex == current, stopped || waitingStuck,
            current.flatMap({ errors[$0] }) == nil,
            isLive || duration <= 0 || t < duration - 0.5 {
+            // Stall hysteresis (1.0.54): poking play every 1 s into an
+            // empty buffer started on the first bytes, re-emptied and
+            // self-paused again — the frequent stall/auto-pause loop.
+            // Mid-playback, resume once a ~2 s cushion exists; poke
+            // anyway after 5 s so a stream that never reports a lead
+            // (live, odd ranges) cannot park forever. Prefetch stays
+            // unpaused while waiting so the cushion can actually build.
+            setPrefetchPaused(false)
             autoResumeStoppedSeconds += 0.25
-            if autoResumeStoppedSeconds >= 1.0 {
+            let cushionReady = !hasFirstFrame || isLive || buffered >= t + 2.0
+            if cushionReady && autoResumeStoppedSeconds >= 1.0 || autoResumeStoppedSeconds >= 5.0 {
                 autoResumeStoppedSeconds = 0
                 play()
             }
