@@ -446,6 +446,18 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var pipRestartGeneration = 0
     /// Deferred background policy while automatic PiP may still be starting (1.0.57).
     var backgroundPolicyTask: Task<Void, Never>?
+    /// PiP pause disambiguation (1.0.58): AVKit's ±10 / scrub seek can
+    /// drop AVPlayer.rate to 0 mid-seek, which the transport observer
+    /// reports exactly like the PiP pause button. Applying it at once
+    /// flipped wantsPlayback off and stopped prefetch, so the seek
+    /// landed paused and never resumed. The pause is confirmed after a
+    /// short window instead: a position jump in the window means it was
+    /// a seek, no jump means the user really paused.
+    var pipPauseConfirmTask: Task<Void, Never>?
+    var pipPauseConfirmGeneration = 0
+    /// Episode index sampled by the previous tick, so an external-seek
+    /// clock jump is never read across an episode change (1.0.58).
+    var lastTickReadyIndex: Int?
     let suppliedEngine: PlayerEngine?
     let sourceResolver: ((Int) async throws -> Source)?
     var lastAdvanceWasAuto = false
@@ -594,6 +606,21 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         c.playCommand.addTarget(self, action: #selector(remotePlay))
         c.pauseCommand.addTarget(self, action: #selector(remotePause))
         c.togglePlayPauseCommand.addTarget(self, action: #selector(remoteToggle))
+        // Skip / scrub commands (1.0.58): lock-screen, headset and (where
+        // AVKit routes them here) PiP ±10 + progress-bar seeks must land
+        // in the coordinator seek path — seekHold, urgent target-segment
+        // prefetch, seek watchdog and the post-seek play re-assert —
+        // instead of seeking AVPlayer directly with none of that. Seeks
+        // AVKit still issues straight to the player are adopted by the
+        // tick jump detector / pause confirmation in Controls.
+        c.skipForwardCommand.isEnabled = true
+        c.skipForwardCommand.preferredIntervals = [10]
+        c.skipForwardCommand.addTarget(self, action: #selector(remoteSkipForward))
+        c.skipBackwardCommand.isEnabled = true
+        c.skipBackwardCommand.preferredIntervals = [10]
+        c.skipBackwardCommand.addTarget(self, action: #selector(remoteSkipBackward))
+        c.changePlaybackPositionCommand.isEnabled = true
+        c.changePlaybackPositionCommand.addTarget(self, action: #selector(remoteChangePosition))
     }
 
     func publishNowPlaying() {
@@ -654,6 +681,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pipRestartTask = nil
         backgroundPolicyTask?.cancel()
         backgroundPolicyTask = nil
+        pipPauseConfirmGeneration += 1
+        pipPauseConfirmTask?.cancel()
+        pipPauseConfirmTask = nil
         sleepMode = 0
         onSleepTriggered = nil
         save(force: true)
@@ -676,7 +706,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         mpvInstance = nil
         if sharedCommandsRegistered {
             let c = MPRemoteCommandCenter.shared()
-            [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand].forEach { $0.removeTarget(self) }
+            [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand,
+             c.skipForwardCommand, c.skipBackwardCommand, c.changePlaybackPositionCommand].forEach { $0.removeTarget(self) }
             sharedCommandsRegistered = false
             if AppAudioArbiter.shared.canClearNowPlaying(for: .video) {
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = nil

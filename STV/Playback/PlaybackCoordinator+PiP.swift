@@ -435,4 +435,30 @@ extension PlaybackCoordinator {
         return .success
     }
 
+    // Skip / scrub (1.0.58): route through the coordinator seek so
+    // seekHold, urgent target prefetch, the seek watchdog and the
+    // post-seek play re-assert all apply, and a playing seek lands
+    // playing while a paused seek stays paused (seek(fraction:) only
+    // re-asserts under wantsPlayback).
+    @objc func remoteSkipForward(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        guard !isLive, duration > 0 else { return .commandFailed }
+        let interval: Double = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
+        seek(by: interval)
+        return .success
+    }
+
+    @objc func remoteSkipBackward(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        guard !isLive, duration > 0 else { return .commandFailed }
+        let interval: Double = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
+        seek(by: -interval)
+        return .success
+    }
+
+    @objc func remoteChangePosition(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        guard !isLive, duration > 0,
+              let positionEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+        seek(fraction: positionEvent.positionTime / duration)
+        return .success
+    }
+
 }

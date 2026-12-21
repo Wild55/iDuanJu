@@ -30,6 +30,11 @@ extension PlaybackCoordinator {
     }
 
     func setPaused(_ value: Bool) {
+        // Any explicit transport decision supersedes a pending PiP
+        // pause confirmation (1.0.58).
+        pipPauseConfirmGeneration += 1
+        pipPauseConfirmTask?.cancel()
+        pipPauseConfirmTask = nil
         pausedByBackground = false
         let wasInterrupted = interrupted
         if !value {
@@ -100,8 +105,82 @@ extension PlaybackCoordinator {
                 if playing { target.pause() }
                 return
             }
+            if !playing, self.pipActive, self.wantsPlayback, !self.interrupted,
+               self.seekHold == nil, self.seekTask == nil, self.pendingSeekTarget == nil {
+                // PiP pause-or-seek (1.0.58): AVKit's ±10 / scrub seek
+                // can set rate 0 mid-seek, indistinguishable here from
+                // the pause button. Confirm after a short window
+                // instead of flipping intent at once — that flip
+                // stopped prefetch and left the seek landed paused
+                // forever. A coordinator seek already in flight keeps
+                // the immediate path, so pausing during our own seek
+                // still wins at once.
+                self.schedulePiPPauseConfirm()
+                return
+            }
             self.setPaused(!playing)
         }
+    }
+
+    /// Confirm a PiP rate-0 report (1.0.58): if the clock jumped in the
+    /// window it was an AVKit seek — adopt it and keep playing; if the
+    /// player is still parked at the same position it was the pause
+    /// button — apply the pause then. A real pause is delayed by the
+    /// window only; the PiP icon is system-drawn and already shows ▶.
+    func schedulePiPPauseConfirm() {
+        pipPauseConfirmGeneration += 1
+        let generation: Int = pipPauseConfirmGeneration
+        let token: UUID = activation
+        let baseline: Double = engine.currentTime
+        let tickBaseline: Double = lastTickTime
+        pipPauseConfirmTask?.cancel()
+        pipPauseConfirmTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard let self, !Task.isCancelled,
+                  self.pipPauseConfirmGeneration == generation,
+                  self.activation == token else { return }
+            self.pipPauseConfirmTask = nil
+            guard self.wantsPlayback, !self.interrupted, self.readyIndex != nil else { return }
+            let now: Double = self.engine.currentTime
+            let jumped: Bool = abs(now - baseline) > 2.5
+                || (tickBaseline >= 0 && abs(now - tickBaseline) > 2.5)
+            if jumped || self.seekHold != nil {
+                // It was a seek (the tick jump detector may already
+                // have adopted it and set the hold). Keep intent,
+                // re-aim prefetch/watchdog at the landing point and
+                // re-assert play if the seek settled paused.
+                if self.seekHold == nil { self.adoptExternalSeek(to: now) }
+                if self.engine.isPaused { self.play() }
+                return
+            }
+            if self.engine.isPaused {
+                self.setPaused(true)
+            }
+        }
+    }
+
+    /// Adopt a seek AVKit issued straight to AVPlayer (PiP ±10 / scrub
+    /// that bypassed the remote commands, 1.0.58): same bookkeeping as
+    /// a coordinator seek minus issuing the seek itself — hold the
+    /// clock at the target, urgent-prefetch the target segment, arm
+    /// the seek watchdog, and resume if playback was wanted. A paused
+    /// external seek stays paused (play only under wantsPlayback).
+    func adoptExternalSeek(to target: Double) {
+        guard readyIndex != nil, duration > 0, !isLive else { return }
+        let clamped: Double = max(0, min(duration, target))
+        let now: CFTimeInterval = CACurrentMediaTime()
+        (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
+        seekHold = (clamped, now + 3.0, now + 10.0)
+        clockAnchor = (clamped, now, engine.currentTime)
+        clock.update { $0.time = clamped }
+        if let i = readyIndex ?? current, let src = openedSource ?? prepared[i] {
+            armSeekWatchdog(i, src: src, target: clamped, token: activation)
+        }
+        updatePrefetch(at: clamped, force: true)
+        if wantsPlayback, !interrupted, engine.isPaused {
+            play()
+        }
+        publishNowPlaying()
     }
 
     func resumeIfRequested() {
@@ -530,6 +609,22 @@ extension PlaybackCoordinator {
         let buffered = engine.bufferedUntil
         let waiting = engine.isWaiting
         let inFlightSeek = seekTask != nil || pendingSeekTarget != nil || engine.isSeeking
+        // External-seek adoption (1.0.58): AVKit PiP ±10 / scrub can
+        // seek AVPlayer directly, bypassing seek(fraction:) — no
+        // seekHold, no urgent target prefetch, no seek watchdog, and
+        // the landing could settle paused with nobody re-asserting
+        // play. A clock jump between ticks with no coordinator seek in
+        // flight, same episode, PiP up, is that seek: adopt it. Normal
+        // advance per 0.25 s tick stays well under the threshold even
+        // at 3x; a false adopt only re-aims prefetch at the playhead.
+        if pipActive || continuePiP, hasFirstFrame, !isLive,
+           seekHold == nil, seekTask == nil, pendingSeekTarget == nil,
+           lastTickTime >= 0, lastTickReadyIndex == readyIndex, openedIndex == readyIndex {
+            let jump: Double = t - lastTickTime
+            if jump > 2.5 || jump < -2.5 {
+                adoptExternalSeek(to: t)
+            }
+        }
         var shown = t
         if let hold = seekHold {
             let now = CACurrentMediaTime()
@@ -670,6 +765,7 @@ extension PlaybackCoordinator {
             }
         }
         lastTickTime = t
+        lastTickReadyIndex = readyIndex
         if stopped && !wantsPlayback && seekHold == nil && seekTask == nil {
             pauseTimer()
             return
