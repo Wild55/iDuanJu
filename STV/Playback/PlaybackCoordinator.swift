@@ -428,6 +428,11 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// teardown cannot deactivate the session out from under a newly mounted player.
     static var activeAudioOwners: Set<ObjectIdentifier> = []
     var continuePiP = false
+    /// Bounded retry loop that restarts PiP after a reopen killed the window (1.0.57).
+    var pipRestartTask: Task<Void, Never>?
+    var pipRestartGeneration = 0
+    /// Deferred background policy while automatic PiP may still be starting (1.0.57).
+    var backgroundPolicyTask: Task<Void, Never>?
     let suppliedEngine: PlayerEngine?
     let sourceResolver: ((Int) async throws -> Source)?
     var lastAdvanceWasAuto = false
@@ -632,6 +637,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         sleepTimerTask = nil
         mediaPrefetchTask?.cancel()
         mediaPrefetchTask = nil
+        pipRestartTask?.cancel()
+        pipRestartTask = nil
+        backgroundPolicyTask?.cancel()
+        backgroundPolicyTask = nil
         sleepMode = 0
         onSleepTriggered = nil
         save(force: true)

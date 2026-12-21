@@ -11,8 +11,23 @@ extension PlaybackCoordinator {
     /// (Re)build the PiP controller when the active core's picture route changes.
     func refreshPiP() {
         let id = engine.pipIdentity
-        guard id != pipIdentity else { return }
-        guard !pipActive else { return }                 // never swap under a live PiP window
+        if id == pipIdentity {
+            // Same playerLayer (1.0.57): a reopen replaces the item under
+            // the SAME layer, so identity never changes and the old early
+            // return meant a window the system stopped during the load was
+            // never restarted — isPictureInPicturePossible staying true
+            // fires no KVO, and flipping during the load was dropped by
+            // the readyIndex guard. Drive the restart explicitly.
+            if continuePiP { schedulePiPRestart() }
+            return
+        }
+        guard !pipActive else {
+            // Identity changed under a live window: never swap the
+            // controller now, but mark the handover so didStop rebuilds
+            // and restarts instead of treating it as a user close.
+            continuePiP = true
+            return
+        }
         pipIdentity = id
         pipObservation = nil
         pip?.delegate = nil
@@ -26,14 +41,16 @@ extension PlaybackCoordinator {
         controller.delegate = self
         controller.canStartPictureInPictureAutomaticallyFromInline = true
         pip = controller
+        if continuePiP { schedulePiPRestart() }
         pipObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] controller, _ in
             Task { @MainActor in
                 guard self?.pip === controller else { return }
                 self?.pipPossible = controller.isPictureInPicturePossible
-                if let self, self.continuePiP, self.wantsPlayback, self.readyIndex != nil,
-                   controller.isPictureInPicturePossible, self.backgrounded {
-                    self.continuePiP = false
-                    controller.startPictureInPicture()
+                // A possible-flip is only one of several restart signals
+                // (1.0.57); the bounded loop also covers no-flip and
+                // flip-during-load, so just (re)arm it here.
+                if let self, self.continuePiP, controller.isPictureInPicturePossible {
+                    self.schedulePiPRestart()
                 }
             }
         }
@@ -43,6 +60,7 @@ extension PlaybackCoordinator {
         guard let pip else { return }
         if pip.isPictureInPictureActive {
             continuePiP = false
+            cancelPiPRestart()
             restoringPiP = true
             pipActive = false
             pip.stopPictureInPicture()
@@ -52,7 +70,61 @@ extension PlaybackCoordinator {
         }
     }
 
+    func cancelPiPRestart() {
+        pipRestartGeneration += 1
+        pipRestartTask?.cancel()
+        pipRestartTask = nil
+    }
+
+    /// Restart PiP after a reopen / episode change stopped the window
+    /// (1.0.57). Polls instead of relying on an
+    /// isPictureInPicturePossible flip: the flip may never come (same
+    /// playerLayer, possible stayed true) or may have fired while
+    /// readyIndex was still nil during the load. Bounded: at most 3 start
+    /// attempts over ~60 s, then the handover is abandoned cleanly.
+    /// Only runs while continuePiP is set, which only a live window at
+    /// activate() time sets — a user close after a successful restart
+    /// has continuePiP == false and still pauses (handlePiPDidStop).
+    func schedulePiPRestart() {
+        guard continuePiP, backgrounded, pipRestartTask == nil else { return }
+        pipRestartGeneration += 1
+        let generation: Int = pipRestartGeneration
+        pipRestartTask = Task { [weak self] in
+            var startAttempts: Int = 0
+            var lastStartAt: Date = .distantPast
+            for _ in 0..<120 {
+                guard let self, !Task.isCancelled, self.pipRestartGeneration == generation,
+                      self.continuePiP, self.backgrounded, !self.restoringPiP else { break }
+                if self.pip?.isPictureInPictureActive == true {
+                    self.continuePiP = false
+                    break
+                }
+                if self.pip == nil || self.engine.pipIdentity != self.pipIdentity {
+                    if !self.pipActive { self.refreshPiP() }
+                } else if let controller: AVPictureInPictureController = self.pip,
+                          controller.isPictureInPicturePossible,
+                          self.wantsPlayback, !self.interrupted, self.readyIndex != nil,
+                          startAttempts < 3, Date().timeIntervalSince(lastStartAt) >= 2 {
+                    startAttempts += 1
+                    lastStartAt = Date()
+                    controller.startPictureInPicture()
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            guard let self, self.pipRestartGeneration == generation else { return }
+            self.pipRestartTask = nil
+            if self.continuePiP, self.backgrounded, self.pip?.isPictureInPictureActive != true {
+                // Load never became PiP-possible (or starts kept failing):
+                // abandon the handover instead of leaving continuePiP set
+                // forever, which would block background policy and engine
+                // failover on every later path.
+                self.cancelPiPHandover()
+            }
+        }
+    }
+
     func cancelPiPHandover() {
+        cancelPiPRestart()
         guard continuePiP else { return }
         continuePiP = false
         engine.setPiPActive(false)
@@ -67,10 +139,23 @@ extension PlaybackCoordinator {
         restoringPiP = false
         pipRestoreGraceUntil = .distantPast
         pipActive = true
+        continuePiP = false
+        cancelPiPRestart()
+        backgroundPolicyTask?.cancel()
+        backgroundPolicyTask = nil
         engine.setPiPActive(true)
+        // Undo a background policy that ran before this callback (1.0.57):
+        // background-audio-only detached the playerLayer and prefetch was
+        // paused, so the window started over a dead surface / starved
+        // segments and stalled out.
+        engine.setBackgroundAudioOnly(false)
+        setPrefetchPaused(false)
+        syncPiPSubtitleSelection()
         if pausedByBackground {
             pausedByBackground = false
             setPaused(false)
+        } else {
+            resumeIfRequested()
         }
     }
 
@@ -78,6 +163,13 @@ extension PlaybackCoordinator {
         guard controller === pip else { return }
         pipActive = false
         restoringPiP = false
+        if continuePiP, backgrounded {
+            // Handover restart rejected (1.0.57): keep continuePiP and the
+            // renderer alive; the bounded restart loop retries (max 3
+            // starts) instead of the window simply never coming back.
+            schedulePiPRestart()
+            return
+        }
         engine.setPiPActive(false)
         continuePiP = false
         if !backgrounded { pipError = error.localizedDescription }
@@ -115,9 +207,15 @@ extension PlaybackCoordinator {
         if continuePiP {
             // Keep the replacement renderer alive until its own PiP controller starts. Clearing
             // this flag here can tear down the newly loaded video while still backgrounded.
-            if readyIndex != nil { refreshPiP() }
+            // readyIndex is usually nil here — the stop lands mid-load
+            // (1.0.57). The old readyIndex gate skipped the refresh and
+            // nothing later restarted the window; the restart loop waits
+            // for the load instead.
+            refreshPiP()
+            schedulePiPRestart()
         } else {
             engine.setPiPActive(false)
+            syncPiPSubtitleSelection()
             if !wasRestoring {
                 setPaused(true)
             } else {
@@ -138,8 +236,37 @@ extension PlaybackCoordinator {
         backgroundedAt = Date()
         save(force: true)
         LibraryStore.shared.flush()
+        backgroundPolicyTask?.cancel()
+        backgroundPolicyTask = nil
+        if pipActive || continuePiP || pip?.isPictureInPictureActive == true {
+            pausedByBackground = false
+            return
+        }
+        if pipPossible, wantsPlayback, !paused {
+            // Automatic PiP race (1.0.57): willStart may not have arrived
+            // yet. Pausing now (backgroundPlay off) or detaching the
+            // playerLayer for background audio (on) can prevent the
+            // automatic start entirely — the window simply never appears.
+            // Give AVKit a short grace window; if no PiP starts, apply
+            // the normal background policy unchanged.
+            backgroundPolicyTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard let self, !Task.isCancelled, self.backgrounded,
+                      !self.pipActive, !self.continuePiP,
+                      self.pip?.isPictureInPictureActive != true else { return }
+                self.backgroundPolicyTask = nil
+                self.applyBackgroundPolicy()
+            }
+            return
+        }
+        applyBackgroundPolicy()
+    }
+
+    /// Background policy when no PiP is (or becomes) active: background
+    /// audio if enabled, otherwise pause and remember to resume.
+    func applyBackgroundPolicy() {
         let allowBackgroundAudio = UserDefaults.standard.bool(forKey: "stv.player.backgroundPlay")
-        if !pipActive && !continuePiP && pip?.isPictureInPictureActive != true && !paused {
+        if !paused {
             if allowBackgroundAudio {
                 pausedByBackground = false
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -152,13 +279,19 @@ extension PlaybackCoordinator {
             }
         } else {
             pausedByBackground = false
-            if !pipActive && !continuePiP { setPrefetchPaused(true) }
+            setPrefetchPaused(true)
         }
     }
 
     /// Fires before the foreground frame is composited so the inline player never flashes the PiP placeholder pill.
     func willEnterForeground() {
         LocalHLSProxy.shared.ensureListeningAsync()
+        backgroundPolicyTask?.cancel()
+        backgroundPolicyTask = nil
+        // A pending PiP handover restart must not fire over the inline
+        // player once the user is back in the app (1.0.57).
+        cancelPiPRestart()
+        continuePiP = false
         engine.setBackgroundAudioOnly(false)
         if pip?.isPictureInPictureActive == true || pipActive {
             pausedByBackground = false

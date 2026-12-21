@@ -284,6 +284,7 @@ extension PlaybackCoordinator {
         clock.update { $0 = PlaybackSample(time: 0, duration: isLive ? 0 : Double(episodes[nextIndex].duration)) }
         audioOptions = []; subtitleOptions = []; audioSelected = nil; subtitleSelected = nil
         attachExternalSubtitles(for: nextIndex)
+        syncPiPSubtitleSelection()
         if let nextSrc {
             thumbnails.attach(Self.thumbnailAsset(nextSrc, stream: chosen[nextIndex]))
             bindEngineLifecycleCallbacks(for: nextIndex, src: nextSrc, container: nextContainer, engine: engine, token: token)
@@ -493,7 +494,7 @@ extension PlaybackCoordinator {
         }
         errors[i] = nil
         verifyTargets[i] = nil
-        let lease = backgrounded || pipActive ? PlaybackBackgroundLease() : nil
+        let lease = backgrounded || pipActive || continuePiP ? PlaybackBackgroundLease() : nil
         Task { [self] in
             defer { lease?.end() }
             guard activation == token else { return }
@@ -569,6 +570,7 @@ extension PlaybackCoordinator {
                 readyIndex = i
                 if continuePiP { engine.setPiPActive(true) }
                 refreshPiP()
+                syncPiPSubtitleSelection()
                 if wantsPlayback, !interrupted { play() }
                 waitingForMedia = wantsPlayback && !interrupted && !next.hasRenderedFrame
                 if !series.source.isDynamic { armWatchdog(i, src: src, token: token) }
@@ -659,7 +661,8 @@ extension PlaybackCoordinator {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard let self, !Task.isCancelled, self.activation == token, !self.hasFirstFrame else { return }
-                guard self.wantsPlayback, !self.interrupted, !self.backgrounded else { continue }
+                // PiP counts as foreground for stall recovery (1.0.57); pure background still never counts.
+                guard self.wantsPlayback, !self.interrupted, !self.backgrounded || self.pipActive || self.continuePiP else { continue }
                 let sample = self.downloadProgressSample(i)
                 // Byte progress on any path (tail-resume included) renews.
                 if (sample.lastByteAge.map { $0 < 2 } ?? false)
@@ -697,7 +700,8 @@ extension PlaybackCoordinator {
                 if abs(self.engine.currentTime - target) < 1.5, !self.engine.isWaiting, !self.engine.isSeeking {
                     return
                 }
-                guard self.wantsPlayback, !self.interrupted, !self.backgrounded else { continue }
+                // PiP counts as foreground for stall recovery (1.0.57); pure background still never counts.
+                guard self.wantsPlayback, !self.interrupted, !self.backgrounded || self.pipActive || self.continuePiP else { continue }
                 let sample = self.downloadProgressSample(i)
                 // Byte progress on any path (tail-resume included) renews.
                 if (sample.lastByteAge.map { $0 < 2 } ?? false)
@@ -989,6 +993,13 @@ extension PlaybackCoordinator {
     /// Returns `nil` when the user locked a core that cannot open `src` (so failover downgrades or errors without crossing cores).
     func chooseEngine(_ i: Int, _ src: Source, _ container: MediaContainer) -> PlayerEngine? {
         if let suppliedEngine { return suppliedEngine }
+        // Never hand a live PiP window to MPV (1.0.57): it has no PiP route
+        // (pipIdentity == nil), so an engine switch during PiP / PiP
+        // handover is exactly the window suddenly disappearing. Stay on
+        // AVPlayer even if it is in the failed set — the generic failure
+        // budget and the stream/line ladder still bound a truly
+        // undecodable source, and the error card is the no-choice end.
+        if pipActive || continuePiP { return av }
         let failed = attempts[i]?.engines ?? []
         let preferred = PlayerEngineSettings.preferred
         let order = engineOrder(for: i, src: src, container: container, preferred: preferred)
@@ -1001,6 +1012,10 @@ extension PlaybackCoordinator {
 
     func canTryOtherEngine(_ i: Int, _ src: Source, _ container: MediaContainer) -> Bool {
         guard suppliedEngine == nil else { return false }
+        // PiP / PiP handover: the other core is MPV, which cannot keep the
+        // window (1.0.57). Report no alternative so the ladder moves on to
+        // address refresh / stream / line instead of switching cores.
+        guard !pipActive, !continuePiP else { return false }
         let preferred = PlayerEngineSettings.preferred
         guard !PlayerEngineSettings.isLocked(preferred) else { return false }
         let failed = attempts[i]?.engines ?? []

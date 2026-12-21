@@ -145,21 +145,63 @@ extension PlaybackCoordinator {
         // embedded subtitles keep theirs.
         let external = externalSubtitles.tracks
         let embedded = external.isEmpty ? st : st.filter { track in
-            !external.contains { ext in
-                track.title == ext.title || track.title.hasPrefix(ext.title + " ·")
-                    || (Self.isChineseSubtitle(track) && Self.isChineseSubtitle(ext)
-                        && (track.title.contains("繁") == ext.title.contains("繁"))
-                        && (track.title.contains("简") == ext.title.contains("简")))
-            }
+            !external.contains { ext in Self.subtitleTracksDuplicate(track, ext) }
         }
         let all = embedded + external
         if all != subtitleOptions { subtitleOptions = all }
         if engine.selectedAudio != audioSelected { audioSelected = engine.selectedAudio }
-        if externalSubtitles.selected != nil, engine.selectedSubtitle != nil {
+        // Inline, the host-drawn external track wins and the embedded
+        // rendition stays off (double subtitles / stall-misrender). In
+        // PiP the host layer cannot enter the window, so the embedded
+        // duplicate is selected instead — syncPiPSubtitleSelection owns
+        // that flip; do not kill it here every tech refresh (1.0.57).
+        if !pipActive, externalSubtitles.selected != nil, engine.selectedSubtitle != nil {
             engine.selectSubtitle(nil)
         }
+        syncPiPSubtitleSelection()
         let sel = externalSubtitles.selected ?? engine.selectedSubtitle
         if sel != subtitleSelected { subtitleSelected = sel }
+    }
+
+    /// Embedded rendition and external track carrying the same subtitle
+    /// (e.g. "繁體中文 · Chinese" in the manifest vs external "繁體中文").
+    static func subtitleTracksDuplicate(_ track: MediaTrack, _ ext: MediaTrack) -> Bool {
+        track.title == ext.title || track.title.hasPrefix(ext.title + " ·")
+            || (isChineseSubtitle(track) && isChineseSubtitle(ext)
+                && (track.title.contains("繁") == ext.title.contains("繁"))
+                && (track.title.contains("简") == ext.title.contains("简")))
+    }
+
+    /// PiP subtitles (1.0.57): the window shows only the AVPlayerLayer,
+    /// so host-drawn external subtitles never appear there. While PiP is
+    /// active, select the embedded legible rendition duplicating the
+    /// chosen external track so AVPlayer renders it inside the window;
+    /// on return to inline, deselect it again (host-drawn resumes, no
+    /// double subtitles). Routes with no embedded rendition at all
+    /// (Javrate 1.9.1 media-playlist + top-level subtitles, GetAV
+    /// menu-only mode) have nothing to select — synthesizing a master
+    /// for them is the old stall-prone route and is deliberately not
+    /// done here. User subtitles-off stays off in PiP.
+    func syncPiPSubtitleSelection() {
+        guard engine.kind == .avplayer else { return }
+        if pipActive, !restoringPiP {
+            if externalSubtitlesDisabled || subtitleSelected == nil {
+                if engine.selectedSubtitle != nil { engine.selectSubtitle(nil) }
+                return
+            }
+            guard let selectedExternal: Int = externalSubtitles.selected,
+                  let ext: MediaTrack = externalSubtitles.tracks.first(where: { $0.id == selectedExternal }) else {
+                return   // embedded-only selection already renders in PiP
+            }
+            let embedded: [MediaTrack] = engine.subtitleTracks
+            let match: MediaTrack? = embedded.first { track in Self.subtitleTracksDuplicate(track, ext) }
+                ?? (embedded.count == 1 ? embedded.first : nil)
+            if let match, engine.selectedSubtitle != match.id {
+                engine.selectSubtitle(match.id)
+            }
+        } else if externalSubtitles.selected != nil, engine.selectedSubtitle != nil {
+            engine.selectSubtitle(nil)
+        }
     }
 
     private static func isChineseSubtitle(_ track: MediaTrack) -> Bool {
@@ -417,7 +459,12 @@ extension PlaybackCoordinator {
         // play. Treat that as stopped for auto-resume (buffer ahead
         // required so a genuinely empty buffer is not poked every second).
         let waitingStuck = waiting && hasFirstFrame && buffered > t + 0.3
-        if wantsPlayback, !interrupted, !backgrounded, readyIndex != nil, readyIndex == current, stopped || waitingStuck,
+        // PiP is foreground-equivalent for stall recovery (1.0.57): the app
+        // is backgrounded while the window is up, so the plain !backgrounded
+        // gate left a PiP stall self-paused forever until the system took
+        // the window away. Pure background (no PiP) keeps the old behaviour.
+        let pipForegroundEquivalent: Bool = pipActive || continuePiP
+        if wantsPlayback, !interrupted, !backgrounded || pipForegroundEquivalent, readyIndex != nil, readyIndex == current, stopped || waitingStuck,
            current.flatMap({ errors[$0] }) == nil,
            isLive || duration <= 0 || t < duration - 0.5 {
             // Stall hysteresis (1.0.54): poking play every 1 s into an
@@ -527,7 +574,7 @@ extension PlaybackCoordinator {
         // buffer drops to .paused, not waiting, and the old waiting-only
         // condition let every paused tick reset the totals below — the
         // 120 s cap never arrived and the stall loop ran forever.
-        if hasFirstFrame, waiting || engine.isPaused, wantsPlayback, !interrupted, !backgrounded,
+        if hasFirstFrame, waiting || engine.isPaused, wantsPlayback, !interrupted, !backgrounded || pipForegroundEquivalent,
            seekHold == nil, let i = readyIndex, let src = openedSource {
             // Segment-boundary stall: re-arm the s+1 chain (1.0.54) —
             // noteFirstFrame only fired on first frame / seek landing,
