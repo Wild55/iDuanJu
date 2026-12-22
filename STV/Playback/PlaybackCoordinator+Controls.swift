@@ -208,6 +208,18 @@ extension PlaybackCoordinator {
                     self.pipPauseConfirmTask = nil
                     return
                 }
+                if waited >= 2.0, self.engine.bufferedUntil <= now + 0.5, waited < 6.0 {
+                    // Normal-playback stall (user video 1.0.60): PiP
+                    // playing on its own self-pauses on an empty
+                    // buffer and the icon flaps pause/play. Forcing
+                    // play() here sets explicitPlayPending, bypassing
+                    // the cushion hysteresis, so it restarts on the
+                    // first bytes, re-empties and self-pauses again.
+                    // Empty buffer at the playhead is a stall, not a
+                    // landed seek: keep polling for data/evidence up
+                    // to 6 s instead of poking play into nothing.
+                    continue
+                }
                 if waited >= 2.0 {
                     // Stationary, paused, no seek evidence YET
                     // (1.0.61): this is exactly a cold-segment PiP
@@ -864,8 +876,15 @@ extension PlaybackCoordinator {
             // unpaused while waiting so the cushion can actually build.
             setPrefetchPaused(false)
             autoResumeStoppedSeconds += 0.25
-            let cushionReady = !hasFirstFrame || isLive || buffered >= t + 2.0
-            if cushionReady && autoResumeStoppedSeconds >= 1.0 || autoResumeStoppedSeconds >= 5.0 {
+            // PiP stall flap (1.0.61): resuming on a 2 s cushion in
+            // PiP re-emptied within a second on this CDN and the
+            // system icon jumped pause/play repeatedly. Require a
+            // deeper cushion in PiP and poke later; inline keeps
+            // the faster 2 s / 5 s behaviour.
+            let cushionNeeded: Double = pipForegroundEquivalent ? 3.0 : 2.0
+            let pokeAfter: Double = pipForegroundEquivalent ? 8.0 : 5.0
+            let cushionReady = !hasFirstFrame || isLive || buffered >= t + cushionNeeded
+            if cushionReady && autoResumeStoppedSeconds >= 1.0 || autoResumeStoppedSeconds >= pokeAfter {
                 autoResumeStoppedSeconds = 0
                 play()
             }
