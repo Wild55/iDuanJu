@@ -185,6 +185,7 @@ extension PlaybackCoordinator {
     }
 
     func handlePiPWillStart() {
+        logPiPSeek("willStart")
         restoringPiP = false
         pipRestoreGraceUntil = .distantPast
         pipActive = true
@@ -233,6 +234,7 @@ extension PlaybackCoordinator {
 
     func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
         guard controller === pip else { return }
+        logPiPSeek("didStart")
         // Sync against system truth (1.0.63): willStart normally did
         // this, but a missed/delayed willStart left pipActive down
         // while the window was up and every PiP guard misread.
@@ -259,6 +261,7 @@ extension PlaybackCoordinator {
 
     @discardableResult
     func handlePiPRestoreUI(matchesController: Bool = true) -> Bool {
+        logPiPSeek("restoreUI")
         restoringPiP = true
         pipActive = false
         return matchesController && observer != nil
@@ -401,6 +404,7 @@ extension PlaybackCoordinator {
 
     /// Fires before the foreground frame is composited so the inline player never flashes the PiP placeholder pill.
     func willEnterForeground() {
+        logPiPSeek("willEnterForeground pipActive=\(pip?.isPictureInPictureActive ?? false)")
         LocalHLSProxy.shared.ensureListeningAsync()
         backgroundPolicyTask?.cancel()
         backgroundPolicyTask = nil
