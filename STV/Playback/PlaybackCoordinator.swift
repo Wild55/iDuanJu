@@ -458,6 +458,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// item stays paused in the window and the error card is only
     /// revealed on return to the app.
     var pendingPiPError: (index: Int, message: String)?
+    /// Experiment 1.0.65 (E1, diagnostic): episode whose failure was
+    /// held instead of reopened while PiP was up. Reopened on return
+    /// to the app; nil in normal operation.
+    var pipHeldFailureIndex: Int?
     /// Bounded retry loop that restarts PiP after a reopen killed the window (1.0.57).
     var pipRestartTask: Task<Void, Never>?
     var pipRestartGeneration = 0
@@ -512,7 +516,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func logPiPSeek(_ event: String) {
         let stamp = String(format: "%.1f", engine.currentTime)
         pipSeekEvents.append("\(event)@\(stamp)")
-        if pipSeekEvents.count > 12 { pipSeekEvents.removeFirst(pipSeekEvents.count - 12) }
+        if pipSeekEvents.count > 16 { pipSeekEvents.removeFirst(pipSeekEvents.count - 16) }
         NSLog("%@", "[STV] pip-seek \(event) t=\(stamp) wants=\(wantsPlayback)")
     }
     /// Episode index sampled by the previous tick, so an external-seek

@@ -305,7 +305,7 @@ extension PlaybackCoordinator {
             syncPiPSubtitleSelection()
             if !wasRestoring {
                 if !pipSeekEvents.isEmpty {
-                    notice = "PiP诊断 " + pipSeekEvents.suffix(6).joined(separator: " · ")
+                    notice = "PiP诊断 " + pipSeekEvents.suffix(8).joined(separator: " · ")
                 }
                 setPaused(true)
             } else {
@@ -313,7 +313,7 @@ extension PlaybackCoordinator {
                 // event sequence on return so a screenshot settles
                 // which path a failed seek took.
                 if !pipSeekEvents.isEmpty {
-                    notice = "PiP诊断 " + pipSeekEvents.suffix(6).joined(separator: " · ")
+                    notice = "PiP诊断 " + pipSeekEvents.suffix(8).joined(separator: " · ")
                 }
                 // A PiP pause still being confirmed when the user
                 // returns must win over the restore resume (1.0.59);
@@ -423,6 +423,19 @@ extension PlaybackCoordinator {
             pip?.stopPictureInPicture()
         }
         updateRemoteSkipCommandsEnabled()
+        // Experiment 1.0.65 (E1): a failure held under PiP reopens
+        // now that the user is back in the app, at the kept position.
+        if let held: Int = pipHeldFailureIndex {
+            pipHeldFailureIndex = nil
+            logPiPSeek("exp=foreground-reopen")
+            if current == held, openedIndex == held {
+                if heldFrame?.index != held { freezeFrame(for: held) } else { recoveringIndex = held }
+                let pos: Double = failureResumePosition(held)
+                if pos > 0.05 { carryPosition = (held, pos) }
+                attempts[held]?.engines = []
+                activate(held)
+            }
+        }
     }
 
     func didBecomeActive() {

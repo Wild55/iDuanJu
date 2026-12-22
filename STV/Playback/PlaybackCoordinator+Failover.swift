@@ -1146,6 +1146,32 @@ extension PlaybackCoordinator {
             ensurePiPSeekLease()
         }
         logPiPSeek("playbackFailed pipBusy=\(pipBusy) stalled=\(stalled) code=\((error as NSError?)?.code ?? 0)")
+        // Experiment 1.0.65 (E1, diagnostic — ONE variable): while the
+        // PiP window is up and playback is wanted, do NOT reopen /
+        // replace the item on failure. Eight versions of保窗/restart
+        // machinery never separated "reopen kills the window" from
+        // "system removes a buffering window / proxy supply dies";
+        // the 1.0.63 OSD showed didStop only after two reopens.
+        // Hold the item, heal the proxy listener, keep prefetch and
+        // the lease running, re-assert play, and reopen on return
+        // to the app (willEnterForeground). If the window now
+        // survives buffering (even frozen longer), reopen was the
+        // killer; if it still vanishes 2-3 s after the buffer
+        // empties with exp=noReopen in the OSD and no activate-
+        // reopen after it, the removal is system/supply side.
+        if pipBusy, wantsPlayback, !isLive, current == i, openedIndex == i {
+            let authCode: Int = prefetchTokens[i]
+                .flatMap { LocalHLSProxy.shared.segmentAuthFailure($0) }?.code ?? 0
+            let bufLead: Double = engine.bufferedUntil - engine.currentTime
+            logPiPSeek("exp=noReopen code=\((error as NSError?)?.code ?? 0) bufLead=\(String(format: "%.1f", bufLead)) auth=\(authCode)")
+            pipHeldFailureIndex = i
+            ensurePiPSeekLease()
+            setPrefetchPaused(false)
+            LocalHLSProxy.shared.ensureListeningAsync()
+            activateAudioSession(force: true)
+            play()
+            return
+        }
         let hadFirstFrame = hasFirstFrame
         // Seek stall / mid-playback failover reopens the SAME episode: freeze the
         // last frame so the reopen shows it + buffering, never the black
