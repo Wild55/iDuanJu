@@ -219,6 +219,12 @@ extension PlaybackCoordinator {
             if !wasRestoring {
                 setPaused(true)
             } else {
+                // Diagnostic (1.0.61): surface the recent PiP seek
+                // event sequence on return so a screenshot settles
+                // which path a failed seek took.
+                if !pipSeekEvents.isEmpty {
+                    notice = "PiP诊断 " + pipSeekEvents.suffix(5).joined(separator: " · ")
+                }
                 // A PiP pause still being confirmed when the user
                 // returns must win over the restore resume (1.0.59);
                 // a seek echo being confirmed keeps playback wanted.

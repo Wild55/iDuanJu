@@ -482,6 +482,22 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// through the seek/stall until playback is actually advancing
     /// again (released in tick / setPaused(true) / teardown).
     var pipSeekLease: PlaybackBackgroundLease?
+    /// Last time a PiP rate-0 report was auto-resumed instead of read
+    /// as the pause button (1.0.61). A second rate-0 report shortly
+    /// after an auto-resume is the user re-pausing and IS honoured —
+    /// see schedulePiPPauseConfirm for the trade-off.
+    var pipLastAutoResumeAt: CFTimeInterval = 0
+    /// Ring of recent PiP seek events (1.0.61 diagnostic): rate-0
+    /// reports, adoptions, confirm outcomes, auto-resumes. Surfaced
+    /// as an OSD when returning from PiP so a screenshot can settle
+    /// which path a failed seek took, instead of another guess.
+    var pipSeekEvents: [String] = []
+    func logPiPSeek(_ event: String) {
+        let stamp = String(format: "%.1f", engine.currentTime)
+        pipSeekEvents.append("\(event)@\(stamp)")
+        if pipSeekEvents.count > 8 { pipSeekEvents.removeFirst(pipSeekEvents.count - 8) }
+        NSLog("%@", "[STV] pip-seek \(event) t=\(stamp) wants=\(wantsPlayback)")
+    }
     /// Episode index sampled by the previous tick, so an external-seek
     /// clock jump is never read across an episode change (1.0.58).
     var lastTickReadyIndex: Int?

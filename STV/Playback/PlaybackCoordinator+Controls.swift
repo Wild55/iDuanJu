@@ -128,7 +128,7 @@ extension PlaybackCoordinator {
                 // without an assertion iOS can suspend the app before
                 // the confirmation polling / tick / proxy feed ever run.
                 self.ensurePiPSeekLease()
-                NSLog("%@", "[STV] pip-seek rate0 t=\(self.engine.currentTime) lastTick=\(self.lastTickTime) hold=\(self.seekHold != nil) waiting=\(self.engine.isWaiting)")
+                self.logPiPSeek("rate0 hold=\(self.seekHold != nil) wait=\(self.engine.isWaiting)")
                 // Clock already jumped past the last tick: this is the
                 // seek landing echo, not the pause button (a pause does
                 // not move the clock). Adopt and resume synchronously
@@ -200,7 +200,7 @@ extension PlaybackCoordinator {
                     || self.seekHold != nil || self.engine.isWaiting
                     || CACurrentMediaTime() < self.pipSeekEchoGraceUntil
                 if seekEvidence {
-                    NSLog("%@", "[STV] pip-seek confirm=seek waited=\(waited) t=\(now)")
+                    self.logPiPSeek("confirm=seek waited=\(waited)")
                     if jumped, self.seekHold == nil {
                         self.adoptExternalSeek(to: now, from: tickBaseline >= 0 ? tickBaseline : baseline)
                     }
@@ -209,11 +209,39 @@ extension PlaybackCoordinator {
                     return
                 }
                 if waited >= 2.0 {
-                    // Stationary, paused, no seek evidence for the
-                    // whole window: the pause button.
-                    NSLog("%@", "[STV] pip-seek confirm=pause waited=\(waited) t=\(now)")
+                    // Stationary, paused, no seek evidence YET
+                    // (1.0.61): this is exactly a cold-segment PiP
+                    // seek whose clock has not moved within 2 s —
+                    // currentTime stays at the old position until the
+                    // target segment lands, timeControlStatus is
+                    // .paused (not waiting) while rate is 0, and no
+                    // seekHold exists because adoption needs the
+                    // clock jump that has not happened. 1.0.59/1.0.60
+                    // read this as the pause button, flipped
+                    // wantsPlayback, stopped prefetch and cleared
+                    // continuePiP; when the segment finally landed
+                    // the picture showed the new scene paused forever
+                    // (lease kept the process alive to make the wrong
+                    // decision on time). A PiP rate-0 report therefore
+                    // NEVER flips intent on first sight: resume and
+                    // let the landing / tick adoption take it from
+                    // there. Trade-off, stated plainly: a genuine PiP
+                    // pause tap also resumes once after ~2 s; tapping
+                    // pause again within 6 s of that auto-resume is
+                    // honoured as the real pause below. Seek landing
+                    // playing outranks one extra pause tap — four
+                    // versions of the opposite priority left every
+                    // cold PiP seek paused.
                     self.pipPauseConfirmTask = nil
-                    if self.engine.isPaused { self.setPaused(true) }
+                    let mediaNow: CFTimeInterval = CACurrentMediaTime()
+                    if mediaNow - self.pipLastAutoResumeAt < 6.0 {
+                        self.logPiPSeek("confirm=re-pause")
+                        if self.engine.isPaused { self.setPaused(true) }
+                    } else {
+                        self.pipLastAutoResumeAt = mediaNow
+                        self.logPiPSeek("confirm=auto-resume")
+                        if self.engine.isPaused { self.play() }
+                    }
                     return
                 }
             }
@@ -238,8 +266,12 @@ extension PlaybackCoordinator {
         pipPauseConfirmGeneration += 1
         pipPauseConfirmTask?.cancel()
         pipPauseConfirmTask = nil
-        if !seekEvidence, wantsPlayback, !interrupted, engine.isPaused {
-            setPaused(true)
+        // 1.0.61: a pending rate-0 decision never pauses on return
+        // either — same cold-seek evidence gap as the confirm window.
+        // Resume under wanted playback; a real pause is re-tapped.
+        if wantsPlayback, !interrupted, engine.isPaused {
+            logPiPSeek("foreground-resume evidence=\(seekEvidence)")
+            play()
         }
     }
 
@@ -254,7 +286,7 @@ extension PlaybackCoordinator {
         let clamped: Double = max(0, min(duration, target))
         let now: CFTimeInterval = CACurrentMediaTime()
         ensurePiPSeekLease()
-        NSLog("%@", "[STV] pip-seek adopt target=\(clamped) from=\(from ?? lastTickTime)")
+        logPiPSeek("adopt->\(Int(clamped))")
         lastAdoptedExternalSeek = (clamped, clamped - (from ?? lastTickTime), now)
         pipSeekEchoGraceUntil = now + 2.5
         (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
@@ -820,7 +852,7 @@ extension PlaybackCoordinator {
         // gate left a PiP stall self-paused forever until the system took
         // the window away. Pure background (no PiP) keeps the old behaviour.
         let pipForegroundEquivalent: Bool = pipActive || continuePiP
-        if wantsPlayback, !interrupted, pipPauseConfirmTask == nil, !backgrounded || pipForegroundEquivalent, readyIndex != nil, readyIndex == current, stopped || waitingStuck,
+        if wantsPlayback, !interrupted, !backgrounded || pipForegroundEquivalent, readyIndex != nil, readyIndex == current, stopped || waitingStuck,
            current.flatMap({ errors[$0] }) == nil,
            isLive || duration <= 0 || t < duration - 0.5 {
             // Stall hysteresis (1.0.54): poking play every 1 s into an
