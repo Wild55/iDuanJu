@@ -26,6 +26,7 @@ extension PlaybackCoordinator {
             // controller now, but mark the handover so didStop rebuilds
             // and restarts instead of treating it as a user close.
             continuePiP = true
+            updateRemoteSkipCommandsEnabled()
             return
         }
         pipIdentity = id
@@ -64,6 +65,9 @@ extension PlaybackCoordinator {
             restoringPiP = true
             pipActive = false
             pip.stopPictureInPicture()
+            // Window still closing (isPictureInPictureActive): sync
+            // keeps skip/scrub disabled until didStop re-enables.
+            updateRemoteSkipCommandsEnabled()
         } else if pip.isPictureInPicturePossible {
             restoringPiP = false
             pip.startPictureInPicture()
@@ -124,6 +128,7 @@ extension PlaybackCoordinator {
     }
 
     func cancelPiPHandover() {
+        defer { updateRemoteSkipCommandsEnabled() }
         cancelPiPRestart()
         guard continuePiP else { return }
         continuePiP = false
@@ -157,10 +162,12 @@ extension PlaybackCoordinator {
         } else {
             resumeIfRequested()
         }
+        updateRemoteSkipCommandsEnabled()
     }
 
     func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         guard controller === pip else { return }
+        defer { updateRemoteSkipCommandsEnabled() }
         pipActive = false
         restoringPiP = false
         if continuePiP, backgrounded {
@@ -178,6 +185,7 @@ extension PlaybackCoordinator {
     func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
         guard controller === pip else { return }
         if !continuePiP { pipActive = false }
+        updateRemoteSkipCommandsEnabled()
     }
 
     func pictureInPictureController(_ controller: AVPictureInPictureController,
@@ -198,6 +206,7 @@ extension PlaybackCoordinator {
     }
 
     func handlePiPDidStop() {
+        defer { updateRemoteSkipCommandsEnabled() }
         let wasRestoring = restoringPiP
         pipActive = false
         restoringPiP = false
@@ -312,6 +321,7 @@ extension PlaybackCoordinator {
             pipActive = false
             pip?.stopPictureInPicture()
         }
+        updateRemoteSkipCommandsEnabled()
     }
 
     func didBecomeActive() {
@@ -342,6 +352,7 @@ extension PlaybackCoordinator {
         setPrefetchPaused(false)
         audioSessionActive = false
         continuePiP = false
+        updateRemoteSkipCommandsEnabled()
         // Resolve a still-pending PiP pause confirmation before any
         // foreground resume/reopen path reads wantsPlayback (1.0.59).
         resolvePendingPiPPauseOnForeground()
@@ -474,6 +485,10 @@ extension PlaybackCoordinator {
     }
 
     @objc func remoteSkipForward(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        // Disabled during PiP (1.0.62); guard anyway so a delivery
+        // racing the isEnabled toggle can never double-seek against
+        // AVKit's direct PiP seek.
+        if pipActive || continuePiP { return .success }
         guard !isLive, duration > 0 else { return .commandFailed }
         if isDuplicatePiPRemoteSeek(direction: 1) { return .success }
         let interval: Double = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
@@ -482,6 +497,7 @@ extension PlaybackCoordinator {
     }
 
     @objc func remoteSkipBackward(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        if pipActive || continuePiP { return .success }
         guard !isLive, duration > 0 else { return .commandFailed }
         if isDuplicatePiPRemoteSeek(direction: -1) { return .success }
         let interval: Double = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
@@ -490,6 +506,7 @@ extension PlaybackCoordinator {
     }
 
     @objc func remoteChangePosition(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        if pipActive || continuePiP { return .success }
         guard !isLive, duration > 0,
               let positionEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
         if pipActive, let adopted = lastAdoptedExternalSeek,

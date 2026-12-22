@@ -57,6 +57,7 @@ extension PlaybackCoordinator {
         if value {
             pipRestoreGraceUntil = .distantPast
             continuePiP = false
+            updateRemoteSkipCommandsEnabled()
             releasePiPSeekLease()
         }
         if value {

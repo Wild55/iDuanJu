@@ -656,15 +656,33 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         // instead of seeking AVPlayer directly with none of that. Seeks
         // AVKit still issues straight to the player are adopted by the
         // tick jump detector / pause confirmation in Controls.
-        // PiP autonomy (1.0.62): skip/scrub remote commands are NOT
-        // registered. AVKit's PiP ±10/scrub already seek AVPlayer
-        // directly; a second coordinator seek path (1.0.58) could
-        // double-seek and cancel the target segment download.
-        // Upstream never registered these. Trade-off: lock-screen
-        // ±10/scrub are gone; play/pause/toggle remain.
-        c.skipForwardCommand.isEnabled = false
-        c.skipBackwardCommand.isEnabled = false
-        c.changePlaybackPositionCommand.isEnabled = false
+        // Skip / scrub stay registered (1.0.62, user rejected losing
+        // lock-screen ±10): lock screen / headset have no other seek
+        // route. While PiP is active AVKit seeks AVPlayer directly,
+        // so the commands are disabled then (see
+        // updateRemoteSkipCommandsEnabled) to avoid a second
+        // coordinator seek cancelling the target segment download.
+        c.skipForwardCommand.preferredIntervals = [10]
+        c.skipBackwardCommand.preferredIntervals = [10]
+        c.skipForwardCommand.addTarget(self, action: #selector(remoteSkipForward))
+        c.skipBackwardCommand.addTarget(self, action: #selector(remoteSkipBackward))
+        c.changePlaybackPositionCommand.addTarget(self, action: #selector(remoteChangePosition))
+        updateRemoteSkipCommandsEnabled()
+    }
+
+    /// Remote skip/scrub are enabled only while PiP is not active
+    /// (1.0.62): PiP ±10/scrub are AVKit-direct seeks adopted by the
+    /// tick detector, and a parallel remote-command seek could
+    /// double-seek. Lock screen / headset (PiP inactive) keep ±10
+    /// and scrub through the coordinator seek path. Called at every
+    /// PiP state change so the disabled state never sticks.
+    func updateRemoteSkipCommandsEnabled() {
+        guard sharedCommandsRegistered else { return }
+        let pipBusy = pipActive || continuePiP || pip?.isPictureInPictureActive == true
+        let c = MPRemoteCommandCenter.shared()
+        c.skipForwardCommand.isEnabled = !pipBusy
+        c.skipBackwardCommand.isEnabled = !pipBusy
+        c.changePlaybackPositionCommand.isEnabled = !pipBusy
     }
 
     func publishNowPlaying() {
@@ -762,6 +780,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand,
              c.skipForwardCommand, c.skipBackwardCommand, c.changePlaybackPositionCommand].forEach { $0.removeTarget(self) }
             sharedCommandsRegistered = false
+            // Never leave skip/scrub disabled behind (1.0.62): the
+            // next coordinator re-registers and re-syncs, but a
+            // PiP-disabled state must not outlive this player.
+            c.skipForwardCommand.isEnabled = true
+            c.skipBackwardCommand.isEnabled = true
+            c.changePlaybackPositionCommand.isEnabled = true
             if AppAudioArbiter.shared.canClearNowPlaying(for: .video) {
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             }
