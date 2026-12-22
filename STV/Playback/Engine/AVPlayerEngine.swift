@@ -167,7 +167,7 @@ import UIKit
         // before play intent was registered, and never fires again).
         bufferObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
-                guard let self, self.generation == gen, !self.isPiPActive, !item.isPlaybackBufferEmpty,
+                guard let self, self.generation == gen, !item.isPlaybackBufferEmpty,
                       let rate = self.playIntentRate, self.player.currentItem === item,
                       self.player.timeControlStatus != .playing else { return }
                 // Stall hysteresis (1.0.54): mid-playback, bufferEmpty
@@ -178,23 +178,35 @@ import UIKit
                 // (no frame at the new position yet) still starts fast.
                 // The keepUp observer and the coordinator tick remain as
                 // backstops if this gate never opens.
-                if !self.explicitPlayPending,
+                // PiP included with a deeper cushion (1.0.63): the
+                // observers used to exclude PiP entirely, so a PiP stall
+                // had no engine-side recovery at all. Explicit play
+                // does not bypass the cushion in PiP (flap), and the
+                // resume is plain play() so waits=true semantics hold.
+                let cushion: Double = self.isPiPActive ? 3.0 : 2.0
+                if (!self.explicitPlayPending || self.isPiPActive),
                    self.hasRenderedFrame, self.currentTime > self.loadedStart + 0.5,
                    !item.isPlaybackLikelyToKeepUp,
-                   self.bufferedUntil < self.currentTime + 2.0 { return }
+                   self.bufferedUntil < self.currentTime + cushion { return }
                 self.explicitPlayPending = false
                 self.transport.suppress(for: 0.25)
-                self.player.playImmediately(atRate: rate)
+                if self.isPiPActive { self.player.play() }
+                else { self.player.playImmediately(atRate: rate) }
             }
         }
         keepUpObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
-                guard let self, self.generation == gen, !self.isPiPActive, item.isPlaybackLikelyToKeepUp,
+                guard let self, self.generation == gen, item.isPlaybackLikelyToKeepUp,
                       let rate = self.playIntentRate, self.player.currentItem === item,
                       self.player.timeControlStatus != .playing else { return }
+                // PiP cushion gate (1.0.63): keepUp alone can fire on a
+                // thin buffer; require a real lead before re-asserting.
+                if self.isPiPActive, self.hasRenderedFrame,
+                   self.bufferedUntil < self.currentTime + 1.5 { return }
                 self.explicitPlayPending = false
                 self.transport.suppress(for: 0.25)
-                self.player.playImmediately(atRate: rate)
+                if self.isPiPActive { self.player.play() }
+                else { self.player.playImmediately(atRate: rate) }
             }
         }
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -822,7 +834,8 @@ import UIKit
     }
     func setBackgroundAudioOnly(_ enabled: Bool) {
         if enabled {
-            if !isPiPActive && view.playerLayer.player != nil {
+            if !isPiPActive, pipController?.isPictureInPictureActive != true,
+               view.playerLayer.player != nil {
                 view.playerLayer.player = nil
             }
         } else {

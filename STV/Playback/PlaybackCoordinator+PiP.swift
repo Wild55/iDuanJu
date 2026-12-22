@@ -11,7 +11,7 @@ extension PlaybackCoordinator {
     /// (Re)build the PiP controller when the active core's picture route changes.
     func refreshPiP() {
         let id = engine.pipIdentity
-        if id == pipIdentity {
+        if id == pipIdentity, pip != nil {
             // Same playerLayer (1.0.57): a reopen replaces the item under
             // the SAME layer, so identity never changes and the old early
             // return meant a window the system stopped during the load was
@@ -21,11 +21,13 @@ extension PlaybackCoordinator {
             if continuePiP { schedulePiPRestart() }
             return
         }
-        guard !pipActive else {
-            // Identity changed under a live window: never swap the
-            // controller now, but mark the handover so didStop rebuilds
-            // and restarts instead of treating it as a user close.
+        guard !pipActive, pip?.isPictureInPictureActive != true else {
+            // Identity changed under a live window: never swap or
+            // release the controller now, but mark the handover so
+            // didStop rebuilds and restarts instead of treating it as
+            // a user close (1.0.63: system truth, not just our flag).
             continuePiP = true
+            schedulePiPRestart()
             updateRemoteSkipCommandsEnabled()
             return
         }
@@ -36,7 +38,9 @@ extension PlaybackCoordinator {
         pipPossible = false
         guard id != nil, AVPictureInPictureController.isPictureInPictureSupported(),
               let controller = engine.makePiPController() else {
-            cancelPiPHandover()
+            // A handover in flight keeps retrying via the bounded loop
+            // (1.0.63); only a non-handover failure abandons cleanly.
+            if continuePiP { schedulePiPRestart() } else { cancelPiPHandover() }
             return
         }
         controller.delegate = self
@@ -85,43 +89,62 @@ extension PlaybackCoordinator {
     /// isPictureInPicturePossible flip: the flip may never come (same
     /// playerLayer, possible stayed true) or may have fired while
     /// readyIndex was still nil during the load. Bounded: at most 3 start
-    /// attempts over ~60 s, then the handover is abandoned cleanly.
+    /// attempts, 60 s of ready-but-not-started time (load time excluded,
+    /// 180 s total cap), then the handover is abandoned cleanly.
     /// Only runs while continuePiP is set, which only a live window at
     /// activate() time sets — a user close after a successful restart
     /// has continuePiP == false and still pauses (handlePiPDidStop).
     func schedulePiPRestart() {
-        guard continuePiP, backgrounded, pipRestartTask == nil else { return }
+        // No backgrounded hard guard (1.0.63): a foreground manual-PiP
+        // handover (window up, app in front) must restart too; only a
+        // user restore/close (restoringPiP) stops the loop.
+        guard continuePiP, !restoringPiP, pipRestartTask == nil else { return }
         pipRestartGeneration += 1
         let generation: Int = pipRestartGeneration
+        pipRestartStartAttempts = 0
         pipRestartTask = Task { [weak self] in
-            var startAttempts: Int = 0
             var lastStartAt: Date = .distantPast
-            for _ in 0..<120 {
+            var waited: Double = 0
+            var readyWaited: Double = 0
+            while waited < 180 {
                 guard let self, !Task.isCancelled, self.pipRestartGeneration == generation,
-                      self.continuePiP, self.backgrounded, !self.restoringPiP else { break }
-                if self.pip?.isPictureInPictureActive == true {
+                      self.continuePiP, !self.restoringPiP else { break }
+                if self.pip?.isPictureInPictureActive == true,
+                   self.engine.pipIdentity == self.pipIdentity {
+                    // Restart confirmed against system truth (1.0.63):
+                    // one of the only places continuePiP clears.
                     self.continuePiP = false
+                    self.logPiPSeek("restart=confirmed")
                     break
                 }
+                // Load time does not spend the abandon budget (1.0.63):
+                // readyIndex == nil means a reopen is still in flight,
+                // so only ready-but-not-started time counts toward the
+                // 60 s give-up; 180 s total caps a load that never lands.
+                if self.readyIndex != nil || self.pendingPiPError != nil { readyWaited += 0.5 }
+                if readyWaited >= 60 { break }
                 if self.pip == nil || self.engine.pipIdentity != self.pipIdentity {
-                    if !self.pipActive { self.refreshPiP() }
+                    if !self.pipActive, self.pip?.isPictureInPictureActive != true { self.refreshPiP() }
                 } else if let controller: AVPictureInPictureController = self.pip,
                           controller.isPictureInPicturePossible,
-                          self.wantsPlayback, !self.interrupted, self.readyIndex != nil,
-                          startAttempts < 3, Date().timeIntervalSince(lastStartAt) >= 2 {
-                    startAttempts += 1
+                          self.wantsPlayback, !self.interrupted,
+                          self.readyIndex != nil || self.pendingPiPError != nil,
+                          self.pipRestartStartAttempts < 3, Date().timeIntervalSince(lastStartAt) >= 2 {
+                    self.pipRestartStartAttempts += 1
                     lastStartAt = Date()
                     controller.startPictureInPicture()
                 }
                 try? await Task.sleep(for: .milliseconds(500))
+                waited += 0.5
             }
             guard let self, self.pipRestartGeneration == generation else { return }
             self.pipRestartTask = nil
-            if self.continuePiP, self.backgrounded, self.pip?.isPictureInPictureActive != true {
+            if self.continuePiP, !self.restoringPiP, self.pip?.isPictureInPictureActive != true {
                 // Load never became PiP-possible (or starts kept failing):
                 // abandon the handover instead of leaving continuePiP set
                 // forever, which would block background policy and engine
                 // failover on every later path.
+                self.logPiPSeek("restart=abandon waited=\(Int(waited))")
                 self.cancelPiPHandover()
             }
         }
@@ -170,16 +193,34 @@ extension PlaybackCoordinator {
         defer { updateRemoteSkipCommandsEnabled() }
         pipActive = false
         restoringPiP = false
-        if continuePiP, backgrounded {
+        if continuePiP {
             // Handover restart rejected (1.0.57): keep continuePiP and the
-            // renderer alive; the bounded restart loop retries (max 3
-            // starts) instead of the window simply never coming back.
+            // renderer alive; the bounded restart loop retries instead
+            // of the window simply never coming back. The rejected start
+            // does not spend the attempt budget (1.0.63).
+            pipRestartStartAttempts = 0
+            logPiPSeek("restart=failedToStart")
             schedulePiPRestart()
             return
         }
         engine.setPiPActive(false)
         continuePiP = false
         if !backgrounded { pipError = error.localizedDescription }
+    }
+
+    func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        guard controller === pip else { return }
+        // Sync against system truth (1.0.63): willStart normally did
+        // this, but a missed/delayed willStart left pipActive down
+        // while the window was up and every PiP guard misread.
+        if !pipActive || continuePiP {
+            pipActive = true
+            continuePiP = false
+            cancelPiPRestart()
+            engine.setPiPActive(true)
+            logPiPSeek("didStart=sync")
+            updateRemoteSkipCommandsEnabled()
+        }
     }
 
     func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
@@ -207,6 +248,7 @@ extension PlaybackCoordinator {
 
     func handlePiPDidStop() {
         defer { updateRemoteSkipCommandsEnabled() }
+        logPiPSeek("didStop continue=\(continuePiP) restoring=\(restoringPiP)")
         let wasRestoring = restoringPiP
         pipActive = false
         restoringPiP = false
@@ -226,13 +268,16 @@ extension PlaybackCoordinator {
             engine.setPiPActive(false)
             syncPiPSubtitleSelection()
             if !wasRestoring {
+                if !pipSeekEvents.isEmpty {
+                    notice = "PiP诊断 " + pipSeekEvents.suffix(6).joined(separator: " · ")
+                }
                 setPaused(true)
             } else {
                 // Diagnostic (1.0.61): surface the recent PiP seek
                 // event sequence on return so a screenshot settles
                 // which path a failed seek took.
                 if !pipSeekEvents.isEmpty {
-                    notice = "PiP诊断 " + pipSeekEvents.suffix(5).joined(separator: " · ")
+                    notice = "PiP诊断 " + pipSeekEvents.suffix(6).joined(separator: " · ")
                 }
                 // A PiP pause still being confirmed when the user
                 // returns must win over the restore resume (1.0.59);
@@ -286,7 +331,21 @@ extension PlaybackCoordinator {
     /// Background policy when no PiP is (or becomes) active: background
     /// audio if enabled, otherwise pause and remember to resume.
     func applyBackgroundPolicy() {
+        // Recheck system truth at execution time (1.0.63), including
+        // when the 1.2 s automatic-PiP grace fires late: detaching the
+        // layer or pausing while a window is up — or while automatic
+        // PiP can still start for wanted AV playback — is how the
+        // window never appeared / disappeared on backgrounding.
+        if pipBusy {
+            logPiPSeek("bgPolicy=skip-pip")
+            return
+        }
+        if pipPossible, wantsPlayback, !paused, engine.kind == .avplayer {
+            logPiPSeek("bgPolicy=skip-autoPiP")
+            return
+        }
         let allowBackgroundAudio = UserDefaults.standard.bool(forKey: "stv.player.backgroundPlay")
+        logPiPSeek("bgPolicy=exec audio=\(allowBackgroundAudio) paused=\(paused)")
         if !paused {
             if allowBackgroundAudio {
                 pausedByBackground = false
@@ -313,6 +372,12 @@ extension PlaybackCoordinator {
         // player once the user is back in the app (1.0.57).
         cancelPiPRestart()
         continuePiP = false
+        if let pending = pendingPiPError {
+            // Terminal PiP error card, revealed only back in the app
+            // (1.0.63).
+            pendingPiPError = nil
+            errors[pending.index] = pending.message
+        }
         engine.setBackgroundAudioOnly(false)
         if pip?.isPictureInPictureActive == true || pipActive {
             pausedByBackground = false
@@ -352,6 +417,10 @@ extension PlaybackCoordinator {
         setPrefetchPaused(false)
         audioSessionActive = false
         continuePiP = false
+        if let pending = pendingPiPError {
+            pendingPiPError = nil
+            errors[pending.index] = pending.message
+        }
         updateRemoteSkipCommandsEnabled()
         // Resolve a still-pending PiP pause confirmation before any
         // foreground resume/reopen path reads wantsPlayback (1.0.59).

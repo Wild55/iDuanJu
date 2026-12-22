@@ -17,6 +17,9 @@ import UIKit
             }
         }
     }
+    /// True once the OS expired (or we ended) the assertion (1.0.63):
+    /// holders must not guard on a dead lease forever.
+    var isInvalid: Bool { identifier == .invalid }
     func end() {
         guard identifier != .invalid else { return }
         let old = identifier

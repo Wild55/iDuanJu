@@ -441,6 +441,19 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// teardown cannot deactivate the session out from under a newly mounted player.
     static var activeAudioOwners: Set<ObjectIdentifier> = []
     var continuePiP = false
+    /// System-truth PiP liveness (1.0.63): our flags can lag AVKit
+    /// (willStart/didStart missed or delayed, window stopped by the
+    /// system during a reopen), so every handover decision reads this
+    /// instead of pipActive alone.
+    var pipBusy: Bool { pipActive || continuePiP || pip?.isPictureInPictureActive == true }
+    /// Start attempts of the running PiP restart loop (1.0.63), stored
+    /// so failedToStart can reset the budget instead of the loop
+    /// silently exhausting it on rejected starts.
+    var pipRestartStartAttempts = 0
+    /// Terminal error reached while PiP was up (1.0.63): the last-frame
+    /// item stays paused in the window and the error card is only
+    /// revealed on return to the app.
+    var pendingPiPError: (index: Int, message: String)?
     /// Bounded retry loop that restarts PiP after a reopen killed the window (1.0.57).
     var pipRestartTask: Task<Void, Never>?
     var pipRestartGeneration = 0
@@ -495,7 +508,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func logPiPSeek(_ event: String) {
         let stamp = String(format: "%.1f", engine.currentTime)
         pipSeekEvents.append("\(event)@\(stamp)")
-        if pipSeekEvents.count > 8 { pipSeekEvents.removeFirst(pipSeekEvents.count - 8) }
+        if pipSeekEvents.count > 12 { pipSeekEvents.removeFirst(pipSeekEvents.count - 12) }
         NSLog("%@", "[STV] pip-seek \(event) t=\(stamp) wants=\(wantsPlayback)")
     }
     /// Episode index sampled by the previous tick, so an external-seek
@@ -808,6 +821,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         interrupted = false
         recoverInterruptedTransport = false
         continuePiP = false
+        pendingPiPError = nil
         tasks.values.forEach { $0.cancel() }
         tasks.removeAll()
         prefetchTokens.values.forEach { LocalHLSProxy.shared.release($0) }

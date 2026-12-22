@@ -357,6 +357,7 @@ extension PlaybackCoordinator {
     private func bindEngineLifecycleCallbacks(for i: Int, src: Source, container: MediaContainer, engine next: PlayerEngine, token: UUID) {
         next.onFailed = { [weak self, weak next] err in
             guard let self, let next, self.activation == token, self.engine === next else { return }
+            self.logPiPSeek("itemFailed code=\((err as NSError?)?.code ?? 0)")
             self.playbackFailed(i, src: src, container: container, engine: next.kind, error: err)
         }
         next.onSeamlessAdvance = { [weak self, weak next] nextIndex in
@@ -461,7 +462,10 @@ extension PlaybackCoordinator {
         openedSource = nil
         openedContainer = .unknown
         finaleEnded = false
-        if pipActive { continuePiP = true }
+        if pipBusy {
+            continuePiP = true
+            logPiPSeek("activate-reopen")
+        }
         let releasingOtherProxy = prefetchTokens.contains { isLive ? $0.key != i : ($0.key != i && $0.key != i + 1) }
         if engine.kind == .mpv, releasingOtherProxy {
             // Stop MPV before releasing a stale loopback proxy token so FFmpeg's readahead/reconnect
@@ -583,7 +587,13 @@ extension PlaybackCoordinator {
                 if wantsPlayback, !interrupted { play() }
                 waitingForMedia = wantsPlayback && !interrupted && !next.hasRenderedFrame
                 if !series.source.isDynamic { armWatchdog(i, src: src, token: token) }
-                if pipActive, engine.pipIdentity == pipIdentity { continuePiP = false }
+                // continuePiP is NOT cleared here (1.0.63): the delayed
+                // didStop from the item replacement can still arrive
+                // after load, and clearing early made it read as a user
+                // close. It clears on willStart/didStart, restart-loop
+                // confirmation against isPictureInPictureActive, or an
+                // explicit user close/return.
+                if continuePiP { schedulePiPRestart() }
                 scheduleShortDramaPrefetch(after: i, token: token)
                 if Catalog.effectiveSource(for: series.source) == .hongguo {
                     // Warm play URLs for the next few episodes (180 s cache) so swipes resolve instantly.
@@ -622,7 +632,12 @@ extension PlaybackCoordinator {
                 if !pluginBlowUp, error.verifyTarget == nil, switchLine(after: i) { return }
                 errors[i] = (error as NSError).domain == NSURLErrorDomain ? Self.failureText(error) : error.localizedDescription
                 verifyTargets[i] = error.verifyTarget
-                cancelPiPHandover()
+                if pipBusy {
+                    continuePiP = true
+                    schedulePiPRestart()
+                } else {
+                    cancelPiPHandover()
+                }
             }
         }
     }
@@ -1120,6 +1135,17 @@ extension PlaybackCoordinator {
     }
 
     func playbackFailed(_ i: Int, src: Source, container: MediaContainer, engine kind: PlayerEngineKind, error: Error?, stalled: Bool = false) {
+        // Preset the handover before anything can stop the window
+        // (1.0.63): stall escalation / item failure / early-end reach
+        // activate()'s pause + replaceCurrentItem, which makes the
+        // system stop PiP — with continuePiP already set (and the lease
+        // held through any connection-lost backoff) that didStop is a
+        // handover to restart, not a user close.
+        if pipBusy {
+            continuePiP = true
+            ensurePiPSeekLease()
+        }
+        logPiPSeek("playbackFailed pipBusy=\(pipBusy) stalled=\(stalled) code=\((error as NSError?)?.code ?? 0)")
         let hadFirstFrame = hasFirstFrame
         // Seek stall / mid-playback failover reopens the SAME episode: freeze the
         // last frame so the reopen shows it + buffering, never the black
@@ -1279,7 +1305,15 @@ extension PlaybackCoordinator {
         readyIndex = nil
         hasFirstFrame = false
         waitingForMedia = false
-        if stalled { engine.stop() } else { engine.pause() }
+        // Terminal failure under a live window (1.0.63): stop() /
+        // removeAllItems() takes the picture (and the window) with it.
+        // Keep the last-frame item paused, keep the handover armed so
+        // the restart loop brings the window back, and reveal the
+        // error card only on return to the app.
+        let keepPiPItem: Bool = pipBusy
+        if keepPiPItem {
+            engine.pause()
+        } else if stalled { engine.stop() } else { engine.pause() }
         if !isLive {
             let pos = max(time, (earlyEnd?.index == i ? earlyEnd!.at : 0), startPosition)
             if pos > 0.05 { clock.update { $0.time = pos } }
@@ -1289,12 +1323,18 @@ extension PlaybackCoordinator {
         // another 画质 may be picked from the list that is still there
         resolvedAt[i] = at
         wanted[i] = nil
-        if lockedDecoderMismatch {
-            errors[i] = "当前已锁定\(PlayerEngineSettings.preferred.label)，暂不支持该画质或格式（可在设置中切回「自动」）"
+        let message: String = lockedDecoderMismatch
+            ? "当前已锁定\(PlayerEngineSettings.preferred.label)，暂不支持该画质或格式（可在设置中切回「自动」）"
+            : (stalled ? "长时间没有画面，请换一个画质或线路" : Self.failureText(error))
+        if keepPiPItem {
+            pendingPiPError = (i, message)
+            continuePiP = true
+            logPiPSeek("fail=keepPiPItem")
+            schedulePiPRestart()
         } else {
-            errors[i] = stalled ? "长时间没有画面，请换一个画质或线路" : Self.failureText(error)
+            errors[i] = message
+            cancelPiPHandover()
         }
-        cancelPiPHandover()
     }
 
     /// The address itself is gone (DNS, refused, offline, 401/403/404): another core would ask the same server the same question.
@@ -1340,6 +1380,7 @@ extension PlaybackCoordinator {
 
     /// 重试 from the error card: start over with everything allowed again.
     func retry(_ i: Int) {
+        if pendingPiPError?.index == i { pendingPiPError = nil }
         CFSolver.shared.resetCooldown()
         if let pid = series.source.pluginID { PluginVerifyHost.shared.clearCooldown(for: pid) }
         attempts[i] = nil

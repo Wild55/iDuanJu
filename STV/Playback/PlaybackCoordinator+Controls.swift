@@ -78,7 +78,9 @@ extension PlaybackCoordinator {
             // audio, PiP interrupted by another app), and waiting for it left ▶ dead until the player was reopened.
             if !isLive, duration > 0, engine.currentTime >= duration - 0.15, engine.kind == .avplayer { seek(fraction: 0) }
             play()
-        } else if let current, errors[current] != nil {
+        } else if let current, errors[current] != nil || pendingPiPError?.index == current {
+            // Terminal PiP error (1.0.63): ▶ in the window retries the
+            // episode instead of dead-ending on the retained item.
             startTimer()
             retry(current)
         }
@@ -107,24 +109,39 @@ extension PlaybackCoordinator {
                 if playing { target.pause() }
                 return
             }
-            if !playing, self.pipActive, self.wantsPlayback, !self.interrupted {
-                // PiP autonomy (1.0.62): with waits=true + 12 s
-                // forward buffer restored in the engine, AVKit
-                // seeks/stalls no longer drop rate to 0 — a
-                // setRateCalled rate-0 in PiP is the pause button
-                // again (upstream semantics), except a clock that
-                // already jumped, which is a seek landing echo:
-                // adopt and resume. The 1.0.58-1.0.61 confirmation
-                // window / auto-resume / re-pause layers are gone;
-                // they existed only because waits=false made every
-                // stall look like a pause.
-                self.logPiPSeek("rate0 hold=\(self.seekHold != nil) wait=\(self.engine.isWaiting)")
+            if !playing, self.pipActive, self.wantsPlayback {
+                // Rate-0 evidence gate (1.0.63): a stall still drops
+                // rate to 0 in PiP (buffer empties, AVPlayer self-pauses
+                // after 2-3 s and the system then removes the window),
+                // and 1.0.62 read every rate-0 as the pause button —
+                // flipping intent, clearing continuePiP, pausing
+                // prefetch and releasing the lease, which is exactly
+                // how a buffering window disappeared. Only a rate-0
+                // with a healthy buffer and no seek/echo/interruption
+                // evidence is the pause button (one tap still pauses);
+                // anything else is ignored and recovery keeps running.
                 if self.lastTickTime >= 0,
                    abs(self.engine.currentTime - self.lastTickTime) > 2.5,
                    self.seekHold == nil {
+                    self.logPiPSeek("rate0=ignore:jump")
                     self.adoptExternalSeek(to: self.engine.currentTime, from: self.lastTickTime)
                     return
                 }
+                let t: Double = self.engine.currentTime
+                let reason: String? =
+                    self.interrupted ? "interrupted"
+                    : self.engine.isWaiting ? "waiting"
+                    : self.engine.bufferedUntil <= t + 0.5 ? "bufferEmpty"
+                    : self.seekHold != nil ? "seekHold"
+                    : CACurrentMediaTime() < self.pipSeekEchoGraceUntil ? "echoGrace"
+                    : nil
+                if let reason {
+                    self.logPiPSeek("rate0=ignore:\(reason)")
+                    self.ensurePiPSeekLease()
+                    self.setPrefetchPaused(false)
+                    return
+                }
+                self.logPiPSeek("rate0=pause")
             }
             self.setPaused(!playing)
         }
@@ -311,12 +328,20 @@ extension PlaybackCoordinator {
     /// playing (1.0.60, see pipSeekLease). Idempotent; released when
     /// playback advances again, on a real pause, or on teardown.
     func ensurePiPSeekLease() {
-        guard pipActive || continuePiP, wantsPlayback, pipSeekLease == nil else { return }
+        if pipSeekLease?.isInvalid == true { pipSeekLease = nil }
+        guard pipBusy, wantsPlayback, pipSeekLease == nil else { return }
         let lease = PlaybackBackgroundLease()
         lease.onExpire = { [weak self] in
             guard let self, self.pipSeekLease === lease else { return }
             self.pipSeekLease = nil
-            NSLog("%@", "[STV] pip-seek lease expired t=\(self.engine.currentTime)")
+            self.logPiPSeek("lease=expired")
+            // Expiry mid-stall must not leave the window unprotected
+            // until the next tick (1.0.63): reopen at once while PiP
+            // still wants playback and the buffer is not healthy.
+            if self.pipBusy, self.wantsPlayback,
+               self.engine.isWaiting || self.engine.bufferedUntil <= self.engine.currentTime + 0.5 {
+                self.ensurePiPSeekLease()
+            }
         }
         pipSeekLease = lease
         NSLog("%@", "[STV] pip-seek lease begin t=\(engine.currentTime)")
@@ -747,6 +772,22 @@ extension PlaybackCoordinator {
     }
 
     func tick() {
+        // didStart reconciliation (1.0.63): a window the system says is
+        // active while our flag is down (missed/delayed callbacks)
+        // syncs here instead of every PiP guard reading stale state.
+        if pip?.isPictureInPictureActive == true, !pipActive, !restoringPiP {
+            pipActive = true
+            continuePiP = false
+            engine.setPiPActive(true)
+            logPiPSeek("didStart=sync-tick")
+            updateRemoteSkipCommandsEnabled()
+        }
+        if pipSeekLease?.isInvalid == true {
+            pipSeekLease = nil
+            if pipBusy, wantsPlayback, engine.isWaiting || engine.isPaused {
+                ensurePiPSeekLease()
+            }
+        }
         guard readyIndex != nil else { return }
         let t = engine.currentTime
         guard t.isFinite else { return }
@@ -851,7 +892,7 @@ extension PlaybackCoordinator {
         // gate left a PiP stall self-paused forever until the system took
         // the window away. Pure background (no PiP) keeps the old behaviour.
         let pipForegroundEquivalent: Bool = pipActive || continuePiP
-        if wantsPlayback, !interrupted, !backgrounded, !pipForegroundEquivalent, readyIndex != nil, readyIndex == current, stopped || waitingStuck,
+        if wantsPlayback, !interrupted, (!backgrounded || pipForegroundEquivalent), readyIndex != nil, readyIndex == current, stopped || waitingStuck,
            current.flatMap({ errors[$0] }) == nil,
            isLive || duration <= 0 || t < duration - 0.5 {
             // Stall hysteresis (1.0.54): poking play every 1 s into an
