@@ -470,6 +470,18 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// without this the handler seeked a second ±10 from the adopted
     /// target. Direction is the signed clock jump.
     var lastAdoptedExternalSeek: (target: Double, direction: Double, at: CFTimeInterval)?
+    /// Background assertion held while PiP playback is wanted but not
+    /// actually playing (1.0.60): PiP runs backgrounded, and once a
+    /// seek drops rate to 0 / the buffer empties, no audio is rendering,
+    /// so iOS may suspend the app within seconds — freezing the tick
+    /// timer, the pause-confirmation polling and the in-process
+    /// LocalHLSProxy segment feed all at once. That is the one state
+    /// every 1.0.57-1.0.59 recovery path depended on running: the seek
+    /// landed paused forever, or buffered with a dead proxy until the
+    /// system removed the window. The lease keeps the process runnable
+    /// through the seek/stall until playback is actually advancing
+    /// again (released in tick / setPaused(true) / teardown).
+    var pipSeekLease: PlaybackBackgroundLease?
     /// Episode index sampled by the previous tick, so an external-seek
     /// clock jump is never read across an episode change (1.0.58).
     var lastTickReadyIndex: Int?
@@ -701,6 +713,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pipPauseConfirmTask = nil
         pipSeekEchoGraceUntil = 0
         lastAdoptedExternalSeek = nil
+        pipSeekLease?.end()
+        pipSeekLease = nil
         sleepMode = 0
         onSleepTriggered = nil
         save(force: true)

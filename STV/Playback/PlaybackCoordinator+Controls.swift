@@ -57,6 +57,7 @@ extension PlaybackCoordinator {
         if value {
             pipRestoreGraceUntil = .distantPast
             continuePiP = false
+            releasePiPSeekLease()
         }
         if value {
             // Freeze the paused picture before pausing (1.0.45).
@@ -122,6 +123,23 @@ extension PlaybackCoordinator {
                 // still applies, after the stationary window in
                 // schedulePiPPauseConfirm; the PiP icon is
                 // system-drawn and already shows ▶.
+                // Keep the process runnable through the seek/stall
+                // (1.0.60): rate 0 in PiP means no audio rendering, so
+                // without an assertion iOS can suspend the app before
+                // the confirmation polling / tick / proxy feed ever run.
+                self.ensurePiPSeekLease()
+                NSLog("%@", "[STV] pip-seek rate0 t=\(self.engine.currentTime) lastTick=\(self.lastTickTime) hold=\(self.seekHold != nil) waiting=\(self.engine.isWaiting)")
+                // Clock already jumped past the last tick: this is the
+                // seek landing echo, not the pause button (a pause does
+                // not move the clock). Adopt and resume synchronously
+                // in this callback instead of waiting for a poll that
+                // suspension may never let run.
+                if self.lastTickTime >= 0,
+                   abs(self.engine.currentTime - self.lastTickTime) > 2.5,
+                   self.seekHold == nil {
+                    self.adoptExternalSeek(to: self.engine.currentTime, from: self.lastTickTime)
+                    return
+                }
                 self.schedulePiPPauseConfirm()
                 return
             }
@@ -182,6 +200,7 @@ extension PlaybackCoordinator {
                     || self.seekHold != nil || self.engine.isWaiting
                     || CACurrentMediaTime() < self.pipSeekEchoGraceUntil
                 if seekEvidence {
+                    NSLog("%@", "[STV] pip-seek confirm=seek waited=\(waited) t=\(now)")
                     if jumped, self.seekHold == nil {
                         self.adoptExternalSeek(to: now, from: tickBaseline >= 0 ? tickBaseline : baseline)
                     }
@@ -192,6 +211,7 @@ extension PlaybackCoordinator {
                 if waited >= 2.0 {
                     // Stationary, paused, no seek evidence for the
                     // whole window: the pause button.
+                    NSLog("%@", "[STV] pip-seek confirm=pause waited=\(waited) t=\(now)")
                     self.pipPauseConfirmTask = nil
                     if self.engine.isPaused { self.setPaused(true) }
                     return
@@ -233,6 +253,8 @@ extension PlaybackCoordinator {
         guard readyIndex != nil, duration > 0, !isLive else { return }
         let clamped: Double = max(0, min(duration, target))
         let now: CFTimeInterval = CACurrentMediaTime()
+        ensurePiPSeekLease()
+        NSLog("%@", "[STV] pip-seek adopt target=\(clamped) from=\(from ?? lastTickTime)")
         lastAdoptedExternalSeek = (clamped, clamped - (from ?? lastTickTime), now)
         pipSeekEchoGraceUntil = now + 2.5
         (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
@@ -252,6 +274,28 @@ extension PlaybackCoordinator {
     func resumeIfRequested() {
         guard wantsPlayback, !interrupted, readyIndex != nil, engine.isPaused else { return }
         play()
+    }
+
+    /// Hold a background assertion while PiP wants playback but is not
+    /// playing (1.0.60, see pipSeekLease). Idempotent; released when
+    /// playback advances again, on a real pause, or on teardown.
+    func ensurePiPSeekLease() {
+        guard pipActive || continuePiP, wantsPlayback, pipSeekLease == nil else { return }
+        let lease = PlaybackBackgroundLease()
+        lease.onExpire = { [weak self] in
+            guard let self, self.pipSeekLease === lease else { return }
+            self.pipSeekLease = nil
+            NSLog("%@", "[STV] pip-seek lease expired t=\(self.engine.currentTime)")
+        }
+        pipSeekLease = lease
+        NSLog("%@", "[STV] pip-seek lease begin t=\(engine.currentTime)")
+    }
+
+    func releasePiPSeekLease() {
+        guard pipSeekLease != nil else { return }
+        pipSeekLease?.end()
+        pipSeekLease = nil
+        NSLog("%@", "[STV] pip-seek lease end t=\(engine.currentTime)")
     }
 
     func setMuted(_ on: Bool) {
@@ -553,7 +597,7 @@ extension PlaybackCoordinator {
         // A coordinator seek issued from PiP (remote skip/scrub route)
         // gets the same echo grace as an adopted one (1.0.59); the
         // tick landing refresh extends it past completion.
-        if pipActive || continuePiP { pipSeekEchoGraceUntil = now + 4.0 }
+        if pipActive || continuePiP { pipSeekEchoGraceUntil = now + 4.0; ensurePiPSeekLease() }
         // Re-arm the stall watchdog for this seek (it previously only armed on load):
         // renews while download bytes keep arriving, fails over only on no progress.
         if let i = readyIndex ?? current, let src = openedSource ?? prepared[i] {
@@ -745,6 +789,16 @@ extension PlaybackCoordinator {
             if d.isFinite, d > 0, !isLive, abs(d - s.duration) > 0.01 { s.duration = d }
         }
         let stopped = engine.isPaused && !waiting
+        // PiP seek/stall lease (1.0.60): wanted but not advancing in
+        // PiP must stay runnable (tick, confirmation, proxy feed);
+        // actually playing releases it, audio rendering keeps the app
+        // alive on its own.
+        if pipActive || continuePiP, wantsPlayback, !interrupted,
+           waiting || stopped || seekHold != nil {
+            ensurePiPSeekLease()
+        } else if !waiting, !engine.isPaused {
+            releasePiPSeekLease()
+        }
         if stopped != transportPaused { transportPaused = stopped }
         if waiting != waitingForMedia { waitingForMedia = waiting }
         // Auto-resume (1.0.46): playback is wanted but the engine settled
