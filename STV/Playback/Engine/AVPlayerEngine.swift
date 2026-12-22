@@ -129,6 +129,12 @@ import UIKit
             item.preferredForwardBufferDuration = 0
         } else if prefersLowLatency {
             item.preferredForwardBufferDuration = 0
+        } else if isPiPActive {
+            // PiP autonomy (1.0.62, upstream semantics): in PiP the
+            // system owns stall recovery, so give AVPlayer the full
+            // upstream forward buffer instead of the inline fast-start
+            // 1 s bar that emptied on every PiP seek/stall.
+            item.preferredForwardBufferDuration = 12
         } else {
             // Start low (1.0.42, 1 s in 1.0.45): a large forward buffer
             // raised the first-frame bar after every seek/resume on a slow
@@ -161,7 +167,7 @@ import UIKit
         // before play intent was registered, and never fires again).
         bufferObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
-                guard let self, self.generation == gen, !item.isPlaybackBufferEmpty,
+                guard let self, self.generation == gen, !self.isPiPActive, !item.isPlaybackBufferEmpty,
                       let rate = self.playIntentRate, self.player.currentItem === item,
                       self.player.timeControlStatus != .playing else { return }
                 // Stall hysteresis (1.0.54): mid-playback, bufferEmpty
@@ -183,7 +189,7 @@ import UIKit
         }
         keepUpObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
-                guard let self, self.generation == gen, item.isPlaybackLikelyToKeepUp,
+                guard let self, self.generation == gen, !self.isPiPActive, item.isPlaybackLikelyToKeepUp,
                       let rate = self.playIntentRate, self.player.currentItem === item,
                       self.player.timeControlStatus != .playing else { return }
                 self.explicitPlayPending = false
@@ -486,7 +492,13 @@ import UIKit
         // how first-tap sat on a still frame. awaitingFirstPlay kept for
         // state bookkeeping only.
         awaitingFirstPlay = false
-        if player.timeControlStatus != .playing {
+        if isPiPActive {
+            // PiP autonomy (1.0.62): plain play() + waits=true lets
+            // AVPlayer park in waiting and resume itself when data
+            // arrives; playImmediately bypassed that and self-paused
+            // on the empty buffer (icon flap / landed paused).
+            player.play()
+        } else if player.timeControlStatus != .playing {
             player.playImmediately(atRate: r)
         }
     }
@@ -494,7 +506,7 @@ import UIKit
     /// Restore the 6 s forward buffer once the item is actually rendering; until then
     /// the low initial value keeps the first-frame bar down after load/seek/resume.
     private func restoreForwardBufferWhenPlaying(gen: Int) {
-        guard !prefersLowLatency else { return }
+        guard !prefersLowLatency, !isPiPActive else { return }
         Task { @MainActor [weak self] in
             for step in 0..<240 {
                 guard let self, self.generation == gen, let item = self.player.currentItem else { return }
@@ -557,7 +569,7 @@ import UIKit
         // Lower the forward-buffer bar until the seek target renders, then restore
         // 6 s (1.0.52b); awaitingFirstPlay makes the coordinator's next play() use
         // playImmediately instead of the stall-minimising wait.
-        if !prefersLowLatency { item.preferredForwardBufferDuration = 1 }
+        if !prefersLowLatency, !isPiPActive { item.preferredForwardBufferDuration = 1 }
         awaitingFirstPlay = true
         loadedStart = max(0, seconds)
         let wasPlaying = player.timeControlStatus != .paused
@@ -590,7 +602,8 @@ import UIKit
                 if self.seekResumeIntent || self.player.timeControlStatus != .paused {
                     self.seekResumeIntent = false
                     self.awaitingFirstPlay = false
-                    self.player.playImmediately(atRate: self.player.defaultRate > 0 ? self.player.defaultRate : 1)
+                    if self.isPiPActive { self.player.play() }
+                    else { self.player.playImmediately(atRate: self.player.defaultRate > 0 ? self.player.defaultRate : 1) }
                 }
             }
         }
@@ -598,7 +611,8 @@ import UIKit
             // Start on the first decodable data at the target rather than waiting
             // for the seek to complete / the forward buffer to accumulate.
             awaitingFirstPlay = false
-            player.playImmediately(atRate: player.defaultRate > 0 ? player.defaultRate : 1)
+            if isPiPActive { player.play() }
+            else { player.playImmediately(atRate: player.defaultRate > 0 ? player.defaultRate : 1) }
         }
     }
 
@@ -790,6 +804,20 @@ import UIKit
     }
     func setPiPActive(_ active: Bool) {
         isPiPActive = active
+        // PiP autonomy (1.0.62): upstream AVPlayer semantics while
+        // the PiP window is up — waits to minimise stalling and a
+        // 12 s forward buffer, so AVKit seeks/stalls recover by
+        // themselves instead of dropping to .paused and depending
+        // on coordinator re-asserts that five versions could not
+        // time reliably in the background. Inline keeps the Fork
+        // fast-start policy the user tested there.
+        player.automaticallyWaitsToMinimizeStalling = active
+        if !prefersLowLatency, let item = player.currentItem {
+            item.preferredForwardBufferDuration = active ? 12 : 6
+        }
+        if active, playIntentRate != nil, player.timeControlStatus == .paused {
+            player.play()
+        }
         if !active { transport.suppress() }
     }
     func setBackgroundAudioOnly(_ enabled: Bool) {

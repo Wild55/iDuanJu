@@ -656,14 +656,15 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         // instead of seeking AVPlayer directly with none of that. Seeks
         // AVKit still issues straight to the player are adopted by the
         // tick jump detector / pause confirmation in Controls.
-        c.skipForwardCommand.isEnabled = true
-        c.skipForwardCommand.preferredIntervals = [10]
-        c.skipForwardCommand.addTarget(self, action: #selector(remoteSkipForward))
-        c.skipBackwardCommand.isEnabled = true
-        c.skipBackwardCommand.preferredIntervals = [10]
-        c.skipBackwardCommand.addTarget(self, action: #selector(remoteSkipBackward))
-        c.changePlaybackPositionCommand.isEnabled = true
-        c.changePlaybackPositionCommand.addTarget(self, action: #selector(remoteChangePosition))
+        // PiP autonomy (1.0.62): skip/scrub remote commands are NOT
+        // registered. AVKit's PiP ±10/scrub already seek AVPlayer
+        // directly; a second coordinator seek path (1.0.58) could
+        // double-seek and cancel the target segment download.
+        // Upstream never registered these. Trade-off: lock-screen
+        // ±10/scrub are gone; play/pause/toggle remain.
+        c.skipForwardCommand.isEnabled = false
+        c.skipBackwardCommand.isEnabled = false
+        c.changePlaybackPositionCommand.isEnabled = false
     }
 
     func publishNowPlaying() {
@@ -671,8 +672,13 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: isLive ? episodes[i].title : (detail?.title ?? series.title),
             MPMediaItemPropertyAlbumTitle: isLive ? series.source.label : (series.source.isLongVideo ? series.source.label : "第\(episodes[i].ep)集"),
-            MPNowPlayingInfoPropertyPlaybackRate: paused ? 0.0 : effectiveRate,
+            // Actual engine state, not intent (1.0.62): reporting
+            // rate=1 while the player sat paused/waiting in PiP
+            // made system surfaces disagree with the window.
+            MPNowPlayingInfoPropertyPlaybackRate: engine.isPaused ? 0.0 : effectiveRate,
         ]
+        MPNowPlayingInfoCenter.default().playbackState =
+            engine.isPaused ? .paused : (engine.isWaiting ? .interrupted : .playing)
         if isLive {
             info[MPNowPlayingInfoPropertyIsLiveStream] = true
         } else {

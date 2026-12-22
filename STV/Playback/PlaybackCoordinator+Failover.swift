@@ -671,7 +671,7 @@ extension PlaybackCoordinator {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard let self, !Task.isCancelled, self.activation == token, !self.hasFirstFrame else { return }
                 // PiP counts as foreground for stall recovery (1.0.57); pure background still never counts.
-                guard self.wantsPlayback, !self.interrupted, !self.backgrounded || self.pipActive || self.continuePiP else { continue }
+                guard self.wantsPlayback, !self.interrupted, !self.backgrounded, !self.pipActive, !self.continuePiP else { continue }
                 let sample = self.downloadProgressSample(i)
                 // Byte progress on any path (tail-resume included) renews.
                 if (sample.lastByteAge.map { $0 < 2 } ?? false)
@@ -710,7 +710,7 @@ extension PlaybackCoordinator {
                     return
                 }
                 // PiP counts as foreground for stall recovery (1.0.57); pure background still never counts.
-                guard self.wantsPlayback, !self.interrupted, !self.backgrounded || self.pipActive || self.continuePiP else { continue }
+                guard self.wantsPlayback, !self.interrupted, !self.backgrounded, !self.pipActive, !self.continuePiP else { continue }
                 let sample = self.downloadProgressSample(i)
                 // Byte progress on any path (tail-resume included) renews.
                 if (sample.lastByteAge.map { $0 < 2 } ?? false)
