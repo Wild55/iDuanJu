@@ -500,7 +500,7 @@ extension PlaybackCoordinator {
         }
         errors[i] = nil
         verifyTargets[i] = nil
-        let lease = backgrounded || pipActive || continuePiP ? PlaybackBackgroundLease() : nil
+        let lease = backgrounded || pipBusy ? PlaybackBackgroundLease() : nil
         Task { [self] in
             defer { lease?.end() }
             guard activation == token else { return }
@@ -1023,7 +1023,7 @@ extension PlaybackCoordinator {
         // AVPlayer even if it is in the failed set — the generic failure
         // budget and the stream/line ladder still bound a truly
         // undecodable source, and the error card is the no-choice end.
-        if pipActive || continuePiP { return av }
+        if pipBusy { return av }
         let failed = attempts[i]?.engines ?? []
         let preferred = PlayerEngineSettings.preferred
         let order = engineOrder(for: i, src: src, container: container, preferred: preferred)

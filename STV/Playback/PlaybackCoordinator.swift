@@ -441,6 +441,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// teardown cannot deactivate the session out from under a newly mounted player.
     static var activeAudioOwners: Set<ObjectIdentifier> = []
     var continuePiP = false
+    /// One automatic PiP restart per stall (1.0.64): a system-removed
+    /// buffering window restarts once; reset when playback advances.
+    var pipStallRestartUsed = false
+    var lastPiPProxyProbeAt: Double = 0
     /// System-truth PiP liveness (1.0.63): our flags can lag AVKit
     /// (willStart/didStart missed or delayed, window stopped by the
     /// system during a reopen), so every handover decision reads this
@@ -621,7 +625,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         })
         audioObservers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] note in
             if note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
-                MainActor.assumeIsolated { self?.setPaused(true) }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if self.pipBusy, self.wantsPlayback { self.logPiPSeek("route=keep") } else { self.setPaused(true) }
+                }
             }
         })
         audioObservers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
@@ -706,10 +713,15 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             // Actual engine state, not intent (1.0.62): reporting
             // rate=1 while the player sat paused/waiting in PiP
             // made system surfaces disagree with the window.
-            MPNowPlayingInfoPropertyPlaybackRate: engine.isPaused ? 0.0 : effectiveRate,
+            // Lock-screen seek (1.0.64): while a coordinator seek is
+            // in flight and playback is wanted, report intent, not
+            // the transient self-pause at the landing — the actual
+            // state pinned a pause icon on the lock screen for up
+            // to the 2 s publish throttle. PiP keeps actual state.
+            MPNowPlayingInfoPropertyPlaybackRate: (wantsPlayback && seekHold != nil && !pipBusy) ? effectiveRate : (engine.isPaused ? 0.0 : effectiveRate),
         ]
         MPNowPlayingInfoCenter.default().playbackState =
-            engine.isPaused ? .paused : (engine.isWaiting ? .interrupted : .playing)
+            (wantsPlayback && seekHold != nil && !pipBusy) ? .playing : (engine.isPaused ? .paused : (engine.isWaiting ? .interrupted : .playing))
         if isLive {
             info[MPNowPlayingInfoPropertyIsLiveStream] = true
         } else {
@@ -719,13 +731,13 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
-    func activateAudioSession() {
+    func activateAudioSession(force: Bool = false) {
         Self.activeAudioOwners.insert(ObjectIdentifier(self))
         AppAudioArbiter.shared.videoHooks = AppAudioArbiter.VideoHooks(pauseForMusicTakeover: { [weak self] in
             self?.setPaused(true)
         })
         AppAudioArbiter.shared.claim(.video)
-        guard !audioSessionActive else { return }
+        guard force || !audioSessionActive else { return }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .moviePlayback, options: [])

@@ -109,7 +109,7 @@ extension PlaybackCoordinator {
                 if playing { target.pause() }
                 return
             }
-            if !playing, self.pipActive, self.wantsPlayback {
+            if !playing, self.pipBusy, self.wantsPlayback {
                 // Rate-0 evidence gate (1.0.63): a stall still drops
                 // rate to 0 in PiP (buffer empties, AVPlayer self-pauses
                 // after 2-3 s and the system then removes the window),
@@ -137,8 +137,19 @@ extension PlaybackCoordinator {
                     : nil
                 if let reason {
                     self.logPiPSeek("rate0=ignore:\(reason)")
+                    // Pure stall never preset the handover (1.0.64):
+                    // continuePiP was only set on reopen/failure, so a
+                    // system-removed buffering window read as a user
+                    // close and nothing restarted it. Preset it, hold
+                    // the lease, and re-assert play at once — plain
+                    // play with waits=true parks in waiting instead of
+                    // sitting at rate 0 until the 3 s cushion / 8 s
+                    // poke, which both landed after the 2-3 s removal.
+                    self.continuePiP = true
                     self.ensurePiPSeekLease()
                     self.setPrefetchPaused(false)
+                    self.activateAudioSession(force: true)
+                    self.play()
                     return
                 }
                 self.logPiPSeek("rate0=pause")
@@ -329,7 +340,7 @@ extension PlaybackCoordinator {
     /// playback advances again, on a real pause, or on teardown.
     func ensurePiPSeekLease() {
         if pipSeekLease?.isInvalid == true { pipSeekLease = nil }
-        guard pipBusy, wantsPlayback, pipSeekLease == nil else { return }
+        guard wantsPlayback, pipSeekLease == nil, pipBusy || (backgrounded && seekHold != nil) else { return }
         let lease = PlaybackBackgroundLease()
         lease.onExpire = { [weak self] in
             guard let self, self.pipSeekLease === lease else { return }
@@ -338,7 +349,8 @@ extension PlaybackCoordinator {
             // Expiry mid-stall must not leave the window unprotected
             // until the next tick (1.0.63): reopen at once while PiP
             // still wants playback and the buffer is not healthy.
-            if self.pipBusy, self.wantsPlayback,
+            if self.wantsPlayback,
+               (self.pipBusy || (self.backgrounded && self.seekHold != nil)),
                self.engine.isWaiting || self.engine.bufferedUntil <= self.engine.currentTime + 0.5 {
                 self.ensurePiPSeekLease()
             }
@@ -653,7 +665,9 @@ extension PlaybackCoordinator {
         // A coordinator seek issued from PiP (remote skip/scrub route)
         // gets the same echo grace as an adopted one (1.0.59); the
         // tick landing refresh extends it past completion.
-        if pipActive || continuePiP { pipSeekEchoGraceUntil = now + 4.0; ensurePiPSeekLease() }
+        if pipBusy { pipSeekEchoGraceUntil = now + 4.0 }
+        ensurePiPSeekLease()
+        publishNowPlaying()
         // Re-arm the stall watchdog for this seek (it previously only armed on load):
         // renews while download bytes keep arriving, fails over only on no progress.
         if let i = readyIndex ?? current, let src = openedSource ?? prepared[i] {
@@ -784,7 +798,8 @@ extension PlaybackCoordinator {
         }
         if pipSeekLease?.isInvalid == true {
             pipSeekLease = nil
-            if pipBusy, wantsPlayback, engine.isWaiting || engine.isPaused {
+            if wantsPlayback, pipBusy || (backgrounded && seekHold != nil),
+               engine.isWaiting || engine.isPaused {
                 ensurePiPSeekLease()
             }
         }
@@ -803,7 +818,7 @@ extension PlaybackCoordinator {
         // flight, same episode, PiP up, is that seek: adopt it. Normal
         // advance per 0.25 s tick stays well under the threshold even
         // at 3x; a false adopt only re-aims prefetch at the playhead.
-        if pipActive || continuePiP, hasFirstFrame, !isLive,
+        if pipBusy, hasFirstFrame, !isLive,
            seekHold == nil, seekTask == nil, pendingSeekTarget == nil,
            lastTickTime >= 0, lastTickReadyIndex == readyIndex, openedIndex == readyIndex {
             let jump: Double = t - lastTickTime
@@ -825,7 +840,7 @@ extension PlaybackCoordinator {
                 // Landing refreshes the seek-echo grace (1.0.59): a
                 // delayed AVKit rate-0 completion echo arriving now
                 // must not be read as the pause button.
-                if pipActive || continuePiP { pipSeekEchoGraceUntil = CACurrentMediaTime() + 2.5 }
+                if pipBusy { pipSeekEchoGraceUntil = CACurrentMediaTime() + 2.5 }
                 // Landed at/after target: re-arm the s+1 chain for THIS seek
                 // (1.0.52b — noteFirstFrame only fired once per episode, so
                 // post-seek chain waited for the whole target segment).
@@ -840,7 +855,7 @@ extension PlaybackCoordinator {
                 // Engine settled short of target (MPV keyframe landing):
                 // same chain re-arm; held clears on stable playing.
                 seekHold = nil
-                if pipActive || continuePiP { pipSeekEchoGraceUntil = CACurrentMediaTime() + 2.5 }
+                if pipBusy { pipSeekEchoGraceUntil = CACurrentMediaTime() + 2.5 }
                 if hasFirstFrame, engine.hasRenderedFrame, let i = readyIndex,
                    let tok = prefetchTokens[i] {
                     LocalHLSProxy.shared.noteFirstFrame(tok)
@@ -865,8 +880,20 @@ extension PlaybackCoordinator {
         // PiP must stay runnable (tick, confirmation, proxy feed);
         // actually playing releases it, audio rendering keeps the app
         // alive on its own.
-        if pipActive || continuePiP, wantsPlayback, !interrupted,
-           waiting || stopped || seekHold != nil {
+        // Lease held for the whole PiP session (1.0.64), not just
+        // after a stall is detected: normal playback released it and
+        // relied on audio rendering alone, so the stall instant —
+        // rate 0, no audio — could suspend the process and freeze
+        // the in-process proxy feed before the next tick re-took it.
+        if pipBusy, wantsPlayback, !interrupted {
+            ensurePiPSeekLease()
+            let nowMono = CACurrentMediaTime()
+            if nowMono - lastPiPProxyProbeAt > 5.0 {
+                lastPiPProxyProbeAt = nowMono
+                LocalHLSProxy.shared.ensureListeningAsync()
+            }
+            if !waiting, !engine.isPaused { pipStallRestartUsed = false }
+        } else if backgrounded, wantsPlayback, seekHold != nil {
             ensurePiPSeekLease()
         } else if !waiting, !engine.isPaused {
             releasePiPSeekLease()
@@ -891,8 +918,8 @@ extension PlaybackCoordinator {
         // is backgrounded while the window is up, so the plain !backgrounded
         // gate left a PiP stall self-paused forever until the system took
         // the window away. Pure background (no PiP) keeps the old behaviour.
-        let pipForegroundEquivalent: Bool = pipActive || continuePiP
-        if wantsPlayback, !interrupted, (!backgrounded || pipForegroundEquivalent), readyIndex != nil, readyIndex == current, stopped || waitingStuck,
+        let pipForegroundEquivalent: Bool = pipBusy
+        if wantsPlayback, !interrupted, (!backgrounded || pipForegroundEquivalent || seekHold != nil), readyIndex != nil, readyIndex == current, stopped || waitingStuck,
            current.flatMap({ errors[$0] }) == nil,
            isLive || duration <= 0 || t < duration - 0.5 {
             // Stall hysteresis (1.0.54): poking play every 1 s into an
@@ -909,10 +936,15 @@ extension PlaybackCoordinator {
             // system icon jumped pause/play repeatedly. Require a
             // deeper cushion in PiP and poke later; inline keeps
             // the faster 2 s / 5 s behaviour.
-            let cushionNeeded: Double = pipForegroundEquivalent ? 3.0 : 2.0
-            let pokeAfter: Double = pipForegroundEquivalent ? 8.0 : 5.0
-            let cushionReady = !hasFirstFrame || isLive || buffered >= t + cushionNeeded
-            if cushionReady && autoResumeStoppedSeconds >= 1.0 || autoResumeStoppedSeconds >= pokeAfter {
+            // PiP (1.0.64): re-assert at once. Plain play with
+            // waits=true parks in waiting for data; the old 3 s
+            // cushion / 8 s poke both landed after the system
+            // removed the buffering window at 2-3 s. Inline keeps
+            // the anti-flap cushion.
+            let cushionNeeded: Double = 2.0
+            let pokeAfter: Double = 5.0
+            let cushionReady = pipForegroundEquivalent || !hasFirstFrame || isLive || buffered >= t + cushionNeeded
+            if cushionReady && (pipForegroundEquivalent || autoResumeStoppedSeconds >= 1.0) || autoResumeStoppedSeconds >= pokeAfter {
                 autoResumeStoppedSeconds = 0
                 play()
             }

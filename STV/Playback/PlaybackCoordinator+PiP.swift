@@ -178,6 +178,8 @@ extension PlaybackCoordinator {
         // segments and stalled out.
         engine.setBackgroundAudioOnly(false)
         setPrefetchPaused(false)
+        activateAudioSession(force: true)
+        ensurePiPSeekLease()
         syncPiPSubtitleSelection()
         if pausedByBackground {
             pausedByBackground = false
@@ -248,13 +250,26 @@ extension PlaybackCoordinator {
 
     func handlePiPDidStop() {
         defer { updateRemoteSkipCommandsEnabled() }
-        logPiPSeek("didStop continue=\(continuePiP) restoring=\(restoringPiP)")
+        logPiPSeek("didStop continue=\(continuePiP) restoring=\(restoringPiP) wants=\(wantsPlayback) waiting=\(engine.isWaiting) bufLead=\(String(format: "%.1f", engine.bufferedUntil - engine.currentTime)) possible=\(pip?.isPictureInPicturePossible ?? false)")
         let wasRestoring = restoringPiP
         pipActive = false
         restoringPiP = false
         clockAnchor = nil
         // A software source or fallback can replace the PiP content during an episode load.
         // That stop belongs to the handover, not to the user pressing the close button.
+        // System-removed buffering window (1.0.64): a stop while
+        // playback is wanted and the buffer is empty/waiting/seeking
+        // is the stall removal, not the close button — restart once
+        // per stall instead of flipping intent. A close tap during
+        // buffering is indistinguishable and may restart once.
+        if !continuePiP, !wasRestoring, wantsPlayback, !pipStallRestartUsed,
+           engine.isWaiting || engine.bufferedUntil <= engine.currentTime + 0.5 || seekHold != nil {
+            pipStallRestartUsed = true
+            continuePiP = true
+            logPiPSeek("didStop=stall-restart")
+            ensurePiPSeekLease()
+            play()
+        }
         if continuePiP {
             // Keep the replacement renderer alive until its own PiP controller starts. Clearing
             // this flag here can tear down the newly loaded video while still backgrounded.
@@ -509,7 +524,9 @@ extension PlaybackCoordinator {
         } else {
             interrupted = false
             let options = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            if !AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) { setPaused(true) }
+            if !AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
+                if pipBusy, wantsPlayback { logPiPSeek("interruption-ended=keep") } else { setPaused(true) }
+            }
             else if wantsPlayback, readyIndex != nil { play() }
         }
     }
@@ -557,7 +574,7 @@ extension PlaybackCoordinator {
         // Disabled during PiP (1.0.62); guard anyway so a delivery
         // racing the isEnabled toggle can never double-seek against
         // AVKit's direct PiP seek.
-        if pipActive || continuePiP { return .success }
+        if pipBusy { return .success }
         guard !isLive, duration > 0 else { return .commandFailed }
         if isDuplicatePiPRemoteSeek(direction: 1) { return .success }
         let interval: Double = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
@@ -566,7 +583,7 @@ extension PlaybackCoordinator {
     }
 
     @objc func remoteSkipBackward(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        if pipActive || continuePiP { return .success }
+        if pipBusy { return .success }
         guard !isLive, duration > 0 else { return .commandFailed }
         if isDuplicatePiPRemoteSeek(direction: -1) { return .success }
         let interval: Double = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
@@ -575,7 +592,7 @@ extension PlaybackCoordinator {
     }
 
     @objc func remoteChangePosition(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        if pipActive || continuePiP { return .success }
+        if pipBusy { return .success }
         guard !isLive, duration > 0,
               let positionEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
         if pipActive, let adopted = lastAdoptedExternalSeek,

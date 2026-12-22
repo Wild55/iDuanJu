@@ -52,6 +52,9 @@ import UIKit
     private var mediaResetObserver: NSObjectProtocol?
     private weak var pipController: AVPictureInPictureController?
     private var isPiPActive = false
+    /// Lock-screen/background audio (1.0.64): same autonomy as PiP.
+    private var backgroundAudioOnly = false
+    private var autonomous: Bool { isPiPActive || backgroundAudioOnly }
     private var generation = 0
     private var queuedItem: AVPlayerItem?
     private var queuedIndex: Int?
@@ -134,7 +137,7 @@ import UIKit
             // system owns stall recovery, so give AVPlayer the full
             // upstream forward buffer instead of the inline fast-start
             // 1 s bar that emptied on every PiP seek/stall.
-            item.preferredForwardBufferDuration = 12
+            item.preferredForwardBufferDuration = 30
         } else {
             // Start low (1.0.42, 1 s in 1.0.45): a large forward buffer
             // raised the first-frame bar after every seek/resume on a slow
@@ -185,12 +188,12 @@ import UIKit
                 // resume is plain play() so waits=true semantics hold.
                 let cushion: Double = self.isPiPActive ? 3.0 : 2.0
                 if (!self.explicitPlayPending || self.isPiPActive),
-                   self.hasRenderedFrame, self.currentTime > self.loadedStart + 0.5,
+                   self.hasRenderedFrame, self.currentTime > self.loadedStart + 2.5,
                    !item.isPlaybackLikelyToKeepUp,
                    self.bufferedUntil < self.currentTime + cushion { return }
                 self.explicitPlayPending = false
                 self.transport.suppress(for: 0.25)
-                if self.isPiPActive { self.player.play() }
+                if self.autonomous { self.player.play() }
                 else { self.player.playImmediately(atRate: rate) }
             }
         }
@@ -205,7 +208,7 @@ import UIKit
                    self.bufferedUntil < self.currentTime + 1.5 { return }
                 self.explicitPlayPending = false
                 self.transport.suppress(for: 0.25)
-                if self.isPiPActive { self.player.play() }
+                if self.autonomous { self.player.play() }
                 else { self.player.playImmediately(atRate: rate) }
             }
         }
@@ -504,8 +507,8 @@ import UIKit
         // how first-tap sat on a still frame. awaitingFirstPlay kept for
         // state bookkeeping only.
         awaitingFirstPlay = false
-        if isPiPActive {
-            // PiP autonomy (1.0.62): plain play() + waits=true lets
+        if autonomous {
+            // PiP/lock-screen autonomy (1.0.62/1.0.64): plain play() + waits=true lets
             // AVPlayer park in waiting and resume itself when data
             // arrives; playImmediately bypassed that and self-paused
             // on the empty buffer (icon flap / landed paused).
@@ -614,7 +617,7 @@ import UIKit
                 if self.seekResumeIntent || self.player.timeControlStatus != .paused {
                     self.seekResumeIntent = false
                     self.awaitingFirstPlay = false
-                    if self.isPiPActive { self.player.play() }
+                    if self.autonomous { self.player.play() }
                     else { self.player.playImmediately(atRate: self.player.defaultRate > 0 ? self.player.defaultRate : 1) }
                 }
             }
@@ -623,7 +626,7 @@ import UIKit
             // Start on the first decodable data at the target rather than waiting
             // for the seek to complete / the forward buffer to accumulate.
             awaitingFirstPlay = false
-            if isPiPActive { player.play() }
+            if autonomous { player.play() }
             else { player.playImmediately(atRate: player.defaultRate > 0 ? player.defaultRate : 1) }
         }
     }
@@ -823,9 +826,9 @@ import UIKit
         // on coordinator re-asserts that five versions could not
         // time reliably in the background. Inline keeps the Fork
         // fast-start policy the user tested there.
-        player.automaticallyWaitsToMinimizeStalling = active
+        player.automaticallyWaitsToMinimizeStalling = active || backgroundAudioOnly
         if !prefersLowLatency, let item = player.currentItem {
-            item.preferredForwardBufferDuration = active ? 12 : 6
+            item.preferredForwardBufferDuration = active ? 30 : 6
         }
         if active, playIntentRate != nil, player.timeControlStatus == .paused {
             player.play()
@@ -833,6 +836,11 @@ import UIKit
         if !active { transport.suppress() }
     }
     func setBackgroundAudioOnly(_ enabled: Bool) {
+        backgroundAudioOnly = enabled
+        // Lock-screen seek autonomy (1.0.64): waits=true + plain
+        // play, so a cold landing parks in waiting and resumes
+        // itself instead of self-pausing then recovering.
+        player.automaticallyWaitsToMinimizeStalling = enabled || isPiPActive
         if enabled {
             if !isPiPActive, pipController?.isPictureInPictureActive != true,
                view.playerLayer.player != nil {
