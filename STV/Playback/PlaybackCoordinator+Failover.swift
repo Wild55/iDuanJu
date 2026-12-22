@@ -1164,6 +1164,11 @@ extension PlaybackCoordinator {
                 .flatMap { LocalHLSProxy.shared.segmentAuthFailure($0) }?.code ?? 0
             let bufLead: Double = engine.bufferedUntil - engine.currentTime
             logPiPSeek("exp=noReopen code=\((error as NSError?)?.code ?? 0) bufLead=\(String(format: "%.1f", bufLead)) auth=\(authCode)")
+            // No reopen means no handover (1.0.65): clear the
+            // continuePiP preset above, or a user close during the
+            // held failure would restart the window they just
+            // closed. didStop now pauses and stays closed.
+            continuePiP = false
             pipHeldFailureIndex = i
             ensurePiPSeekLease()
             setPrefetchPaused(false)

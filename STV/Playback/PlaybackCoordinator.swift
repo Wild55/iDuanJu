@@ -441,9 +441,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// teardown cannot deactivate the session out from under a newly mounted player.
     static var activeAudioOwners: Set<ObjectIdentifier> = []
     var continuePiP = false
-    /// One automatic PiP restart per stall (1.0.64): a system-removed
-    /// buffering window restarts once; reset when playback advances.
-    var pipStallRestartUsed = false
     var lastPiPProxyProbeAt: Double = 0
     /// System-truth PiP liveness (1.0.63): our flags can lag AVKit
     /// (willStart/didStart missed or delayed, window stopped by the
@@ -485,6 +482,17 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// seek stayed paused forever and a buffering seek lost every
     /// recovery path until the system took the window away.
     var pipSeekEchoGraceUntil: CFTimeInterval = 0
+    /// When a PiP rate-0 report was applied as the pause button
+    /// (1.0.65): the transport observer only forwards explicit
+    /// setRateCalled, so a stall self-pause never reports here and
+    /// buffering/waiting is NOT seek evidence — the pause applies at
+    /// once, buffer empty or not (user rejected pause-ignored).
+    /// The one ambiguity left is a cold AVKit seek whose rate-0
+    /// arrives before the clock jumps: if an external-seek jump is
+    /// adopted within 6 s of this stamp, it was that seek and
+    /// adoptExternalSeek restores wanted playback. No jump, the
+    /// pause stands. Cleared by any explicit setPaused.
+    var pipRate0PauseAt: CFTimeInterval = 0
     /// Last external (AVKit direct) seek adopted by the tick detector,
     /// for de-duplicating a remote skip/scrub command for the SAME tap
     /// arriving after the direct seek already moved the clock (1.0.59):
@@ -781,6 +789,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pipPauseConfirmTask?.cancel()
         pipPauseConfirmTask = nil
         pipSeekEchoGraceUntil = 0
+        pipRate0PauseAt = 0
         lastAdoptedExternalSeek = nil
         pipSeekLease?.end()
         pipSeekLease = nil

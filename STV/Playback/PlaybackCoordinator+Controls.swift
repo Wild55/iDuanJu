@@ -35,6 +35,10 @@ extension PlaybackCoordinator {
         pipPauseConfirmGeneration += 1
         pipPauseConfirmTask?.cancel()
         pipPauseConfirmTask = nil
+        // Explicit transport decision: a later external-seek jump
+        // must not resurrect playback over it (1.0.65). The PiP
+        // rate-0 pause path re-stamps after calling setPaused(true).
+        pipRate0PauseAt = 0
         pausedByBackground = false
         let wasInterrupted = interrupted
         if !value {
@@ -110,16 +114,26 @@ extension PlaybackCoordinator {
                 return
             }
             if !playing, self.pipBusy, self.wantsPlayback {
-                // Rate-0 evidence gate (1.0.63): a stall still drops
-                // rate to 0 in PiP (buffer empties, AVPlayer self-pauses
-                // after 2-3 s and the system then removes the window),
-                // and 1.0.62 read every rate-0 as the pause button —
-                // flipping intent, clearing continuePiP, pausing
-                // prefetch and releasing the lease, which is exactly
-                // how a buffering window disappeared. Only a rate-0
-                // with a healthy buffer and no seek/echo/interruption
-                // evidence is the pause button (one tap still pauses);
-                // anything else is ignored and recovery keeps running.
+                // Manual pause is highest priority (1.0.65, user
+                // rejected pause-ignored-while-buffering). The
+                // transport observer only forwards explicit
+                // setRateCalled (PlayerTransportObserver filters
+                // rateDidChangeReason), so a stall self-pause /
+                // buffer-empty rate drop never reaches here, and an
+                // audio interruption reports its own reason. Waiting
+                // / bufferEmpty / interrupted are therefore NOT seek
+                // evidence and no longer ignore the report (the
+                // 1.0.63 gate did, and a pause tap during buffering
+                // was swallowed). Only real seek evidence ignores
+                // it: the clock already jumped (adopt below), a live
+                // seekHold, or the post-landing echo grace. The one
+                // remaining ambiguity — a cold AVKit seek whose
+                // rate-0 lands before the clock jumps — is resolved
+                // by adoptExternalSeek restoring wanted playback if
+                // the jump arrives within 6 s of this pause; with
+                // no jump the pause stands, one tap, buffer empty
+                // or not, and nothing auto-resumes over it
+                // (wantsPlayback == false gates every resume path).
                 if self.lastTickTime >= 0,
                    abs(self.engine.currentTime - self.lastTickTime) > 2.5,
                    self.seekHold == nil {
@@ -127,32 +141,32 @@ extension PlaybackCoordinator {
                     self.adoptExternalSeek(to: self.engine.currentTime, from: self.lastTickTime)
                     return
                 }
-                let t: Double = self.engine.currentTime
                 let reason: String? =
-                    self.interrupted ? "interrupted"
-                    : self.engine.isWaiting ? "waiting"
-                    : self.engine.bufferedUntil <= t + 0.5 ? "bufferEmpty"
-                    : self.seekHold != nil ? "seekHold"
+                    self.seekHold != nil ? "seekHold"
                     : CACurrentMediaTime() < self.pipSeekEchoGraceUntil ? "echoGrace"
                     : nil
                 if let reason {
                     self.logPiPSeek("rate0=ignore:\(reason)")
-                    // Pure stall never preset the handover (1.0.64):
-                    // continuePiP was only set on reopen/failure, so a
-                    // system-removed buffering window read as a user
-                    // close and nothing restarted it. Preset it, hold
-                    // the lease, and re-assert play at once — plain
-                    // play with waits=true parks in waiting instead of
-                    // sitting at rate 0 until the 3 s cushion / 8 s
-                    // poke, which both landed after the 2-3 s removal.
-                    self.continuePiP = true
+                    // No continuePiP preset (1.0.65): presetting the
+                    // handover here made a user close during seek
+                    // buffering restart the window. Hold the lease
+                    // and re-assert play; if the system removes the
+                    // window anyway it stays removed (user priority
+                    // over auto-restart).
                     self.ensurePiPSeekLease()
                     self.setPrefetchPaused(false)
                     self.activateAudioSession(force: true)
                     self.play()
                     return
                 }
-                self.logPiPSeek("rate0=pause")
+                let bufLead: Double = self.engine.bufferedUntil - self.engine.currentTime
+                self.logPiPSeek("rate0=pause bufLead=\(String(format: "%.1f", bufLead))")
+                self.setPaused(true)
+                // Stamp AFTER setPaused (which clears it): only this
+                // ambiguous report may be reinterpreted as a cold
+                // seek by a clock jump in the next 6 s.
+                self.pipRate0PauseAt = CACurrentMediaTime()
+                return
             }
             self.setPaused(!playing)
         }
@@ -324,7 +338,18 @@ extension PlaybackCoordinator {
             armSeekWatchdog(i, src: src, target: clamped, token: activation)
         }
         updatePrefetch(at: clamped, force: true)
-        if wantsPlayback, !interrupted, engine.isPaused {
+        if !wantsPlayback, pipRate0PauseAt > 0,
+           now - pipRate0PauseAt < 6.0, abs(clamped - (from ?? lastTickTime)) > 2.5 {
+            // Cold-seek reinterpretation (1.0.65): the rate-0 just
+            // applied as pause was AVKit's seek start, proven by
+            // this clock jump. Restore wanted playback so the seek
+            // lands playing. A user pause followed by no jump (or
+            // an explicit pause/play, which clears the stamp)
+            // never reaches here.
+            pipRate0PauseAt = 0
+            logPiPSeek("rate0=seek-after-pause")
+            setPaused(false)
+        } else if wantsPlayback, !interrupted, engine.isPaused {
             play()
         }
         publishNowPlaying()
@@ -892,7 +917,6 @@ extension PlaybackCoordinator {
                 lastPiPProxyProbeAt = nowMono
                 LocalHLSProxy.shared.ensureListeningAsync()
             }
-            if !waiting, !engine.isPaused { pipStallRestartUsed = false }
         } else if backgrounded, wantsPlayback, seekHold != nil {
             ensurePiPSeekLease()
         } else if !waiting, !engine.isPaused {

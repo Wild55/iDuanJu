@@ -281,19 +281,15 @@ extension PlaybackCoordinator {
         clockAnchor = nil
         // A software source or fallback can replace the PiP content during an episode load.
         // That stop belongs to the handover, not to the user pressing the close button.
-        // System-removed buffering window (1.0.64): a stop while
-        // playback is wanted and the buffer is empty/waiting/seeking
-        // is the stall removal, not the close button — restart once
-        // per stall instead of flipping intent. A close tap during
-        // buffering is indistinguishable and may restart once.
-        if !continuePiP, !wasRestoring, wantsPlayback, !pipStallRestartUsed,
-           engine.isWaiting || engine.bufferedUntil <= engine.currentTime + 0.5 || seekHold != nil {
-            pipStallRestartUsed = true
-            continuePiP = true
-            logPiPSeek("didStop=stall-restart")
-            ensurePiPSeekLease()
-            play()
-        }
+        // No stall-restart (1.0.65, user rejected close-may-restart):
+        // a user close during buffering is indistinguishable from a
+        // system removal in didStop, and user experience wins — the
+        // window stays closed and playback pauses below. A system
+        // removal during a stall likewise stays removed; the OSD
+        // didStop line still records it for the E1 experiment
+        // (exp=noReopen + didStop, no activate-reopen = removal
+        // was system/supply side). Only a preset handover
+        // (continuePiP, episode/engine replacement) restarts.
         if continuePiP {
             // Keep the replacement renderer alive until its own PiP controller starts. Clearing
             // this flag here can tear down the newly loaded video while still backgrounded.
