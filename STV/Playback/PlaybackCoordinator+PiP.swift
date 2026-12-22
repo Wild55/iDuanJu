@@ -126,12 +126,33 @@ extension PlaybackCoordinator {
                 if self.pip == nil || self.engine.pipIdentity != self.pipIdentity {
                     if !self.pipActive, self.pip?.isPictureInPictureActive != true { self.refreshPiP() }
                 } else if let controller: AVPictureInPictureController = self.pip,
+                          !controller.isPictureInPicturePossible,
+                          self.pip?.isPictureInPictureActive != true,
+                          self.readyIndex != nil, waited >= 4 {
+                    // OSD evidence (1.0.64): playbackFailed preset
+                    // continuePiP and activate-reopen replaced the
+                    // item under the live window, but the window
+                    // never came back. A controller whose possible
+                    // stays false after the replacement (stale layer
+                    // binding) made the loop below wait forever.
+                    // Rebuild the controller once against the same
+                    // layer; refreshPiP re-arms this loop.
+                    self.logPiPSeek("restart=rebuild-controller")
+                    self.pipActive = false
+                    self.pipIdentity = nil
+                    self.pipObservation = nil
+                    self.pip?.delegate = nil
+                    self.pip = nil
+                    self.refreshPiP()
+                    break
+                } else if let controller: AVPictureInPictureController = self.pip,
                           controller.isPictureInPicturePossible,
                           self.wantsPlayback, !self.interrupted,
                           self.readyIndex != nil || self.pendingPiPError != nil,
                           self.pipRestartStartAttempts < 3, Date().timeIntervalSince(lastStartAt) >= 2 {
                     self.pipRestartStartAttempts += 1
                     lastStartAt = Date()
+                    self.logPiPSeek("restart=start#\(self.pipRestartStartAttempts)")
                     controller.startPictureInPicture()
                 }
                 try? await Task.sleep(for: .milliseconds(500))
