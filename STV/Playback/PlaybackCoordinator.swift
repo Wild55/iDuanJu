@@ -455,6 +455,21 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// a seek, no jump means the user really paused.
     var pipPauseConfirmTask: Task<Void, Never>?
     var pipPauseConfirmGeneration = 0
+    /// Seek-echo grace (1.0.59): AVKit's PiP ±10 / scrub seek sets rate 0
+    /// at seek start AND can report rate 0 again at seek completion,
+    /// after the coordinator/adopted seekHold has already cleared on
+    /// landing. A rate-0 report inside this window is that echo, not
+    /// the pause button, and must never flip wantsPlayback — the flip
+    /// also paused prefetch and cleared continuePiP, so the landed
+    /// seek stayed paused forever and a buffering seek lost every
+    /// recovery path until the system took the window away.
+    var pipSeekEchoGraceUntil: CFTimeInterval = 0
+    /// Last external (AVKit direct) seek adopted by the tick detector,
+    /// for de-duplicating a remote skip/scrub command for the SAME tap
+    /// arriving after the direct seek already moved the clock (1.0.59):
+    /// without this the handler seeked a second ±10 from the adopted
+    /// target. Direction is the signed clock jump.
+    var lastAdoptedExternalSeek: (target: Double, direction: Double, at: CFTimeInterval)?
     /// Episode index sampled by the previous tick, so an external-seek
     /// clock jump is never read across an episode change (1.0.58).
     var lastTickReadyIndex: Int?
@@ -684,6 +699,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pipPauseConfirmGeneration += 1
         pipPauseConfirmTask?.cancel()
         pipPauseConfirmTask = nil
+        pipSeekEchoGraceUntil = 0
+        lastAdoptedExternalSeek = nil
         sleepMode = 0
         onSleepTriggered = nil
         save(force: true)

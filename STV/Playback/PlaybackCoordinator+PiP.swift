@@ -219,13 +219,19 @@ extension PlaybackCoordinator {
             if !wasRestoring {
                 setPaused(true)
             } else {
-                pipRestoreGraceUntil = Date().addingTimeInterval(0.35)
-                resumeIfRequested()
-                let token = activation
-                Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(250))
-                    guard let self, self.activation == token, !self.backgrounded else { return }
-                    self.resumeIfRequested()
+                // A PiP pause still being confirmed when the user
+                // returns must win over the restore resume (1.0.59);
+                // a seek echo being confirmed keeps playback wanted.
+                resolvePendingPiPPauseOnForeground()
+                if wantsPlayback {
+                    pipRestoreGraceUntil = Date().addingTimeInterval(0.35)
+                    resumeIfRequested()
+                    let token = activation
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard let self, self.activation == token, !self.backgrounded else { return }
+                        self.resumeIfRequested()
+                    }
                 }
             }
         }
@@ -330,6 +336,9 @@ extension PlaybackCoordinator {
         setPrefetchPaused(false)
         audioSessionActive = false
         continuePiP = false
+        // Resolve a still-pending PiP pause confirmation before any
+        // foreground resume/reopen path reads wantsPlayback (1.0.59).
+        resolvePendingPiPPauseOnForeground()
         if !pipActive {
             engine.setPiPActive(false)
             engine.setBackgroundAudioOnly(false)
@@ -440,8 +449,27 @@ extension PlaybackCoordinator {
     // post-seek play re-assert all apply, and a playing seek lands
     // playing while a paused seek stays paused (seek(fraction:) only
     // re-asserts under wantsPlayback).
+    /// Same-tap de-duplication (1.0.59): AVKit's PiP skip/scrub can
+    /// seek AVPlayer directly AND deliver the remote command for the
+    /// same tap. The direct seek is adopted by the tick detector; a
+    /// remote handler running after that would seek a second ±10
+    /// from the adopted target (seek(by:) bases on seekHold), or
+    /// re-seek the scrub target and restart its buffering. A handler
+    /// arriving within 2 s of an adopted external seek in the same
+    /// direction (skip) or to the same position (scrub) is that
+    /// duplicate. Remote-only routes (lock screen, headset) have no
+    /// preceding adoption and are unaffected; a genuine second tap
+    /// still lands through its own direct seek + adoption.
+    func isDuplicatePiPRemoteSeek(direction: Double) -> Bool {
+        guard pipActive, let adopted = lastAdoptedExternalSeek,
+              CACurrentMediaTime() - adopted.at < 2.0,
+              adopted.direction * direction > 0 else { return false }
+        return true
+    }
+
     @objc func remoteSkipForward(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
         guard !isLive, duration > 0 else { return .commandFailed }
+        if isDuplicatePiPRemoteSeek(direction: 1) { return .success }
         let interval: Double = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
         seek(by: interval)
         return .success
@@ -449,6 +477,7 @@ extension PlaybackCoordinator {
 
     @objc func remoteSkipBackward(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
         guard !isLive, duration > 0 else { return .commandFailed }
+        if isDuplicatePiPRemoteSeek(direction: -1) { return .success }
         let interval: Double = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
         seek(by: -interval)
         return .success
@@ -457,6 +486,11 @@ extension PlaybackCoordinator {
     @objc func remoteChangePosition(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
         guard !isLive, duration > 0,
               let positionEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+        if pipActive, let adopted = lastAdoptedExternalSeek,
+           CACurrentMediaTime() - adopted.at < 2.0,
+           abs(positionEvent.positionTime - adopted.target) < 2.0 {
+            return .success
+        }
         seek(fraction: positionEvent.positionTime / duration)
         return .success
     }

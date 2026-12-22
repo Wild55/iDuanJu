@@ -105,16 +105,23 @@ extension PlaybackCoordinator {
                 if playing { target.pause() }
                 return
             }
-            if !playing, self.pipActive, self.wantsPlayback, !self.interrupted,
-               self.seekHold == nil, self.seekTask == nil, self.pendingSeekTarget == nil {
-                // PiP pause-or-seek (1.0.58): AVKit's ±10 / scrub seek
-                // can set rate 0 mid-seek, indistinguishable here from
-                // the pause button. Confirm after a short window
-                // instead of flipping intent at once — that flip
-                // stopped prefetch and left the seek landed paused
-                // forever. A coordinator seek already in flight keeps
-                // the immediate path, so pausing during our own seek
-                // still wins at once.
+            if !playing, self.pipActive, self.wantsPlayback, !self.interrupted {
+                // PiP pause-or-seek (1.0.58, widened 1.0.59): AVKit's
+                // ±10 / scrub seek sets rate 0 at seek start and can
+                // report rate 0 again at seek completion,
+                // indistinguishable here from the pause button.
+                // Confirm instead of flipping intent at once — that
+                // flip stopped prefetch, cleared continuePiP and left
+                // the seek landed paused forever (or buffering with
+                // every recovery path gated off until the system
+                // took the window). 1.0.58 exempted a coordinator /
+                // adopted seek already in flight, which is exactly
+                // when the completion echo arrives, so the exemption
+                // is gone: every PiP rate-0 report while playback is
+                // wanted goes through confirmation. A real pause
+                // still applies, after the stationary window in
+                // schedulePiPPauseConfirm; the PiP icon is
+                // system-drawn and already shows ▶.
                 self.schedulePiPPauseConfirm()
                 return
             }
@@ -122,40 +129,97 @@ extension PlaybackCoordinator {
         }
     }
 
-    /// Confirm a PiP rate-0 report (1.0.58): if the clock jumped in the
-    /// window it was an AVKit seek — adopt it and keep playing; if the
-    /// player is still parked at the same position it was the pause
-    /// button — apply the pause then. A real pause is delayed by the
-    /// window only; the PiP icon is system-drawn and already shows ▶.
+    /// Confirm a PiP rate-0 report (1.0.58, polling rewrite 1.0.59).
+    /// Seek evidence — a clock jump, a live seekHold, waiting, or the
+    /// seek-echo grace window — means it was AVKit's seek (start or
+    /// completion echo): adopt if needed, re-assert play, never flip
+    /// intent. No evidence and a stationary paused clock for the full
+    /// window means the pause button: apply the pause then. The old
+    /// one-shot 0.7 s check flipped intent whenever the clock had not
+    /// jumped yet (cold target segment) or had already landed and
+    /// cleared the hold (delayed echo), which is how 1.0.58 still
+    /// landed paused. While confirmation is pending the tick
+    /// auto-resume / mid-stall watchdog are suppressed, so a real
+    /// pause is not fought during the window; returning to the app
+    /// resolves the pending decision immediately
+    /// (resolvePendingPiPPauseOnForeground). Known trade-off: pausing
+    /// during a PiP seek's buffering, or within the grace window
+    /// after it lands, is read as the seek echo and playback resumes
+    /// once — pausing again after landing applies normally. The two
+    /// are indistinguishable in the rate signal, and flipping on the
+    /// echo broke every PiP seek.
     func schedulePiPPauseConfirm() {
         pipPauseConfirmGeneration += 1
         let generation: Int = pipPauseConfirmGeneration
         let token: UUID = activation
         let baseline: Double = engine.currentTime
         let tickBaseline: Double = lastTickTime
+        let holdAtStart: Bool = seekHold != nil || seekTask != nil || pendingSeekTarget != nil
         pipPauseConfirmTask?.cancel()
         pipPauseConfirmTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(700))
-            guard let self, !Task.isCancelled,
-                  self.pipPauseConfirmGeneration == generation,
+            var waited: Double = 0
+            while waited < 20.0 {
+                try? await Task.sleep(for: .milliseconds(250))
+                waited += 0.25
+                guard let self, !Task.isCancelled,
+                      self.pipPauseConfirmGeneration == generation,
+                      self.activation == token else { return }
+                guard self.wantsPlayback, !self.interrupted, self.readyIndex != nil else {
+                    self.pipPauseConfirmTask = nil
+                    return
+                }
+                if !self.engine.isPaused {
+                    // Playing again, or waiting at a wanted rate:
+                    // AVKit restored the rate itself, or our play
+                    // re-assert took. Intent stands either way.
+                    self.pipPauseConfirmTask = nil
+                    return
+                }
+                let now: Double = self.engine.currentTime
+                let jumped: Bool = abs(now - baseline) > 2.5
+                    || (tickBaseline >= 0 && abs(now - tickBaseline) > 2.5)
+                let seekEvidence: Bool = jumped || holdAtStart
+                    || self.seekHold != nil || self.engine.isWaiting
+                    || CACurrentMediaTime() < self.pipSeekEchoGraceUntil
+                if seekEvidence {
+                    if jumped, self.seekHold == nil {
+                        self.adoptExternalSeek(to: now, from: tickBaseline >= 0 ? tickBaseline : baseline)
+                    }
+                    if self.engine.isPaused { self.play() }
+                    self.pipPauseConfirmTask = nil
+                    return
+                }
+                if waited >= 2.0 {
+                    // Stationary, paused, no seek evidence for the
+                    // whole window: the pause button.
+                    self.pipPauseConfirmTask = nil
+                    if self.engine.isPaused { self.setPaused(true) }
+                    return
+                }
+            }
+            guard let self, self.pipPauseConfirmGeneration == generation,
                   self.activation == token else { return }
             self.pipPauseConfirmTask = nil
-            guard self.wantsPlayback, !self.interrupted, self.readyIndex != nil else { return }
-            let now: Double = self.engine.currentTime
-            let jumped: Bool = abs(now - baseline) > 2.5
-                || (tickBaseline >= 0 && abs(now - tickBaseline) > 2.5)
-            if jumped || self.seekHold != nil {
-                // It was a seek (the tick jump detector may already
-                // have adopted it and set the hold). Keep intent,
-                // re-aim prefetch/watchdog at the landing point and
-                // re-assert play if the seek settled paused.
-                if self.seekHold == nil { self.adoptExternalSeek(to: now) }
-                if self.engine.isPaused { self.play() }
-                return
+            if self.wantsPlayback, !self.interrupted, self.engine.isPaused {
+                self.play()
             }
-            if self.engine.isPaused {
-                self.setPaused(true)
-            }
+        }
+    }
+
+    /// Returning to the app with a PiP pause confirmation still
+    /// pending (1.0.59): resolve it now instead of letting the
+    /// foreground resume paths restart a video the user paused in
+    /// PiP, or pause one whose seek echo was still being confirmed.
+    func resolvePendingPiPPauseOnForeground() {
+        guard pipPauseConfirmTask != nil else { return }
+        let seekEvidence: Bool = seekHold != nil || seekTask != nil
+            || pendingSeekTarget != nil || engine.isWaiting
+            || CACurrentMediaTime() < pipSeekEchoGraceUntil
+        pipPauseConfirmGeneration += 1
+        pipPauseConfirmTask?.cancel()
+        pipPauseConfirmTask = nil
+        if !seekEvidence, wantsPlayback, !interrupted, engine.isPaused {
+            setPaused(true)
         }
     }
 
@@ -165,10 +229,12 @@ extension PlaybackCoordinator {
     /// clock at the target, urgent-prefetch the target segment, arm
     /// the seek watchdog, and resume if playback was wanted. A paused
     /// external seek stays paused (play only under wantsPlayback).
-    func adoptExternalSeek(to target: Double) {
+    func adoptExternalSeek(to target: Double, from: Double? = nil) {
         guard readyIndex != nil, duration > 0, !isLive else { return }
         let clamped: Double = max(0, min(duration, target))
         let now: CFTimeInterval = CACurrentMediaTime()
+        lastAdoptedExternalSeek = (clamped, clamped - (from ?? lastTickTime), now)
+        pipSeekEchoGraceUntil = now + 2.5
         (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
         seekHold = (clamped, now + 3.0, now + 10.0)
         clockAnchor = (clamped, now, engine.currentTime)
@@ -484,6 +550,10 @@ extension PlaybackCoordinator {
         clock.update { $0.time = target }
         seekHold = (target, now + 3.0, now + 10.0)
         clockAnchor = (target, now, engine.currentTime)
+        // A coordinator seek issued from PiP (remote skip/scrub route)
+        // gets the same echo grace as an adopted one (1.0.59); the
+        // tick landing refresh extends it past completion.
+        if pipActive || continuePiP { pipSeekEchoGraceUntil = now + 4.0 }
         // Re-arm the stall watchdog for this seek (it previously only armed on load):
         // renews while download bytes keep arriving, fails over only on no progress.
         if let i = readyIndex ?? current, let src = openedSource ?? prepared[i] {
@@ -622,7 +692,7 @@ extension PlaybackCoordinator {
            lastTickTime >= 0, lastTickReadyIndex == readyIndex, openedIndex == readyIndex {
             let jump: Double = t - lastTickTime
             if jump > 2.5 || jump < -2.5 {
-                adoptExternalSeek(to: t)
+                adoptExternalSeek(to: t, from: lastTickTime)
             }
         }
         var shown = t
@@ -636,6 +706,10 @@ extension PlaybackCoordinator {
             // not seeking, not waiting, soft window passed, still far from the target.
             if !inFlightSeek && !waiting && t >= hold.target - 0.1 && t < hold.target + 1.5 {
                 seekHold = nil
+                // Landing refreshes the seek-echo grace (1.0.59): a
+                // delayed AVKit rate-0 completion echo arriving now
+                // must not be read as the pause button.
+                if pipActive || continuePiP { pipSeekEchoGraceUntil = CACurrentMediaTime() + 2.5 }
                 // Landed at/after target: re-arm the s+1 chain for THIS seek
                 // (1.0.52b — noteFirstFrame only fired once per episode, so
                 // post-seek chain waited for the whole target segment).
@@ -650,6 +724,7 @@ extension PlaybackCoordinator {
                 // Engine settled short of target (MPV keyframe landing):
                 // same chain re-arm; held clears on stable playing.
                 seekHold = nil
+                if pipActive || continuePiP { pipSeekEchoGraceUntil = CACurrentMediaTime() + 2.5 }
                 if hasFirstFrame, engine.hasRenderedFrame, let i = readyIndex,
                    let tok = prefetchTokens[i] {
                     LocalHLSProxy.shared.noteFirstFrame(tok)
@@ -691,7 +766,7 @@ extension PlaybackCoordinator {
         // gate left a PiP stall self-paused forever until the system took
         // the window away. Pure background (no PiP) keeps the old behaviour.
         let pipForegroundEquivalent: Bool = pipActive || continuePiP
-        if wantsPlayback, !interrupted, !backgrounded || pipForegroundEquivalent, readyIndex != nil, readyIndex == current, stopped || waitingStuck,
+        if wantsPlayback, !interrupted, pipPauseConfirmTask == nil, !backgrounded || pipForegroundEquivalent, readyIndex != nil, readyIndex == current, stopped || waitingStuck,
            current.flatMap({ errors[$0] }) == nil,
            isLive || duration <= 0 || t < duration - 0.5 {
             // Stall hysteresis (1.0.54): poking play every 1 s into an
@@ -802,7 +877,7 @@ extension PlaybackCoordinator {
         // buffer drops to .paused, not waiting, and the old waiting-only
         // condition let every paused tick reset the totals below — the
         // 120 s cap never arrived and the stall loop ran forever.
-        if hasFirstFrame, waiting || engine.isPaused, wantsPlayback, !interrupted, !backgrounded || pipForegroundEquivalent,
+        if hasFirstFrame, waiting || engine.isPaused, wantsPlayback, !interrupted, pipPauseConfirmTask == nil, !backgrounded || pipForegroundEquivalent,
            seekHold == nil, let i = readyIndex, let src = openedSource {
             // Segment-boundary stall: re-arm the s+1 chain (1.0.54) —
             // noteFirstFrame only fired on first frame / seek landing,
