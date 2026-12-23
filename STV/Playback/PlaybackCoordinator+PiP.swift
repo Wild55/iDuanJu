@@ -250,6 +250,11 @@ extension PlaybackCoordinator {
 
     func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
         guard controller === pip else { return }
+        // 1.0.67: willStop was unlogged — a system removal during a
+        // stall left no trace before didStop. Record state here:
+        // restoring=true means return-to-app, wants+waiting/empty
+        // buffer means stall removal, healthy+wants means close tap.
+        logPiPSeek("willStop continue=\(continuePiP) restoring=\(restoringPiP) wants=\(wantsPlayback) waiting=\(engine.isWaiting) bufLead=\(String(format: "%.1f", engine.bufferedUntil - engine.currentTime))")
         if !continuePiP { pipActive = false }
         updateRemoteSkipCommandsEnabled()
     }
@@ -303,17 +308,8 @@ extension PlaybackCoordinator {
             engine.setPiPActive(false)
             syncPiPSubtitleSelection()
             if !wasRestoring {
-                if !pipSeekEvents.isEmpty {
-                    notice = "PiP诊断 " + pipSeekEvents.suffix(8).joined(separator: " · ")
-                }
                 setPaused(true)
             } else {
-                // Diagnostic (1.0.61): surface the recent PiP seek
-                // event sequence on return so a screenshot settles
-                // which path a failed seek took.
-                if !pipSeekEvents.isEmpty {
-                    notice = "PiP诊断 " + pipSeekEvents.suffix(8).joined(separator: " · ")
-                }
                 // A PiP pause still being confirmed when the user
                 // returns must win over the restore resume (1.0.59);
                 // a seek echo being confirmed keeps playback wanted.

@@ -528,10 +528,23 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// as an OSD when returning from PiP so a screenshot can settle
     /// which path a failed seek took, instead of another guess.
     var pipSeekEvents: [String] = []
+    var pipDiagLoaded = false
+    var pipStallLogged = false
+    var pipLeaseRenewTask: Task<Void, Never>?
     func logPiPSeek(_ event: String) {
+        // 1.0.67: no OSD popup on return (user rejected it). Ring
+        // widened to 64 and persisted so a disappearance event is
+        // not evicted by the restore cycle (4 events x2 filled the
+        // old 8-line OSD exactly) and survives relaunch for later
+        // retrieval from defaults key stv.pipDiagLog.
+        if !pipDiagLoaded {
+            pipDiagLoaded = true
+            pipSeekEvents = UserDefaults.standard.stringArray(forKey: "stv.pipDiagLog") ?? []
+        }
         let stamp = String(format: "%.1f", engine.currentTime)
         pipSeekEvents.append("\(event)@\(stamp)")
-        if pipSeekEvents.count > 16 { pipSeekEvents.removeFirst(pipSeekEvents.count - 16) }
+        if pipSeekEvents.count > 64 { pipSeekEvents.removeFirst(pipSeekEvents.count - 64) }
+        UserDefaults.standard.set(pipSeekEvents, forKey: "stv.pipDiagLog")
         NSLog("%@", "[STV] pip-seek \(event) t=\(stamp) wants=\(wantsPlayback)")
     }
     /// Episode index sampled by the previous tick, so an external-seek
@@ -798,6 +811,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pipSeekEchoGraceUntil = 0
         pipRate0PauseAt = 0
         lastAdoptedExternalSeek = nil
+        pipLeaseRenewTask?.cancel()
+        pipLeaseRenewTask = nil
         pipSeekLease?.end()
         pipSeekLease = nil
         sleepMode = 0

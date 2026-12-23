@@ -386,9 +386,27 @@ extension PlaybackCoordinator {
         }
         pipSeekLease = lease
         NSLog("%@", "[STV] pip-seek lease begin t=\(engine.currentTime)")
+        // 1.0.67: renew BEFORE OS expiry with overlap. Expiry only
+        // re-took the lease when already waiting/empty; a stall
+        // starting after a healthy expiry had no assertion and the
+        // process (tick + in-process proxy) could suspend, starving
+        // the window until the system removed it. Renew at 20 s
+        // (assertion ~30 s): begin new, then end old — no gap.
+        pipLeaseRenewTask?.cancel()
+        pipLeaseRenewTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            guard let self, !Task.isCancelled, self.pipSeekLease === lease,
+                  self.wantsPlayback, self.pipBusy || (self.backgrounded && self.seekHold != nil) else { return }
+            self.pipSeekLease = nil
+            self.ensurePiPSeekLease()
+            lease.end()
+            self.logPiPSeek("lease=renewed")
+        }
     }
 
     func releasePiPSeekLease() {
+        pipLeaseRenewTask?.cancel()
+        pipLeaseRenewTask = nil
         guard pipSeekLease != nil else { return }
         pipSeekLease?.end()
         pipSeekLease = nil
@@ -925,6 +943,19 @@ extension PlaybackCoordinator {
             if nowMono - lastPiPProxyProbeAt > 5.0 {
                 lastPiPProxyProbeAt = nowMono
                 LocalHLSProxy.shared.ensureListeningAsync()
+                // Keep prefetch lead aimed at the playhead in PiP
+                // (1.0.67): supply must not idle while backgrounded.
+                updatePrefetch(at: t)
+            }
+            // Stall edges (1.0.67): previously unlogged, so a stall
+            // removal was invisible in the ring.
+            let stalling = waiting || (engine.isPaused && buffered <= t + 0.5)
+            if stalling, !pipStallLogged {
+                pipStallLogged = true
+                logPiPSeek("stall=start bufLead=\(String(format: "%.1f", buffered - t))")
+            } else if !stalling, pipStallLogged {
+                pipStallLogged = false
+                logPiPSeek("stall=end bufLead=\(String(format: "%.1f", buffered - t))")
             }
         } else if backgrounded, wantsPlayback, seekHold != nil {
             ensurePiPSeekLease()
