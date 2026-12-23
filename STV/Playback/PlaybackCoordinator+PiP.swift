@@ -286,6 +286,13 @@ extension PlaybackCoordinator {
     func handlePiPDidStop() {
         defer { updateRemoteSkipCommandsEnabled() }
         logPiPSeek("didStop continue=\(continuePiP) restoring=\(restoringPiP) wants=\(wantsPlayback) waiting=\(engine.isWaiting) bufLead=\(String(format: "%.1f", engine.bufferedUntil - engine.currentTime)) possible=\(pip?.isPictureInPicturePossible ?? false)")
+        // 1.0.69: the persisted diag ring had no retrieval path, so a
+        // disappearance left no usable evidence. Copy it to the
+        // pasteboard when a wanted-playback window stops stalled or
+        // restoring; the user can paste it straight into chat.
+        if wantsPlayback, restoringPiP || engine.isWaiting || engine.bufferedUntil - engine.currentTime < 1.0 {
+            UIPasteboard.general.string = pipSeekEvents.suffix(32).joined(separator: "\n")
+        }
         let wasRestoring = restoringPiP
         pipActive = false
         restoringPiP = false

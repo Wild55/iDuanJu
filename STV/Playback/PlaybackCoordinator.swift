@@ -614,6 +614,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// the absolute cap behind the byte-renewed stall watchdog (1.0.45).
     var midStallTotalSeconds = 0.0
     var midStallSample: (bytes: Int, bufferedUntil: Double, time: Double)?
+    var frozenClockSeconds = 0.0
+    var frozenClockPos = -1.0
     @Published var firstFrames: [Int: UIImage] = [:]
 
     init(series: HGSeries, engine: PlayerEngine? = nil, resolve: ((Int) async throws -> Source)? = nil) {

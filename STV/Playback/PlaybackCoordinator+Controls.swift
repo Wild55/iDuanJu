@@ -1142,6 +1142,39 @@ extension PlaybackCoordinator {
             }
             (engine as? FrozenFrameProviding)?.refreshFrozenFrameCache()
         }
+        // Frozen-clock watchdog (1.0.69, user video on 1.0.68): return
+        // from PiP, tap play, icon flips to pause, picture and clock stay
+        // frozen while bytes still download. Every existing guard missed
+        // it: auto-resume needs stopped or buffer-ahead, mid-stall resets
+        // on any byte progress, frozen-picture needs the clock advancing.
+        // Wanted playback with an unchanged clock for 8 s in the
+        // foreground is dead regardless of download activity: reopen at
+        // the same position through the bounded stall ladder.
+        if hasFirstFrame, wantsPlayback, !interrupted, !backgrounded, !pipActive,
+           !isLive, seekHold == nil, seekTask == nil, pendingSeekTarget == nil,
+           readyIndex != nil, readyIndex == current, t > 0.5,
+           duration <= 0 || t < duration - 0.5,
+           current.flatMap({ errors[$0] }) == nil {
+            if frozenClockPos >= 0, abs(t - frozenClockPos) < 0.05 {
+                frozenClockSeconds += 0.25
+            } else {
+                frozenClockPos = t
+                frozenClockSeconds = 0
+            }
+            if frozenClockSeconds >= 8, let i = readyIndex, let src = openedSource {
+                frozenClockSeconds = 0
+                frozenClockPos = -1
+                logPiPSeek("frozenClock=reopen waiting=\(waiting) paused=\(engine.isPaused) bufLead=\(String(format: "%.1f", buffered - t))")
+                if !isLive { carryPosition = (i, t) }
+                freezeFrame(for: i)
+                playbackFailed(i, src: src, container: openedContainer,
+                               engine: engine.kind, error: URLError(.timedOut), stalled: true)
+                return
+            }
+        } else {
+            frozenClockSeconds = 0
+            frozenClockPos = -1
+        }
         // Mid-playback stall watchdog (1.0.44): waiting with no download /
         // buffer / clock progress for 15 s (e.g. MPV segment connection died
         // across backgrounding) reopens at the same position instead of
@@ -1164,17 +1197,20 @@ extension PlaybackCoordinator {
             // Any byte progress on any path (tail-resume included) renews
             // (1.0.45); only a full no-progress window or the 120 s total
             // cap fails over.
-            let byteProgress = sample.lastByteAge.map { $0 < 2 } ?? false
-            if byteProgress || (midStallSample.map {
-                sample.bytes > $0.bytes || sample.bufferedUntil > $0.bufferedUntil + 0.5 || t > $0.time + 0.5
-            } ?? false) {
+            // 1.0.69: bytes arriving somewhere is not progress — the
+            // 1.0.68 freeze downloaded at 1.8MB/s with the clock stuck,
+            // and byte progress reset this watchdog forever. Only the
+            // buffer lead or the clock actually advancing counts.
+            if midStallSample.map {
+                sample.bufferedUntil > $0.bufferedUntil + 0.5 || t > $0.time + 0.5
+            } ?? false {
                 midStallSeconds = 0
             } else {
                 midStallSeconds += 0.25
             }
             midStallSample = (max(midStallSample?.bytes ?? 0, sample.bytes),
                               max(midStallSample?.bufferedUntil ?? 0, sample.bufferedUntil), t)
-            if midStallSeconds >= 15 || midStallTotalSeconds >= 60 {
+            if midStallSeconds >= 10 || midStallTotalSeconds >= 30 {
                 midStallSeconds = 0
                 midStallTotalSeconds = 0
                 midStallSample = nil
