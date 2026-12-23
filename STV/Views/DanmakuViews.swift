@@ -353,10 +353,16 @@ enum DanmakuVirtualStageMath {
         lastRenderedStageTime: Double,
         previousEpisodeDuration: Double
     ) -> Double {
-        if lastRenderedStageTime > currentOffset + 0.001 {
+        let prevDur = max(0, previousEpisodeDuration)
+        let renderedDelta = lastRenderedStageTime - currentOffset
+        // Guard against a 1-frame wrap where AVQueuePlayer/MPV resets playhead to ~0.01s before transitionSequence increments.
+        if prevDur > 3.0 && renderedDelta < min(1.0, prevDur * 0.25) {
+            return currentOffset + prevDur
+        }
+        if renderedDelta > 0.001 {
             return lastRenderedStageTime
         }
-        return currentOffset + max(0, previousEpisodeDuration)
+        return currentOffset + prevDur
     }
 
     static func trailingLaneTails(
@@ -378,6 +384,33 @@ enum DanmakuVirtualStageMath {
         }
         return tails
     }
+}
+
+/// Combines source notices (e.g. pagination truncation) with layout placement counts so neither hides the other.
+enum DanmakuStatusFormatter {
+    static func format(
+        rawCount: Int,
+        mergedCount: Int,
+        placedCount: Int,
+        merge: Bool,
+        notice: String
+    ) -> String {
+        let trimmed = notice.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard rawCount > 0 else { return trimmed }
+        if !trimmed.isEmpty {
+            return merge
+                ? "\(trimmed) · 合并后 \(mergedCount) 条 · 上屏 \(placedCount) 条"
+                : "\(trimmed) · 上屏 \(placedCount) 条"
+        }
+        return merge
+            ? "本集 \(rawCount) 条 · 合并后 \(mergedCount) 条 · 上屏 \(placedCount) 条"
+            : "本集 \(rawCount) 条 · 上屏 \(placedCount) 条"
+    }
+}
+
+@MainActor
+private final class DanmakuLoadGuard {
+    var token: Int = 0
 }
 
 private struct DanmakuPreviewSample {
@@ -419,16 +452,22 @@ struct DanmakuOverlay: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var settings = DanmakuSettings.shared
     @State private var raw: [HGDanmaku] = []
+    @State private var rawVersion = 0
     @State private var placed: [DanmakuLayout.Placed] = []
+    @State private var placedStageOffset: Double = 0
+    @State private var placedTransitionSeq: Int = -1
     @State private var parsedColors: [UIColor] = []
     @State private var colorKeys: [UInt32] = []
     @State private var layoutGeneration = 0
     @State private var key = ""
     @State private var layoutTask: Task<Void, Never>?
     @State private var stageBridge = DanmakuStageBridge()
+    @State private var loadGuard = DanmakuLoadGuard()
     @State private var episodeStageOffset: Double = 0
     @State private var episodeLaneTails: [DanmakuLayout.LaneTail?] = []
     @State private var lastTransitionSeq: Int = -1
+    @State private var currentLoadNotice = ""
+    @State private var lastMergedCount = 0
 
     var body: some View {
         let shouldPause = !previewActive && (playbackPaused || scenePhase != .active)
@@ -438,6 +477,8 @@ struct DanmakuOverlay: View {
                 co: co,
                 bridge: stageBridge,
                 placed: placed,
+                placedStageOffset: placedStageOffset,
+                placedTransitionSeq: placedTransitionSeq,
                 parsedColors: parsedColors,
                 colorKeys: colorKeys,
                 layoutGeneration: layoutGeneration,
@@ -468,7 +509,7 @@ struct DanmakuOverlay: View {
     static func laneHeight(_ s: DanmakuSettings) -> CGFloat { s.fontPoints * 1.55 }
 
     private func layoutKey(_ size: CGSize) -> String {
-        "\(vid)|\(co.transitionSequence)|\(Int((episodeStageOffset * 10).rounded()))|\(raw.count)|\(Int(size.width))|\(rows)|\(settings.speed.rawValue)|\(Int((settings.fontScale * 100).rounded()))|\(settings.merge)|\(settings.likesPriority)|\(settings.blockWords.joined(separator: "\u{1F}"))"
+        "\(vid)|\(source ?? "")|\(co.transitionSequence)|\(rawVersion)|\(Int((episodeStageOffset * 10).rounded()))|\(raw.count)|\(Int(size.width))|\(rows)|\(settings.speed.rawValue)|\(Int((settings.fontScale * 100).rounded()))|\(settings.merge)|\(settings.likesPriority)|\(settings.blockWords.joined(separator: "\u{1F}"))"
     }
 
     private func scheduleRelayout(_ size: CGSize, _ k: String) {
@@ -478,8 +519,13 @@ struct DanmakuOverlay: View {
         layoutTask = nil
 
         let items = raw
+        let timeOffset = episodeStageOffset
+        let targetSeq = co.transitionSequence
         if items.isEmpty {
             placed = []
+            placedStageOffset = timeOffset
+            placedTransitionSeq = targetSeq
+            lastMergedCount = 0
             parsedColors = []
             colorKeys = []
             layoutGeneration &+= 1
@@ -493,7 +539,6 @@ struct DanmakuOverlay: View {
         let screenW = size.width
         let targetFont = font
         let targetDur = settings.speed.duration
-        let timeOffset = episodeStageOffset
         let tails = episodeLaneTails
 
         // Small lists lay out instantaneously; large episodes run off MainActor so slider drags never drop frames.
@@ -510,7 +555,7 @@ struct DanmakuOverlay: View {
                 timeOffset: timeOffset,
                 initialLaneTails: tails
             )
-            applyLayout(result, rawCount: items.count, merge: merge)
+            applyLayout(result, rawCount: items.count, merge: merge, stageOffset: timeOffset, transitionSeq: targetSeq)
             return
         }
 
@@ -530,7 +575,7 @@ struct DanmakuOverlay: View {
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard key == k else { return }
-                applyLayout(result, rawCount: items.count, merge: merge)
+                applyLayout(result, rawCount: items.count, merge: merge, stageOffset: timeOffset, transitionSeq: targetSeq)
             }
         }
     }
@@ -576,9 +621,14 @@ struct DanmakuOverlay: View {
     private func applyLayout(
         _ result: (placed: [DanmakuLayout.Placed], colorHex: [UInt32], mergedCount: Int),
         rawCount: Int,
-        merge: Bool
+        merge: Bool,
+        stageOffset: Double,
+        transitionSeq: Int
     ) {
         placed = result.placed
+        placedStageOffset = stageOffset
+        placedTransitionSeq = transitionSeq
+        lastMergedCount = result.mergedCount
         colorKeys = result.colorHex
         layoutGeneration &+= 1
         parsedColors = result.colorHex.map { rgb in
@@ -591,9 +641,13 @@ struct DanmakuOverlay: View {
             )
         }
         if rawCount > 0 {
-            settings.status = merge
-                ? "本集 \(rawCount) 条 · 合并后 \(result.mergedCount) 条 · 上屏 \(result.placed.count) 条"
-                : "本集 \(rawCount) 条 · 上屏 \(result.placed.count) 条"
+            settings.status = DanmakuStatusFormatter.format(
+                rawCount: rawCount,
+                mergedCount: result.mergedCount,
+                placedCount: result.placed.count,
+                merge: merge,
+                notice: currentLoadNotice
+            )
         }
     }
 
@@ -606,6 +660,8 @@ struct DanmakuOverlay: View {
 
     private func load() async {
         layoutTask?.cancel(); layoutTask = nil
+        loadGuard.token &+= 1
+        let loadToken = loadGuard.token
         let seq = co.transitionSequence
         let kind = co.lastTransitionKind
         if seq != lastTransitionSeq {
@@ -632,7 +688,17 @@ struct DanmakuOverlay: View {
         }
 
         // Keep carryover in-flight layers alive during seamless auto-advance; only reset `raw`/`placed` for the new episode.
-        raw = []; placed = []; parsedColors = []; colorKeys = []; layoutGeneration &+= 1; key = ""
+        raw = []
+        rawVersion &+= 1
+        placed = []
+        placedStageOffset = episodeStageOffset
+        placedTransitionSeq = seq
+        lastMergedCount = 0
+        currentLoadNotice = ""
+        parsedColors = []
+        colorKeys = []
+        layoutGeneration &+= 1
+        key = ""
         let r: HGDanmakuResult
         if let source {
             settings.status = "弹幕加载中…"
@@ -648,28 +714,46 @@ struct DanmakuOverlay: View {
         } else {
             guard !vid.isEmpty, seriesId.allSatisfy(\.isNumber) else { return }
             if let cached = await HGDanmakuClient.shared.cached(seriesId: seriesId, vid: vid) {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, loadGuard.token == loadToken else { return }
+                currentLoadNotice = cached.notice
                 raw = cached.items
+                rawVersion &+= 1
                 settings.status = cached.items.isEmpty ? cached.notice : (cached.notice.isEmpty ? "本集 \(cached.items.count) 条" : cached.notice)
             } else {
                 settings.status = "弹幕加载中…"
             }
-            let targetVid = vid
             let targetSeq = seq
             r = await HGDanmakuClient.shared.fetch(seriesId: seriesId, vid: vid) { partial in
                 Task { @MainActor in
-                    guard self.vid == targetVid, self.co.transitionSequence == targetSeq, !partial.items.isEmpty else { return }
+                    guard self.loadGuard.token == loadToken, self.co.transitionSequence == targetSeq, !partial.items.isEmpty else { return }
                     if self.raw.count < partial.items.count {
                         self.raw = partial.items
+                        self.rawVersion &+= 1
                     }
                 }
             }
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, loadGuard.token == loadToken else { return }
+        currentLoadNotice = r.notice
         if raw != r.items {
             raw = r.items
+            rawVersion &+= 1
+            settings.status = r.items.isEmpty ? r.notice : (r.notice.isEmpty ? "本集 \(r.items.count) 条" : r.notice)
+        } else if r.items.isEmpty {
+            settings.status = r.notice
+        } else if placed.isEmpty {
+            // Defensive guarantee: if `raw` is non-empty yet no layout ran yet, bump `rawVersion` to force relayout.
+            rawVersion &+= 1
+            settings.status = r.notice.isEmpty ? "本集 \(r.items.count) 条" : r.notice
+        } else {
+            settings.status = DanmakuStatusFormatter.format(
+                rawCount: r.items.count,
+                mergedCount: lastMergedCount,
+                placedCount: placed.count,
+                merge: settings.merge,
+                notice: r.notice
+            )
         }
-        settings.status = r.items.isEmpty ? r.notice : (r.notice.isEmpty ? "本集 \(r.items.count) 条" : r.notice)
     }
 }
 
@@ -694,6 +778,8 @@ private struct DanmakuStageRepresentable: UIViewRepresentable {
     let co: PlaybackCoordinator
     let bridge: DanmakuStageBridge
     let placed: [DanmakuLayout.Placed]
+    let placedStageOffset: Double
+    let placedTransitionSeq: Int
     let parsedColors: [UIColor]
     let colorKeys: [UInt32]
     let layoutGeneration: Int
@@ -714,6 +800,8 @@ private struct DanmakuStageRepresentable: UIViewRepresentable {
         view.configure(
             co: co,
             placed: placed,
+            placedStageOffset: placedStageOffset,
+            placedTransitionSeq: placedTransitionSeq,
             parsedColors: parsedColors,
             colorKeys: colorKeys,
             layoutGeneration: layoutGeneration,
@@ -736,6 +824,8 @@ private struct DanmakuStageRepresentable: UIViewRepresentable {
         uiView.configure(
             co: co,
             placed: placed,
+            placedStageOffset: placedStageOffset,
+            placedTransitionSeq: placedTransitionSeq,
             parsedColors: parsedColors,
             colorKeys: colorKeys,
             layoutGeneration: layoutGeneration,
@@ -788,6 +878,8 @@ private final class DanmakuStageView: UIView {
 
     private weak var co: PlaybackCoordinator?
     private var placed: [DanmakuLayout.Placed] = []
+    private var placedStageOffset: Double = 0
+    private var placedTransitionSeq: Int = -1
     private var parsedColors: [UIColor] = []
     private var colorKeys: [UInt32] = []
     private var layoutGeneration: Int = -1
@@ -962,7 +1054,7 @@ private final class DanmakuStageView: UIView {
             )
             stageOffset = nextOffset
             lastRenderedStageTime = nextOffset
-            placed = []
+            if placedTransitionSeq != seq { placed = [] }
             cachedTransitionHandoff = (seq, nextOffset, tails)
             return (nextOffset, tails)
         } else {
@@ -970,15 +1062,28 @@ private final class DanmakuStageView: UIView {
             recycleAllCarryoverLayers()
             stageOffset = 0
             lastRenderedStageTime = 0
-            placed = []
+            if placedTransitionSeq != seq { placed = [] }
             cachedTransitionHandoff = (seq, 0, [])
             return (0, [])
+        }
+    }
+
+    private func syncTransitionIfNeeded(co: PlaybackCoordinator) {
+        if co.transitionSequence != lastHandledTransitionSeq {
+            _ = handleEpisodeTransition(
+                seq: co.transitionSequence,
+                kind: co.lastTransitionKind,
+                previousDuration: co.previousEpisodeDuration,
+                rows: rows
+            )
         }
     }
 
     func configure(
         co: PlaybackCoordinator,
         placed: [DanmakuLayout.Placed],
+        placedStageOffset: Double,
+        placedTransitionSeq: Int,
         parsedColors: [UIColor],
         colorKeys: [UInt32],
         layoutGeneration: Int,
@@ -993,20 +1098,26 @@ private final class DanmakuStageView: UIView {
         areaLabel: String,
         paused: Bool
     ) {
+        self.co = co
+        self.rows = max(1, rows)
+        // Process any coordinator episode transition BEFORE applying the freshly configured `placed`
+        // so `handleEpisodeTransition` never wipes a layout that already belongs to the new sequence.
+        syncTransitionIfNeeded(co: co)
+
         let placedChanged = self.layoutGeneration != layoutGeneration
         let fontBucket = Int((fontPoints * 2).rounded())
         let scale = window?.screen.scale ?? traitCollection.displayScale.nonZeroOrDefault
         let styleInvalidated = fontBucket != cachedFontBucket || abs(scale - cachedScale) > 0.01 || self.blockColor != blockColor
 
-        self.co = co
         self.placed = placed
+        self.placedStageOffset = placedStageOffset
+        self.placedTransitionSeq = placedTransitionSeq
         self.parsedColors = parsedColors
         self.colorKeys = colorKeys
         self.layoutGeneration = layoutGeneration
         self.fontPoints = fontPoints
         self.laneTop = laneTop
         self.laneHeight = laneHeight
-        self.rows = max(1, rows)
         self.duration = max(1.0, duration)
         self.opacity = opacity
         self.blockColor = blockColor
@@ -1092,24 +1203,25 @@ private final class DanmakuStageView: UIView {
 
         // Handle coordinator episode transitions immediately on the CADisplayLink tick before computing `stageTime`
         // so seamless auto-advances never see a 1-frame playhead wrap to 0 before SwiftUI updates.
-        if let co, co.transitionSequence != lastHandledTransitionSeq {
-            _ = handleEpisodeTransition(
-                seq: co.transitionSequence,
-                kind: co.lastTransitionKind,
-                previousDuration: co.previousEpisodeDuration,
-                rows: rows
-            )
+        if let co {
+            syncTransitionIfNeeded(co: co)
         }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
-        let stageTime: Double? = {
-            guard let co else { return nil }
+        // Only read `co.playhead` once the active episode is mounted with a live frame (or audio-only).
+        // During non-queued auto-advance (`onEnded -> activate`), `engine.currentTime` still holds the
+        // previous episode's end timestamp; adding `stageOffset + prevEnd` would double-advance `lastRenderedStageTime`.
+        let rawPlayhead: Double? = {
+            guard let co, co.readyIndex != nil, (co.hasFirstFrame || co.openedContainer == .audio) else { return nil }
             let raw = co.playhead
-            guard raw.isFinite else { return nil }
-            let s = stageOffset + raw
+            return raw.isFinite ? raw : nil
+        }()
+        let stageTime: Double? = {
+            guard let rawPlayhead else { return nil }
+            let s = stageOffset + rawPlayhead
             lastRenderedStageTime = s
             return s
         }()
@@ -1136,9 +1248,13 @@ private final class DanmakuStageView: UIView {
             carryoverEntries = kept
         }
 
-        // 1b) Active episode danmaku comments
+        // 1b) Active episode danmaku comments.
+        // Look up comments in `placedStageOffset + rawPlayhead` (the exact timeline `placed` was laid out against)
+        // so even if `stageOffset` and `episodeStageOffset` ever diverge across a transition, active comments never vanish.
+        let activeStageTime: Double? = rawPlayhead.map { placedStageOffset + $0 }
+        let placedMatchesCurrent = co.map { placedTransitionSeq < 0 || placedTransitionSeq == $0.transitionSequence } ?? true
         var seenIDs = Set<String>()
-        if let stageTime, !placed.isEmpty {
+        if let stageTime = activeStageTime, placedMatchesCurrent, !placed.isEmpty {
             let dur = duration
             var lo = 0, hi = placed.count
             while lo < hi {

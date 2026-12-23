@@ -566,6 +566,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var lastTransitionKind: EpisodeTransitionKind = .initial
     /// Duration (seconds) of the episode that just completed before a seamless auto-advance.
     var previousEpisodeDuration: Double = 0
+    var splitBrainPlayTicks = 0
+    var lastExplicitPauseAt: CFTimeInterval = 0
     var queuedNextIndex: Int?
     var queuedNextSource: Source?
     var queuedNextContainer: MediaContainer = .unknown

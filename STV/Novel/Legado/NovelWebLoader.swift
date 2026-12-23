@@ -158,6 +158,7 @@ final class NovelWebLoader: ObservableObject {
     }
 
     func prefetch(_ b: NovelBook, around i: Int) {
+        guard !b.isMediaSource else { return }
         if let old = activeReaderBook, old != b.id { cancelReader(old, keeping: []) }
         activeReaderBook = b.id
         let count = min(20, max(0, UserDefaults.standard.object(forKey: "novel.prefetch") as? Int ?? 3))

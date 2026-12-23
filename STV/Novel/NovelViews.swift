@@ -56,7 +56,14 @@ struct NovelHomeView: View {
     @State private var importing = false
     @State private var busy = false
     @State private var errors: [String] = []
+    private struct MediaLaunch: Identifiable {
+        let id = UUID()
+        let book: NovelBook
+        let source: LegadoSource
+    }
+
     @State private var reading: NovelBook?
+    @State private var mediaLaunch: MediaLaunch?
     @State private var detailBook: NovelBook?
     @State private var deleting: NovelBook?
     @State private var editingShelf = false
@@ -143,6 +150,9 @@ struct NovelHomeView: View {
             }
         }
         .fullScreenCover(item: $reading) { b in NovelReaderView(book: store.book(b.id) ?? b) }
+        .fullScreenCover(item: $mediaLaunch) { launch in
+            NovelMediaPlayer(shelfBook: store.book(launch.book.id) ?? launch.book, source: launch.source)
+        }
         .fullScreenCover(item: $detailBook) { book in
             if let source = book.sourceURL, let url = book.bookURL {
                 if let pluginID = PluginNovelSource.pluginID(from: source) {
@@ -222,11 +232,22 @@ struct NovelHomeView: View {
             return b.chapters.count
         }()
         let colors = GeneratedBookCover.clothColors(b.title)
+        let sourceType = b.resolvedBookSourceType
+        let eyebrowTitle: String = switch sourceType {
+        case 1: pct.map { "最近在听 · \($0)%" } ?? "开始收听"
+        case 4: pct.map { "最近在看 · \($0)%" } ?? "开始观看"
+        default: pct.map { "最近在读 · \($0)%" } ?? "开始阅读"
+        }
+        let actionTitle: String = switch sourceType {
+        case 1: f == nil ? "开始收听" : "继续收听"
+        case 4: f == nil ? "开始观看" : "继续观看"
+        default: f == nil ? "开始阅读" : "继续阅读"
+        }
 
         return HStack(spacing: 15) {
             NovelCover(book: b, corner: 9).frame(width: 82, height: 82 / 0.71)
             VStack(alignment: .leading, spacing: 0) {
-                Text(pct.map { "最近在读 · \($0)%" } ?? "开始阅读")
+                Text(eyebrowTitle)
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundStyle(Color(red: 0.949, green: 0.710, blue: 0.361))
                 Text(b.title)
@@ -248,8 +269,17 @@ struct NovelHomeView: View {
                         .foregroundStyle(Color.white.opacity(0.70))
                 }
                 .padding(.top, 10)
-                Button { reading = b } label: {
-                    PillButtonLabel(title: f == nil ? "开始阅读" : "继续阅读", icon: "play.fill", tone: .white, small: true)
+                Button {
+                    switch b.continueTarget {
+                    case .reader:
+                        reading = b
+                    case let .media(source):
+                        mediaLaunch = MediaLaunch(book: b, source: source)
+                    case .detail:
+                        detailBook = b
+                    }
+                } label: {
+                    PillButtonLabel(title: actionTitle, icon: "play.fill", tone: .white, small: true)
                 }
                 .buttonStyle(PressScale())
                 .padding(.top, 12)

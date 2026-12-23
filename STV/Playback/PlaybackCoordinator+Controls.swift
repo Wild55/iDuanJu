@@ -47,6 +47,8 @@ extension PlaybackCoordinator {
         } else { recoverInterruptedTransport = false }
         wantsPlayback = !value
         transportPaused = value
+        splitBrainPlayTicks = 0
+        if value { lastExplicitPauseAt = CACurrentMediaTime() } else { lastExplicitPauseAt = 0 }
         if !value { explicitPlayAt = CACurrentMediaTime() }
         if !value {
             // Explicit ▶ is highest priority (1.0.55): fresh stall
@@ -124,7 +126,9 @@ extension PlaybackCoordinator {
             // Freeze the paused picture before pausing (1.0.45).
             if hasFirstFrame, let i = readyIndex ?? current, openedIndex == i { freezeFrame(for: i) }
             engine.pause()
-            setPrefetchPaused(true)
+            // Keep prefetch running while paused (upstream cushion):
+            // segments keep downloading ahead so tapping play resumes
+            // from a warm buffer instead of a cold route.
             save(force: true)
         } else if readyIndex != nil {
             // Keep the frozen frame until stable playing clears it in tick
@@ -416,8 +420,11 @@ extension PlaybackCoordinator {
     }
 
     func resumeIfRequested() {
-        guard wantsPlayback, !interrupted, readyIndex != nil, engine.isPaused else { return }
-        play()
+        guard wantsPlayback, !interrupted, readyIndex != nil else { return }
+        if engine.isPaused { play() } else {
+            startTimer()
+            if transportPaused && !engine.isWaiting { transportPaused = false; publishNowPlaying() }
+        }
     }
 
     /// Hold a background assertion while PiP wants playback but is not
@@ -760,13 +767,13 @@ extension PlaybackCoordinator {
         let target = max(0, min(duration, duration * fraction))
         // Freeze the current frame NOW (1.0.44), while it is still on screen:
         // a snapshot taken after the stall watchdog fires captures black.
-        if hasFirstFrame, let i = readyIndex ?? current, openedIndex == i {
-            freezeFrame(for: i, recovering: false)
-            // Drop the engine's pre-seek frame cache (1.0.52): a waiting
-            // flip after landing re-froze from it and the picture jumped
-            // back to before the seek. New captures are post-seek frames.
-            (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
-        }
+        // Picture follows the seek (user 2026-12-24): no frozen-frame
+        // overlay on seek — the live player surface shows the landing
+        // frame as soon as the target segment decodes, like upstream.
+        // Frozen frames remain for stall/reopen only.
+        heldFrame = nil
+        recoveringIndex = nil
+        (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
         clock.update { $0.time = target }
         seekHold = (target, now + 3.0, now + 10.0)
         clockAnchor = (target, now, engine.currentTime)
@@ -1026,6 +1033,18 @@ extension PlaybackCoordinator {
         }
         if stopped != transportPaused { transportPaused = stopped }
         if waiting != waitingForMedia { waitingForMedia = waiting }
+        // Upstream #157 split-brain guard.
+        if !stopped, !waiting, !backgrounded, !pipActive, !restoringPiP,
+           current.flatMap({ errors[$0] }) == nil, engine.hasRenderedFrame,
+           (!wantsPlayback || interrupted),
+           CACurrentMediaTime() - lastExplicitPauseAt > 0.8 {
+            splitBrainPlayTicks += 1
+            if splitBrainPlayTicks >= 2 {
+                splitBrainPlayTicks = 0; interrupted = false; wantsPlayback = true
+                if transportPaused { transportPaused = false }
+                publishNowPlaying()
+            }
+        } else { splitBrainPlayTicks = 0 }
         // Auto-resume (1.0.46): playback is wanted but the engine settled
         // into paused on its own — the seek-buffering path above, a stall
         // that ended paused, MPV cache-pause landing as pause. Nothing else
@@ -1096,7 +1115,7 @@ extension PlaybackCoordinator {
             let stallPaused = wantsPlayback && !interrupted && engine.isPaused && seekHold == nil
                 && readyIndex == current && (duration <= 0 || t < duration - 0.5)
                 && (recoveringIndex != nil || waitingForMedia || buffered <= t + 0.3)
-            if waiting || stallPaused || seekHold != nil,
+            if (waiting || stallPaused) && seekHold == nil,
                let i = readyIndex ?? current, openedIndex == i {
                 // Always (re)arm recovering while stalled — previously this
                 // only ran when heldFrame was nil, so a held frame from a

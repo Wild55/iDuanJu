@@ -130,7 +130,7 @@ final class MPVMetalView: UIView {
         struct Values {
             var time = 0.0, duration = 0.0, buffered = 0.0, startTime = 0.0
             var size = CGSize.zero
-            var pausedForCache = false, coreIdle = true, playbackStarted = false, eofReached = false, paused = true
+            var pausedForCache = false, coreIdle = true, playbackStarted = false, eofReached = false, paused = true, userPaused = true
             var seeking = false, seekTarget = 0.0, seekStartedAt: CFTimeInterval = 0
             var backgroundSuspended = false
             /// Bumped by `load`: late events of the previous file must not overwrite the new file's state.
@@ -291,7 +291,7 @@ final class MPVMetalView: UIView {
         refitTask?.cancel()
         suspendedForBackground = true
         state.write { $0.backgroundSuspended = true }
-        resumeAfterBackground = mounted && !cachedPaused
+        resumeAfterBackground = mounted && !state.read({ $0.paused || $0.userPaused })
         let currentVid = getStringProperty("vid") ?? "auto"
         savedVidForBackground = (currentVid == "no" || currentVid.isEmpty) ? "auto" : currentVid
         // Tear down MoltenVK/Metal VO synchronously on `videoQueue` before iOS revokes background GPU access,
@@ -321,7 +321,7 @@ final class MPVMetalView: UIView {
         state.write { $0.backgroundSuspended = false }
         let restoreVid = savedVidForBackground == "no" ? "auto" : savedVidForBackground
         let isMounted = mounted
-        let shouldResume = isMounted && (resumeAfterBackground || !cachedPaused)
+        let shouldResume = isMounted && (resumeAfterBackground || !state.read({ $0.paused || $0.userPaused }))
         let seekPos: Double? = (isMounted && cachedDuration > 0) ? max(0, cachedTime) : nil
         if isMounted {
             hostView.setNeedsLayout()
@@ -891,7 +891,7 @@ final class MPVMetalView: UIView {
         setRate(rate)
         if suspendedForBackground {
             resumeAfterBackground = true
-            cachedPaused = false
+            state.write { $0.paused = false; $0.userPaused = false }
             restoreFromBackgroundIfNeeded()
             return
         }
@@ -910,7 +910,7 @@ final class MPVMetalView: UIView {
         resumeAfterBackground = false
         var flag: Int32 = 1
         _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
-        cachedPaused = true
+        state.write { $0.paused = true; $0.userPaused = true }
     }
 
     func setRate(_ rate: Double) {

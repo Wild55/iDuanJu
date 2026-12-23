@@ -917,3 +917,27 @@ private struct AudioTransport: View {
             .buttonStyle(PressScale()).disabled(action == nil).opacity(action == nil ? 0.35 : 1).accessibilityLabel(label)
     }
 }
+
+extension NovelMediaPlayer {
+    /// Launches media playback from a persisted `NovelBook` on the shelf, restoring its last chapter and audio offset.
+    @MainActor
+    init(shelfBook: NovelBook, source: LegadoSource) {
+        let chapters = shelfBook.legadoChapters
+        let saved = NovelStore.shared.progress[shelfBook.id]
+        let startIdx = max(0, min(saved?.chapter ?? 0, max(0, chapters.count - 1)))
+        let resumeSec = (saved?.chapter == startIdx) ? (saved?.audioPositionSec ?? 0) : 0
+        self.init(
+            source: source,
+            chapters: chapters,
+            startIndex: startIdx,
+            book: [
+                "cover": shelfBook.coverURL ?? "",
+                "name": shelfBook.title,
+                "author": shelfBook.author ?? "",
+                "bookUrl": shelfBook.bookURL ?? "",
+            ],
+            shelfBook: shelfBook,
+            startPositionSec: resumeSec
+        )
+    }
+}

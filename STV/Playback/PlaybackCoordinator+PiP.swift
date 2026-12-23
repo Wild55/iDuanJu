@@ -482,6 +482,20 @@ extension PlaybackCoordinator {
         }
     }
 
+    func reconcileTransportStateOnForeground() {
+        guard !backgrounded, let cur = readyIndex, errors[cur] == nil else { return }
+        guard !engine.isPaused, !engine.isWaiting else { return }
+        startTimer()
+        if wantsPlayback && !interrupted {
+            if transportPaused { transportPaused = false; publishNowPlaying() }
+            return
+        }
+        if engine.hasRenderedFrame && CACurrentMediaTime() - lastExplicitPauseAt > 0.6 {
+            interrupted = false; wantsPlayback = true; transportPaused = false
+            splitBrainPlayTicks = 0; publishNowPlaying()
+        }
+    }
+
     func didBecomeActive() {
         clockAnchor = nil
         // Heal the loopback listener and resume in place (1.0.45). The old

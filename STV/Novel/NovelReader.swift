@@ -238,6 +238,37 @@ struct NovelReaderView: View {
     }
 
     var body: some View {
+        if book.isMediaSource {
+            mediaFallbackView
+        } else {
+            textReaderBody
+        }
+    }
+
+    @ViewBuilder
+    private var mediaFallbackView: some View {
+        if let source = book.legadoSource, !book.chapters.isEmpty {
+            NovelMediaPlayer(shelfBook: store.book(book.id) ?? book, source: source)
+        } else {
+            NavigationStack {
+                DSEmptyState(
+                    "媒体源无法以文本方式打开",
+                    systemImage: "headphones",
+                    message: book.legadoSource == nil ? "对应书源已删除或未安装，请先在书架卡片中切换书源。" : "当前媒体目录为空，请返回书架点击封面刷新目录。",
+                    actionTitle: "返回书架"
+                ) {
+                    dismiss()
+                }
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        DSBackButton { dismiss() }
+                    }
+                }
+            }
+        }
+    }
+
+    private var textReaderBody: some View {
         GeometryReader { geo in
             ZStack(alignment: .bottom) {
                 pal.bg.ignoresSafeArea()

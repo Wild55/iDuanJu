@@ -18,6 +18,8 @@ struct NovelBook: Codable, Hashable, Identifiable {
     var tocURL: String?
     var coverURL: String?
     var chapterURLs: [String]?
+    /// Legado `bookSourceType`（0 文本 / 1 音频 / 2 漫画 / 3 文件 / 4 视频）；旧版缓存与插件书源为 nil。
+    var bookSourceType: Int? = nil
     /// 插件书架元数据（云端 `accountBookshelf` 的 pinned/sortOrder/groupName）；本地 TXT/EPUB 为 nil。
     var pluginGroup: String?
     var pluginPinned: Bool?
@@ -251,7 +253,16 @@ final class NovelStore: ObservableObject {
     /// Adds a book found through a 书源 (or returns the one already on the shelf).
     @discardableResult
     func addWeb(_ item: LegadoSearchItem, info: LegadoBookInfo?, toc: [LegadoChapter]) -> NovelBook {
-        if let b = webBook(source: item.sourceURL, url: item.bookURL) { return b }
+        let resolvedSourceType = LegadoSourceStore.shared.source(item.sourceURL)?.bookSourceType
+        if let b = webBook(source: item.sourceURL, url: item.bookURL) {
+            if b.bookSourceType == nil, let resolvedSourceType,
+               let idx = books.firstIndex(where: { $0.id == b.id }) {
+                books[idx].bookSourceType = resolvedSourceType
+                save(books, "stv.novel.books")
+                return books[idx]
+            }
+            return b
+        }
         // Synthetic 1000-character slots keep the shared position maths (fraction, slider) chapter-based.
         let chapters = toc.enumerated().map { NovelChapter(title: $1.title, start: $0 * 1000, end: ($0 + 1) * 1000) }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
@@ -263,6 +274,7 @@ final class NovelStore: ObservableObject {
         b.tocURL = info?.tocURL ?? item.bookURL
         b.coverURL = (info?.cover).flatMap { $0.isEmpty ? nil : $0 } ?? (item.cover.isEmpty ? nil : item.cover)
         b.chapterURLs = toc.map(\.url)
+        b.bookSourceType = resolvedSourceType
         let cKey = Self.canonicalKey(for: b)
         if let prevDel = shelfMeta.deletedBooks.removeValue(forKey: cKey) {
             b.addedAt = Date(timeIntervalSince1970: Double(max(nowMs, prevDel + 1)) / 1000.0)
@@ -551,6 +563,7 @@ final class NovelStore: ObservableObject {
                 }
                 if (cur.coverURL ?? "").isEmpty, let c = b.coverURL, !c.isEmpty { cur.coverURL = c }
                 if (cur.author ?? "").isEmpty, let a = b.author, !a.isEmpty { cur.author = a }
+                if cur.bookSourceType == nil, let st = b.bookSourceType { cur.bookSourceType = st }
                 if b.addedAt > cur.addedAt { cur.addedAt = b.addedAt }
                 byKey[ck] = cur
             } else {
@@ -653,5 +666,51 @@ final class NovelPrefs: ObservableObject {
         fontID = d.string(forKey: "stv.novel.fontID") ?? "system"
         indent = d.object(forKey: "stv.novel.indent") as? Bool ?? true
         tapBothNext = d.object(forKey: "stv.novel.tapBothNext") as? Bool ?? false
+    }
+}
+
+enum NovelContinueTarget: Equatable {
+    case reader
+    case media(LegadoSource)
+    case detail
+}
+
+extension NovelBook {
+    /// Live Legado source if still installed in `LegadoSourceStore`.
+    @MainActor
+    var legadoSource: LegadoSource? {
+        guard let sourceURL, PluginNovelSource.pluginID(from: sourceURL) == nil else { return nil }
+        return LegadoSourceStore.shared.source(sourceURL)
+    }
+
+    /// Resolved Legado `bookSourceType` (prefers live source metadata, falls back to persisted `bookSourceType`).
+    @MainActor
+    var resolvedBookSourceType: Int? {
+        legadoSource?.bookSourceType ?? bookSourceType
+    }
+
+    /// True for Legado audio (`1`) and video (`4`) sources that must open native media playback instead of the text reader.
+    @MainActor
+    var isMediaSource: Bool {
+        if let source = legadoSource { return source.isMedia }
+        return [1, 4].contains(bookSourceType ?? 0)
+    }
+
+    /// Reconstructs `[LegadoChapter]` from cached shelf metadata for launching `NovelMediaPlayer`.
+    var legadoChapters: [LegadoChapter] {
+        let urls = chapterURLs ?? []
+        return chapters.enumerated().map { idx, ch in
+            LegadoChapter(title: ch.title, url: urls.indices.contains(idx) ? urls[idx] : "", index: idx)
+        }
+    }
+
+    /// Determines where the shelf's primary continue action should route this book.
+    @MainActor
+    var continueTarget: NovelContinueTarget {
+        guard isMediaSource else { return .reader }
+        if let source = legadoSource, !chapters.isEmpty {
+            return .media(source)
+        }
+        return .detail
     }
 }
