@@ -870,7 +870,13 @@ extension PlaybackCoordinator {
         // flight, same episode, PiP up, is that seek: adopt it. Normal
         // advance per 0.25 s tick stays well under the threshold even
         // at 3x; a false adopt only re-aims prefetch at the playhead.
-        if pipBusy, hasFirstFrame, !isLive,
+        // 1.0.68: adoption must also run while restoring / just
+        // after a rate-0 pause stamp — restore clears pipBusy
+        // before the seek clock jump is seen, and gating on
+        // pipBusy alone left the returned-to-app picture frozen
+        // paused at the seek target.
+        if pipBusy || restoringPiP || (pipRate0PauseAt > 0 && CACurrentMediaTime() - pipRate0PauseAt < 6.0),
+           hasFirstFrame, !isLive,
            seekHold == nil, seekTask == nil, pendingSeekTarget == nil,
            lastTickTime >= 0, lastTickReadyIndex == readyIndex, openedIndex == readyIndex {
             let jump: Double = t - lastTickTime

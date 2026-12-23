@@ -405,6 +405,33 @@ extension PlaybackCoordinator {
 
     func activate(_ i: Int) {
         guard i == current, episodes.indices.contains(i), observer != nil else { return }
+        // 1.0.68 funnel guard: EVERY same-episode reopen under a live
+        // PiP window replaces the item and the system stops the
+        // window (1.0.65 experiment: held failure = window survived;
+        // 1.0.66/1.0.67 still disappeared because playbackFailed was
+        // held but other reopen entrances — refreshAddress, queued
+        // retries, early-end, watchdog variants — still reached
+        // activate()). Hold here, at the single funnel: keep the
+        // item, lease, prefetch and play intent; reopen on return
+        // to the app (willEnterForeground held path). Episode
+        // changes (i != openedIndex) still hand over, foreground
+        // manual PiP (user tapping quality/retry in-app) still
+        // reopens, and the foreground held reopen itself is exempt
+        // via pipSuppressHandoverPreset.
+        if pipBusy, backgrounded, openedIndex == i, !restoringPiP,
+           !pipSuppressHandoverPreset {
+            logPiPSeek("held=activate-funnel")
+            pipHeldFailureIndex = i
+            pipHeldFailurePosition = failureResumePosition(i)
+            continuePiP = false
+            cancelPiPRestart()
+            ensurePiPSeekLease()
+            setPrefetchPaused(false)
+            LocalHLSProxy.shared.ensureListeningAsync()
+            activateAudioSession(force: true)
+            if wantsPlayback { play() }
+            return
+        }
         // Single owner (1.0.50): a pending connection-lost backoff retry is
         // superseded by any explicit (re)activation — manual select/retry/
         // quality or another failover path. The retry itself clears its
@@ -462,7 +489,7 @@ extension PlaybackCoordinator {
         openedSource = nil
         openedContainer = .unknown
         finaleEnded = false
-        if pipBusy {
+        if pipBusy, !pipSuppressHandoverPreset, !restoringPiP {
             continuePiP = true
             logPiPSeek("activate-reopen")
         }
@@ -1139,6 +1166,14 @@ extension PlaybackCoordinator {
             }
             self.connectionLostRetryTask = nil
             self.connectionLostRetryIndex = nil
+            // 1.0.67 audit P0: queued retry must not reopen under PiP.
+            if self.pipBusy {
+                self.logPiPSeek("held=connection-retry")
+                self.pipHeldFailureIndex = i
+                self.pipHeldFailurePosition = resumePosition
+                self.continuePiP = false
+                return
+            }
             let pos = self.seekHold?.target ?? resumePosition
             if action == .refreshAddress, self.refreshAddress(i, force: true, resumePosition: pos) { return }
             // Heal + same-token/same-address reopen (also the fallback when
@@ -1186,7 +1221,7 @@ extension PlaybackCoordinator {
         // killer; if it still vanishes 2-3 s after the buffer
         // empties with exp=noReopen in the OSD and no activate-
         // reopen after it, the removal is system/supply side.
-        if pipBusy, wantsPlayback, !isLive, current == i, openedIndex == i {
+        if pipBusy, current == i, openedIndex == i {
             let authCode: Int = prefetchTokens[i]
                 .flatMap { LocalHLSProxy.shared.segmentAuthFailure($0) }?.code ?? 0
             let bufLead: Double = engine.bufferedUntil - engine.currentTime
@@ -1203,7 +1238,7 @@ extension PlaybackCoordinator {
             setPrefetchPaused(false)
             LocalHLSProxy.shared.ensureListeningAsync()
             activateAudioSession(force: true)
-            play()
+            if wantsPlayback { play() }
             return
         }
         let hadFirstFrame = hasFirstFrame

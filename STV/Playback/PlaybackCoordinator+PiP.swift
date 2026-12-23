@@ -151,6 +151,7 @@ extension PlaybackCoordinator {
                     return
                 } else if let controller: AVPictureInPictureController = self.pip,
                           controller.isPictureInPicturePossible,
+                          !controller.isPictureInPictureActive,
                           self.wantsPlayback, !self.interrupted,
                           self.readyIndex != nil || self.pendingPiPError != nil,
                           self.pipRestartStartAttempts < 3, Date().timeIntervalSince(lastStartAt) >= 2 {
@@ -203,6 +204,7 @@ extension PlaybackCoordinator {
         // paused, so the window started over a dead surface / starved
         // segments and stalled out.
         engine.setBackgroundAudioOnly(false)
+        (engine as? AVPlayerEngine)?.setBackgroundGraceAutonomy(false)
         setPrefetchPaused(false)
         activateAudioSession(force: true)
         ensurePiPSeekLease()
@@ -269,10 +271,11 @@ extension PlaybackCoordinator {
 
     @discardableResult
     func handlePiPRestoreUI(matchesController: Bool = true) -> Bool {
-        logPiPSeek("restoreUI")
+        logPiPSeek("restoreUI match=\(matchesController) wants=\(wantsPlayback) rate0PauseAge=\(pipRate0PauseAt > 0 ? String(format: "%.1f", CACurrentMediaTime() - pipRate0PauseAt) : "-")")
+        guard matchesController else { return false }
         restoringPiP = true
         pipActive = false
-        return matchesController && observer != nil
+        return observer != nil
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
@@ -313,6 +316,19 @@ extension PlaybackCoordinator {
             if !wasRestoring {
                 setPaused(true)
             } else {
+                // 1.0.68 video: PiP +10, window returned to the app,
+                // picture froze paused. The cold-seek rate-0 had
+                // been applied as pause (pipRate0PauseAt stamped)
+                // and tick adoption required pipBusy, which restore
+                // had already cleared — nobody reinterpreted it.
+                // If the clock jumped within the stamp window, it
+                // was the seek: adopt and land playing.
+                if !wantsPlayback, pipRate0PauseAt > 0,
+                   CACurrentMediaTime() - pipRate0PauseAt < 6.0,
+                   lastTickTime >= 0,
+                   abs(engine.currentTime - lastTickTime) > 2.5 {
+                    adoptExternalSeek(to: engine.currentTime, from: lastTickTime)
+                }
                 // A PiP pause still being confirmed when the user
                 // returns must win over the restore resume (1.0.59);
                 // a seek echo being confirmed keeps playback wanted.
@@ -343,6 +359,11 @@ extension PlaybackCoordinator {
             return
         }
         if wantsPlayback, !paused, engine.kind == .avplayer {
+            // 1.0.68: autonomous from the first backgrounded
+            // instant, so an immediate lock-screen seek does not
+            // run inline policy during the grace window.
+            (engine as? AVPlayerEngine)?.setBackgroundGraceAutonomy(true)
+            ensurePiPSeekLease()
             // Automatic PiP race (1.0.57): willStart may not have arrived
             // yet. Pausing now (backgroundPlay off) or detaching the
             // playerLayer for background audio (on) can prevent the
@@ -385,6 +406,7 @@ extension PlaybackCoordinator {
         // the tree, bool(forKey:) defaulted false and would have
         // paused lock-screen playback once the skip above was fixed.
         // An explicit user off still pauses.
+        (engine as? AVPlayerEngine)?.setBackgroundGraceAutonomy(false)
         let allowBackgroundAudio = UserDefaults.standard.object(forKey: "stv.player.backgroundPlay") as? Bool ?? true
         logPiPSeek("bgPolicy=exec audio=\(allowBackgroundAudio) paused=\(paused)")
         if !paused {
@@ -425,6 +447,7 @@ extension PlaybackCoordinator {
             errors[pending.index] = pending.message
         }
         engine.setBackgroundAudioOnly(false)
+        (engine as? AVPlayerEngine)?.setBackgroundGraceAutonomy(false)
         if pip?.isPictureInPictureActive == true || pipActive {
             pausedByBackground = false
             continuePiP = false
@@ -491,6 +514,7 @@ extension PlaybackCoordinator {
         if !pipActive {
             engine.setPiPActive(false)
             engine.setBackgroundAudioOnly(false)
+            (engine as? AVPlayerEngine)?.setBackgroundGraceAutonomy(false)
         }
         if readyIndex != nil { startTimer() }
         if pip?.isPictureInPictureActive == true {

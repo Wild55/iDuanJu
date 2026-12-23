@@ -54,7 +54,14 @@ import UIKit
     private var isPiPActive = false
     /// Lock-screen/background audio (1.0.64): same autonomy as PiP.
     private var backgroundAudioOnly = false
-    private var autonomous: Bool { isPiPActive || backgroundAudioOnly }
+    /// 1.0.68: autonomy during the 1.2 s automatic-PiP grace after
+    /// backgrounding, WITHOUT detaching the playerLayer (detach
+    /// can prevent automatic PiP). Locking then immediately
+    /// seeking used inline policy (waits=false, 1 s buffer,
+    /// playImmediately) and the lock icon flapped; seconds later
+    /// backgroundAudioOnly had activated and it did not.
+    private var backgroundGraceAutonomy = false
+    private var autonomous: Bool { isPiPActive || backgroundAudioOnly || backgroundGraceAutonomy }
     private var generation = 0
     private var queuedItem: AVPlayerItem?
     private var queuedIndex: Int?
@@ -835,6 +842,14 @@ import UIKit
             player.play()
         }
         if !active { transport.suppress() }
+    }
+    func setBackgroundGraceAutonomy(_ enabled: Bool) {
+        backgroundGraceAutonomy = enabled
+        player.automaticallyWaitsToMinimizeStalling = autonomous
+        if !prefersLowLatency, !isPiPActive, let item = player.currentItem {
+            item.preferredForwardBufferDuration = autonomous ? 30 : 6
+        }
+        // Layer stays attached: automatic PiP may still start.
     }
     func setBackgroundAudioOnly(_ enabled: Bool) {
         backgroundAudioOnly = enabled
