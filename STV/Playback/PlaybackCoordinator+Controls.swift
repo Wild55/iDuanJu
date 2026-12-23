@@ -78,10 +78,20 @@ extension PlaybackCoordinator {
             // return-to-app reopens, and play in the window at
             // least re-asserts intent/lease below.
             let failedItem: Bool = (engine as? AVPlayerEngine)?.itemFailed == true
-            if failedItem || pipHeldFailureIndex == i
+            // Explicit ▶ with an empty buffer at the playhead (1.0.70,
+            // user: no waiting at all): play() on a starved item just
+            // parks in waiting and the picture stays frozen. Reopen
+            // immediately at the same position with a fresh resolve
+            // instead of waiting for any watchdog. A healthy paused
+            // resume has buffer ahead and takes the normal path.
+            let starved: Bool = hasFirstFrame && readyIndex == i && !isLive
+                && engine.currentTime > 0.5
+                && (engine.isWaiting || engine.isPaused)
+                && engine.bufferedUntil <= engine.currentTime + 0.3
+            if failedItem || pipHeldFailureIndex == i || starved
                 || (readyIndex == nil && errors[i] == nil
                     && pendingPiPError?.index != i && !waitingForMedia) {
-                logPiPSeek("play=dead-reopen failed=\(failedItem) held=\(pipHeldFailureIndex == i) ready=\(readyIndex != nil)")
+                logPiPSeek("play=dead-reopen failed=\(failedItem) held=\(pipHeldFailureIndex == i) starved=\(starved) ready=\(readyIndex != nil)")
                 let pos: Double = pipHeldFailurePosition > 0.05
                     ? pipHeldFailurePosition : failureResumePosition(i)
                 pipHeldFailureIndex = nil
