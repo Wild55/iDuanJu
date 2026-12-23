@@ -157,6 +157,10 @@ extension PlaybackCoordinator {
                     self.setPrefetchPaused(false)
                     self.activateAudioSession(force: true)
                     self.play()
+                    // Lock-screen icon (1.0.66): publish at landing,
+                    // not only on the 2 s tick sample that could
+                    // catch a transient paused and flap the icon.
+                    self.publishNowPlaying()
                     return
                 }
                 let bufLead: Double = self.engine.bufferedUntil - self.engine.currentTime
@@ -416,6 +420,11 @@ extension PlaybackCoordinator {
             // off, the embedded track is (re)selected by
             // refreshMediaOptions once the engine reports its tracks.
             if externalSubtitles.selected != nil { externalSubtitles.select(nil) }
+            // Suppress the rendition DEFAULT until refreshMediaOptions
+            // picks the preferred embedded track (1.0.66): otherwise
+            // the legible group auto-selects DEFAULT while the
+            // no-track-yet fallback shows external = double subtitles.
+            engine.selectSubtitle(nil)
         case .external, nil:
             let preferred: Int? = preferredExternalTrackID()
             if let preferred {

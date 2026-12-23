@@ -13,6 +13,16 @@ import zlib
 /// Also the byte-budget pre-buffer for long-video sources: segments (`s.ts`) and MP4 ranges (`v.mp4`) are
 /// served from `PrefetchStore` first; a per-token `Prefetcher` fills it ahead of the playhead.
 final class LocalHLSProxy: @unchecked Sendable {
+    /// Fresh resolve of the same stream (1.0.66 transparent token
+    /// refresh): new headers / inline manifest / key, applied to the
+    /// EXISTING route in place so the AVPlayer item, its variant URL
+    /// alias and the PiP window never change.
+    struct RefreshedRoute {
+        var headers: [String: String]
+        var inlineManifest: String?
+        var rootUpstream: String
+        var hlsKey: Data?
+    }
     struct Route {
         var headers: [String: String]
         /// Legado-only opt-in: reuse plugin transport's redirect/domain/private-address policy; never the shared cookie jar.
@@ -74,6 +84,16 @@ final class LocalHLSProxy: @unchecked Sendable {
         /// synthetic master, reused by the variant request right after
         /// (short TTL) so synthesis does not double-fetch the playlist.
         var rootPlaylistCache: (upstream: String, data: Data, base: URL, at: Date)? = nil
+        /// Coordinator-injected re-resolve for transparent token
+        /// refresh (1.0.66); nil keeps the old fail-fast behaviour.
+        var refreshHandler: (@Sendable () async throws -> RefreshedRoute)? = nil
+        var refreshTask: Task<Bool, Never>? = nil
+        var lastRefreshAt: Date? = nil
+        var refreshWindowStart: Date? = nil
+        var refreshCount = 0
+        /// Segment key (host+path, token dropped) -> fresh URL after
+        /// a refresh, for relays whose request carries the old URL.
+        var refreshedSegmentURLs: [String: URL] = [:]
     }
     struct InlineSubPlaylist {
         let text: String
@@ -453,6 +473,122 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     func segmentAuthFailure(_ token: String) -> (code: Int, at: Date)? {
         route(token)?.lastSegmentAuthFailure
+    }
+
+    func setRefreshHandler(_ token: String,
+                           _ handler: @escaping @Sendable () async throws -> RefreshedRoute) {
+        lock.lock(); routes[token]?.refreshHandler = handler; lock.unlock()
+    }
+
+    /// Fresh URL for a segment whose request carries the old token.
+    func refreshedSegmentURL(_ token: String, upstream: URL) -> URL? {
+        route(token)?.refreshedSegmentURLs[PrefetchStore.segmentKey(upstream)]
+    }
+
+    /// Transparent token refresh (1.0.66): re-resolve the same stream
+    /// and swap the route contents in place — inline manifest,
+    /// headers, key, prefetch units (same keys keep cache/partials)
+    /// and the old->new segment URL map. The route token and the
+    /// rootUpstream alias AVPlayer holds stay untouched, so no item
+    /// replacement happens and PiP survives. Single-flight; budget
+    /// 2 per 180 s with a 10 s cooldown, then the caller replies the
+    /// original error and the coordinator ladder takes over.
+    func refreshRoute(_ token: String) async -> Bool {
+        lock.lock()
+        guard var rt = routes[token], let handler = rt.refreshHandler else {
+            lock.unlock(); return false
+        }
+        if let task = rt.refreshTask { lock.unlock(); return await task.value }
+        let now = Date()
+        if let start = rt.refreshWindowStart, now.timeIntervalSince(start) > 180 {
+            rt.refreshWindowStart = nil; rt.refreshCount = 0
+        }
+        if rt.refreshWindowStart == nil { rt.refreshWindowStart = now }
+        guard rt.refreshCount < 2,
+              rt.lastRefreshAt.map({ now.timeIntervalSince($0) >= 10 }) ?? true else {
+            routes[token] = rt; lock.unlock()
+            stvDiag("route refresh budget spent")
+            return false
+        }
+        rt.refreshCount += 1
+        rt.lastRefreshAt = now
+        let task = Task<Bool, Never> { [weak self] in
+            guard let self else { return false }
+            let started = Date()
+            do {
+                var fresh = try await handler()
+                // Remote-manifest source: fetch the fresh playlist so
+                // segment mapping works the same as inline (1.0.66).
+                if fresh.inlineManifest == nil, let u = URL(string: fresh.rootUpstream) {
+                    let got = try await SegmentFeed.fetch(
+                        Self.request(u, fresh.headers),
+                        session: self.upstreamControlSession(direct: self.route(token)?.direct ?? false),
+                        limit: Self.maxPlaylist, lan: self.route(token)?.lan)
+                    fresh.inlineManifest = String(decoding: got.data, as: UTF8.self)
+                }
+                return self.applyRefreshedRoute(token, fresh,
+                                                elapsed: Date().timeIntervalSince(started))
+            } catch {
+                stvDiag("route refresh failed \(error.localizedDescription)")
+                self.lock.lock(); self.routes[token]?.refreshTask = nil; self.lock.unlock()
+                return false
+            }
+        }
+        rt.refreshTask = task
+        routes[token] = rt
+        lock.unlock()
+        return await task.value
+    }
+
+    private func applyRefreshedRoute(_ token: String, _ fresh: RefreshedRoute,
+                                     elapsed: TimeInterval) -> Bool {
+        // Media units from the fresh manifest: inline text may be a
+        // master carrying data: sub-playlists (Javrate) — decode the
+        // first non-subtitle one; a plain media playlist parses as is.
+        var mediaText: String? = nil
+        var mediaBase: URL? = URL(string: fresh.rootUpstream)
+        if let inline = fresh.inlineManifest {
+            if let units = mediaBase.flatMap({ HLSMedia.parse(inline, base: $0) }), !units.isEmpty {
+                mediaText = inline
+            } else {
+                for raw in inline.split(separator: "\n") {
+                    let line = raw.trimmingCharacters(in: .whitespaces)
+                    if let decoded = Self.decodeDataPlaylist(line) {
+                        mediaText = decoded; break
+                    }
+                }
+            }
+        }
+        let units: [PrefetchUnit]? = mediaText.flatMap { text in
+            mediaBase.flatMap { HLSMedia.parse(text, base: $0) }
+        }
+        lock.lock()
+        guard var rt = routes[token] else { lock.unlock(); return false }
+        rt.headers = fresh.headers
+        if let inline = fresh.inlineManifest { rt.inlineManifest = inline }
+        if let key = fresh.hlsKey { rt.hlsKey = key }
+        rt.rootPlaylistCache = nil
+        rt.lastSegmentAuthFailure = nil
+        if let units {
+            for u in units { rt.refreshedSegmentURLs[u.key] = u.url }
+        }
+        // Inline sub-playlist entries keep their ids (AVPlayer holds
+        // p.m3u8?d=<id>); swap the video media text in place.
+        if let mediaText {
+            for (id, entry) in rt.inlineSubPlaylists where !entry.isSubtitle && !entry.isRendition {
+                rt.inlineSubPlaylists[id] = InlineSubPlaylist(
+                    text: mediaText, base: mediaBase ?? entry.base,
+                    isSubtitle: false, isRendition: false)
+            }
+        }
+        let pf = rt.prefetcher
+        rt.refreshTask = nil
+        routes[token] = rt
+        lock.unlock()
+        pf?.updateHeaders(fresh.headers)
+        if let units { pf?.setUnits(units) }
+        stvDiag("route refresh ok units=\(units?.count ?? 0) elapsed=\(String(format: "%.1f", elapsed))s")
+        return units != nil
     }
 
     /// Any segment success clears a recorded auth failure (1.0.52b): a
@@ -1582,9 +1718,29 @@ final class LocalHLSProxy: @unchecked Sendable {
                         if let st = error as? SegmentFeed.Status, let token {
                             self.recordSegmentAuthFailure(token: token, code: st.code)
                         }
+                        // Transparent token refresh (1.0.66): an auth
+                        // failure before any byte reached AVPlayer —
+                        // hold the loopback connection, re-resolve the
+                        // stream in place, retry this segment with the
+                        // fresh URL. Replying the 403 is what failed
+                        // the item (-1102) and, via reopen, killed PiP.
+                        let authCode = (error as? SegmentFeed.Status)?.code ?? 0
+                        if [401, 403, 404, 410].contains(authCode),
+                           let token, let upstream = upstream ?? resume?.url,
+                           await self.refreshRoute(token),
+                           let freshURL = self.refreshedSegmentURL(token, upstream: upstream),
+                           let rt = self.route(token) {
+                            if Task.isCancelled { return .clientCancelled }
+                            feed = SegmentFeed(
+                                session: self.upstreamSession(direct: rt.direct),
+                                request: Self.request(freshURL, rt.headers),
+                                lan: resume?.lan)
+                            stvDiag("relay head refreshed retry code=\(authCode)")
+                            continue
+                        }
                         let retriable = error is HeadWatchdogTimeout
                             || !(error is SegmentFeed.Status) || ((error as? SegmentFeed.Status)?.code ?? 0) >= 500
-                        guard attempt + 1 < RelayPacing.maxHeadAttempts, retriable, hedgeOpen == nil else {
+                        guard attempt + 1 < RelayPacing.maxHeadAttempts, retriable else {
                             self.reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
                             return .replied
                         }

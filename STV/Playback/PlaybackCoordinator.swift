@@ -208,12 +208,15 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// host-drawn external track （外挂） and the embedded/synthesized
     /// legible rendition （内嵌， system-rendered, the only one that can
     /// show in PiP). nil = automatic, which defaults to the external
-    /// track exactly as before; PiP then temporarily flips to the
+    /// track; 1.0.66 user asked default embedded, so the initial /
+    /// teardown value is .embedded (menu still offers external/off,
+    /// no embedded track falls back to external without changing
+    /// the preference). PiP then temporarily flips to the
     /// embedded duplicate and back. `.embedded` renders system
     /// subtitles inline too; `.off` silences both routes. Kept across
     /// episode switch / reopen / PiP entry-exit within the session.
     enum SubtitleRoutePreference { case external, embedded, off }
-    var subtitleRoutePreference: SubtitleRoutePreference? = nil
+    var subtitleRoutePreference: SubtitleRoutePreference? = .embedded
     /// Language of the track the user picked, so the same language is
     /// re-matched on the next episode instead of track indexes.
     var preferredSubtitleLanguage: String? = nil
@@ -459,6 +462,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// held instead of reopened while PiP was up. Reopened on return
     /// to the app; nil in normal operation.
     var pipHeldFailureIndex: Int?
+    /// Position captured when the failure was held (1.0.66): the
+    /// failed item's clock falls to 0, so recomputing on foreground
+    /// return restarted from the beginning.
+    var pipHeldFailurePosition: Double = 0
     /// Bounded retry loop that restarts PiP after a reopen killed the window (1.0.57).
     var pipRestartTask: Task<Void, Never>?
     var pipRestartGeneration = 0
@@ -857,7 +864,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         telemetry.prebuffer = nil
         externalSubtitles.clear()
         externalSubtitlesDisabled = false
-        subtitleRoutePreference = nil
+        subtitleRoutePreference = .embedded
         preferredSubtitleLanguage = nil
         LibraryStore.shared.flush()
         let removedOwner = Self.activeAudioOwners.remove(ObjectIdentifier(self)) != nil

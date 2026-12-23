@@ -513,6 +513,33 @@ extension PlaybackCoordinator {
                 if ProcessInfo.processInfo.environment["STV_PLAYER_LOAD_ERROR"] == "1" { throw URLError(.cannotOpenFile) }
                 #endif
                 guard activation == token else { return }
+                // Transparent token refresh (1.0.66): let the proxy
+                // re-resolve this stream in place when a segment auth
+                // failure hits, instead of failing the item. The
+                // closure only resolves; it never touches prepared /
+                // chosen / readyIndex, so no reopen happens.
+                if sourceResolver == nil, replay == nil, !isLive,
+                   let tok = prefetchTokens[i] {
+                    let series = self.series
+                    let ep = episodes[i]
+                    let streamID = chosen[i]?.id ?? wanted[i]
+                    LocalHLSProxy.shared.setRefreshHandler(tok) {
+                        let r = try await Catalog.resolve(series, ep)
+                        if let e = r.err, r.streams.isEmpty {
+                            throw ProviderError.upstream(e)
+                        }
+                        guard let s = r.streams.first(where: { $0.id == streamID })
+                                ?? r.streams.first else {
+                            throw ProviderError.upstream("没有可用的视频流")
+                        }
+                        return LocalHLSProxy.RefreshedRoute(
+                            headers: s.headers,
+                            inlineManifest: s.hlsManifest,
+                            rootUpstream: s.url,
+                            hlsKey: s.key.isEmpty ? nil
+                                : Bytes.fromHex(s.key).map { Data($0) })
+                    }
+                }
                 // a line of a dynamic source has its time for probing and opening as well
                 if series.source.isDynamic { armWatchdog(i, src: src, token: token) }
                 let container = await self.container(of: src, stream: chosen[i])
@@ -1170,6 +1197,8 @@ extension PlaybackCoordinator {
             // closed. didStop now pauses and stays closed.
             continuePiP = false
             pipHeldFailureIndex = i
+            pipHeldFailurePosition = failureResumePosition(i)
+            logPiPSeek("held pos=\(String(format: "%.1f", pipHeldFailurePosition)) itemFailed=\((engine as? AVPlayerEngine)?.itemFailed ?? false)")
             ensurePiPSeekLease()
             setPrefetchPaused(false)
             LocalHLSProxy.shared.ensureListeningAsync()

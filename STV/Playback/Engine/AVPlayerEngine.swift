@@ -132,7 +132,7 @@ import UIKit
             item.preferredForwardBufferDuration = 0
         } else if prefersLowLatency {
             item.preferredForwardBufferDuration = 0
-        } else if isPiPActive {
+        } else if autonomous {
             // PiP autonomy (1.0.62, upstream semantics): in PiP the
             // system owns stall recovery, so give AVPlayer the full
             // upstream forward buffer instead of the inline fast-start
@@ -521,7 +521,7 @@ import UIKit
     /// Restore the 6 s forward buffer once the item is actually rendering; until then
     /// the low initial value keeps the first-frame bar down after load/seek/resume.
     private func restoreForwardBufferWhenPlaying(gen: Int) {
-        guard !prefersLowLatency, !isPiPActive else { return }
+        guard !prefersLowLatency, !autonomous else { return }
         Task { @MainActor [weak self] in
             for step in 0..<240 {
                 guard let self, self.generation == gen, let item = self.player.currentItem else { return }
@@ -584,7 +584,7 @@ import UIKit
         // Lower the forward-buffer bar until the seek target renders, then restore
         // 6 s (1.0.52b); awaitingFirstPlay makes the coordinator's next play() use
         // playImmediately instead of the stall-minimising wait.
-        if !prefersLowLatency, !isPiPActive { item.preferredForwardBufferDuration = 1 }
+        if !prefersLowLatency, !autonomous { item.preferredForwardBufferDuration = 1 }
         awaitingFirstPlay = true
         loadedStart = max(0, seconds)
         let wasPlaying = player.timeControlStatus != .paused
@@ -738,6 +738,7 @@ import UIKit
     }
     var isSeeking: Bool { !outstandingSeeks.isEmpty }
     var isWaiting: Bool { player.timeControlStatus == .waitingToPlayAtSpecifiedRate }
+    var itemFailed: Bool { player.currentItem?.status == .failed }
     var isPaused: Bool { player.timeControlStatus == .paused }
     var muted: Bool { get { player.isMuted } set { player.isMuted = newValue } }
     var maxRate: Double { 3.0 }
@@ -841,6 +842,13 @@ import UIKit
         // play, so a cold landing parks in waiting and resumes
         // itself instead of self-pausing then recovering.
         player.automaticallyWaitsToMinimizeStalling = enabled || isPiPActive
+        // Buffer aligns with autonomy (1.0.66): lock-screen seeks got
+        // waits+plain play in 1.0.64 but kept the inline 1 s bar.
+        // Guard PiP: willStart sets PiP active before clearing
+        // background-audio, its 30 s must not be knocked back to 6.
+        if !prefersLowLatency, !isPiPActive, let item = player.currentItem {
+            item.preferredForwardBufferDuration = enabled ? 30 : 6
+        }
         if enabled {
             if !isPiPActive, pipController?.isPictureInPictureActive != true,
                view.playerLayer.player != nil {

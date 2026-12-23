@@ -356,7 +356,7 @@ extension PlaybackCoordinator {
                       !self.pipActive, !self.continuePiP,
                       self.pip?.isPictureInPictureActive != true else { return }
                 self.backgroundPolicyTask = nil
-                self.applyBackgroundPolicy()
+                self.applyBackgroundPolicy(autoPiPGraceExpired: true)
             }
             return
         }
@@ -365,7 +365,7 @@ extension PlaybackCoordinator {
 
     /// Background policy when no PiP is (or becomes) active: background
     /// audio if enabled, otherwise pause and remember to resume.
-    func applyBackgroundPolicy() {
+    func applyBackgroundPolicy(autoPiPGraceExpired: Bool = false) {
         // Recheck system truth at execution time (1.0.63), including
         // when the 1.2 s automatic-PiP grace fires late: detaching the
         // layer or pausing while a window is up — or while automatic
@@ -375,11 +375,18 @@ extension PlaybackCoordinator {
             logPiPSeek("bgPolicy=skip-pip")
             return
         }
-        if pipPossible, wantsPlayback, !paused, engine.kind == .avplayer {
+        // 1.0.66: the grace task calls back into this same check, so
+        // without the expired flag skip-autoPiP matched forever and
+        // lock-screen autonomy (backgroundAudioOnly) never activated.
+        if !autoPiPGraceExpired, pipPossible, wantsPlayback, !paused, engine.kind == .avplayer {
             logPiPSeek("bgPolicy=skip-autoPiP")
             return
         }
-        let allowBackgroundAudio = UserDefaults.standard.bool(forKey: "stv.player.backgroundPlay")
+        // Unset = allow (1.0.66): no writer for this key exists in
+        // the tree, bool(forKey:) defaulted false and would have
+        // paused lock-screen playback once the skip above was fixed.
+        // An explicit user off still pauses.
+        let allowBackgroundAudio = UserDefaults.standard.object(forKey: "stv.player.backgroundPlay") as? Bool ?? true
         logPiPSeek("bgPolicy=exec audio=\(allowBackgroundAudio) paused=\(paused)")
         if !paused {
             if allowBackgroundAudio {
@@ -387,7 +394,11 @@ extension PlaybackCoordinator {
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
                 try? AVAudioSession.sharedInstance().setActive(true)
                 engine.setBackgroundAudioOnly(true)
-                setPrefetchPaused(true)
+                // Keep prefetch running (1.0.66): pausing it starved
+                // lock-screen seeks of their target segment; the
+                // lease/audio session keeps the process supplying.
+                setPrefetchPaused(false)
+                ensurePiPSeekLease()
             } else {
                 setPaused(true)
                 pausedByBackground = true
@@ -430,7 +441,9 @@ extension PlaybackCoordinator {
             logPiPSeek("exp=foreground-reopen")
             if current == held, openedIndex == held {
                 if heldFrame?.index != held { freezeFrame(for: held) } else { recoveringIndex = held }
-                let pos: Double = failureResumePosition(held)
+                let pos: Double = pipHeldFailurePosition > 0.05
+                    ? pipHeldFailurePosition : failureResumePosition(held)
+                pipHeldFailurePosition = 0
                 if pos > 0.05 { carryPosition = (held, pos) }
                 attempts[held]?.engines = []
                 activate(held)

@@ -479,7 +479,7 @@ final class PrefetchStore: @unchecked Sendable {
 final class Prefetcher: @unchecked Sendable {
     let token: String
     let budget: Int
-    private let headers: [String: String]
+    private var headers: [String: String]
     private let store: PrefetchStore
     private let fetch: @Sendable (PrefetchUnit, [String: String]) async throws -> Data
     /// Opens a whole-segment download that can be followed while it runs (nil: units are only served complete).
@@ -746,6 +746,10 @@ final class Prefetcher: @unchecked Sendable {
     }
     func failureCount(_ i: Int) -> Int { lock.withLock { failures[i] ?? 0 } }
 
+    func updateHeaders(_ new: [String: String]) {
+        lock.lock(); headers = new; lock.unlock()
+    }
+
     func setUnits(_ new: [PrefetchUnit]) {
         lock.lock()
         // Keys are de-tokenised (host+path), so a re-resolved playlist whose segment tokens
@@ -810,8 +814,10 @@ final class Prefetcher: @unchecked Sendable {
         if let i = units.firstIndex(where: { $0.url == upstream }) { return units[i] }
         let key = PrefetchStore.segmentKey(upstream)
         if let i = index[key] {
-            let u = units[i]
-            return PrefetchUnit(key: u.key, url: upstream, range: u.range, start: u.start, duration: u.duration)
+            // Fresh tokenised URL from the unit list (1.0.66): the
+            // request's upstream may carry the dead token after an
+            // in-place route refresh.
+            return units[i]
         }
         return PrefetchUnit(key: key, url: upstream, range: nil, start: 0, duration: 0)
     }
