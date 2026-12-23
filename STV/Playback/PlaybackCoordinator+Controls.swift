@@ -1201,9 +1201,10 @@ extension PlaybackCoordinator {
             // 1.0.68 freeze downloaded at 1.8MB/s with the clock stuck,
             // and byte progress reset this watchdog forever. Only the
             // buffer lead or the clock actually advancing counts.
-            if midStallSample.map {
-                sample.bufferedUntil > $0.bufferedUntil + 0.5 || t > $0.time + 0.5
-            } ?? false {
+            let stallProgress: Bool = midStallSample.map { prev in
+                sample.bufferedUntil > prev.bufferedUntil + 0.5 || t > prev.time + 0.5
+            } ?? false
+            if stallProgress {
                 midStallSeconds = 0
             } else {
                 midStallSeconds += 0.25
