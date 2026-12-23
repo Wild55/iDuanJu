@@ -95,87 +95,10 @@ extension PlaybackCoordinator {
     /// activate() time sets — a user close after a successful restart
     /// has continuePiP == false and still pauses (handlePiPDidStop).
     func schedulePiPRestart() {
-        // No backgrounded hard guard (1.0.63): a foreground manual-PiP
-        // handover (window up, app in front) must restart too; only a
-        // user restore/close (restoringPiP) stops the loop.
-        guard continuePiP, !restoringPiP, pipRestartTask == nil else { return }
-        pipRestartGeneration += 1
-        let generation: Int = pipRestartGeneration
-        pipRestartStartAttempts = 0
-        pipRestartTask = Task { [weak self] in
-            var lastStartAt: Date = .distantPast
-            var waited: Double = 0
-            var readyWaited: Double = 0
-            while waited < 180 {
-                guard let self, !Task.isCancelled, self.pipRestartGeneration == generation,
-                      self.continuePiP, !self.restoringPiP else { break }
-                if self.pip?.isPictureInPictureActive == true,
-                   self.readyIndex != nil, self.readyIndex == self.current,
-                   self.engine.pipIdentity == self.pipIdentity {
-                    // Restart confirmed against system truth (1.0.63):
-                    // one of the only places continuePiP clears.
-                    self.continuePiP = false
-                    self.logPiPSeek("restart=confirmed")
-                    break
-                }
-                // Load time does not spend the abandon budget (1.0.63):
-                // readyIndex == nil means a reopen is still in flight,
-                // so only ready-but-not-started time counts toward the
-                // 60 s give-up; 180 s total caps a load that never lands.
-                if self.readyIndex != nil || self.pendingPiPError != nil { readyWaited += 0.5 }
-                if readyWaited >= 60 { break }
-                if self.pip == nil || self.engine.pipIdentity != self.pipIdentity {
-                    if !self.pipActive, self.pip?.isPictureInPictureActive != true { self.refreshPiP() }
-                } else if let controller: AVPictureInPictureController = self.pip,
-                          !controller.isPictureInPicturePossible,
-                          self.pip?.isPictureInPictureActive != true,
-                          self.readyIndex != nil, waited >= 4 {
-                    // OSD evidence (1.0.64): playbackFailed preset
-                    // continuePiP and activate-reopen replaced the
-                    // item under the live window, but the window
-                    // never came back. A controller whose possible
-                    // stays false after the replacement (stale layer
-                    // binding) made the loop below wait forever.
-                    // Rebuild the controller once against the same
-                    // layer; refreshPiP re-arms this loop.
-                    self.logPiPSeek("restart=rebuild-controller")
-                    self.pipActive = false
-                    self.pipIdentity = nil
-                    self.pipObservation = nil
-                    self.pip?.delegate = nil
-                    self.pip = nil
-                    // 1.0.67 audit P0: clearing task ref first so
-                    // refreshPiP can re-arm; old break abandoned handover.
-                    self.pipRestartTask = nil
-                    self.refreshPiP()
-                    return
-                } else if let controller: AVPictureInPictureController = self.pip,
-                          controller.isPictureInPicturePossible,
-                          !controller.isPictureInPictureActive,
-                          self.wantsPlayback, !self.interrupted,
-                          self.readyIndex != nil || self.pendingPiPError != nil,
-                          self.pipRestartStartAttempts < 3, Date().timeIntervalSince(lastStartAt) >= 2 {
-                    self.pipRestartStartAttempts += 1
-                    lastStartAt = Date()
-                    self.logPiPSeek("restart=start#\(self.pipRestartStartAttempts)")
-                    controller.startPictureInPicture()
-                }
-                try? await Task.sleep(for: .milliseconds(500))
-                waited += 0.5
-            }
-            guard let self, self.pipRestartGeneration == generation else { return }
-            self.pipRestartTask = nil
-            if self.continuePiP, !self.restoringPiP, self.pip?.isPictureInPictureActive != true {
-                // Load never became PiP-possible (or starts kept failing):
-                // abandon the handover instead of leaving continuePiP set
-                // forever, which would block background policy and engine
-                // failover on every later path.
-                self.logPiPSeek("restart=abandon waited=\(Int(waited))")
-                self.cancelPiPHandover()
-            }
-        }
+        // Restart ring deleted (user 2026-12-24): one refresh attempt;
+        // reopening/retrying under a live window killed PiP.
+        refreshPiP()
     }
-
     func cancelPiPHandover() {
         defer { updateRemoteSkipCommandsEnabled() }
         cancelPiPRestart()
@@ -339,8 +262,7 @@ extension PlaybackCoordinator {
                 // A PiP pause still being confirmed when the user
                 // returns must win over the restore resume (1.0.59);
                 // a seek echo being confirmed keeps playback wanted.
-                resolvePendingPiPPauseOnForeground()
-                if wantsPlayback {
+                        if wantsPlayback {
                     pipRestoreGraceUntil = Date().addingTimeInterval(0.35)
                     resumeIfRequested()
                     let token = activation
@@ -531,7 +453,6 @@ extension PlaybackCoordinator {
         updateRemoteSkipCommandsEnabled()
         // Resolve a still-pending PiP pause confirmation before any
         // foreground resume/reopen path reads wantsPlayback (1.0.59).
-        resolvePendingPiPPauseOnForeground()
         if !pipActive {
             engine.setPiPActive(false)
             engine.setBackgroundAudioOnly(false)

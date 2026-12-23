@@ -478,8 +478,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// landed paused and never resumed. The pause is confirmed after a
     /// short window instead: a position jump in the window means it was
     /// a seek, no jump means the user really paused.
-    var pipPauseConfirmTask: Task<Void, Never>?
-    var pipPauseConfirmGeneration = 0
     /// Seek-echo grace (1.0.59): AVKit's PiP ±10 / scrub seek sets rate 0
     /// at seek start AND can report rate 0 again at seek completion,
     /// after the coordinator/adopted seekHold has already cleared on
@@ -812,9 +810,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pipRestartTask = nil
         backgroundPolicyTask?.cancel()
         backgroundPolicyTask = nil
-        pipPauseConfirmGeneration += 1
-        pipPauseConfirmTask?.cancel()
-        pipPauseConfirmTask = nil
         pipSeekEchoGraceUntil = 0
         pipRate0PauseAt = 0
         lastAdoptedExternalSeek = nil
