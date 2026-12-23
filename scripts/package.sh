@@ -28,7 +28,7 @@ if [[ "${STV_SKIP_TESTS:-0}" != "1" ]]; then
   SIM_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for devices in d["devices"].values() for x in devices if x["name"].startswith("iPhone")))')
   xcodebuild -project STV.xcodeproj -scheme STV -configuration Release \
     -destination "platform=iOS Simulator,id=$SIM_ID" -derivedDataPath DerivedDataRelease \
-    CODE_SIGNING_ALLOWED=NO ARCHS="$SIM_ARCH" ONLY_ACTIVE_ARCH=YES ENABLE_TESTABILITY=YES -parallel-testing-enabled NO \ \ \
+    CODE_SIGNING_ALLOWED=NO ARCHS="$SIM_ARCH" ONLY_ACTIVE_ARCH=YES ENABLE_TESTABILITY=YES -parallel-testing-enabled NO \
     test 2>&1 | tee "$LOG_DIR/tests.log"
 fi
 fi
