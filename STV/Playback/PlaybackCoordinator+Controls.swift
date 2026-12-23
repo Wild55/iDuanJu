@@ -64,6 +64,37 @@ extension PlaybackCoordinator {
             updateRemoteSkipCommandsEnabled()
             releasePiPSeekLease()
         }
+        if !value, let i = current, !(backgrounded && pipBusy) {
+            // Explicit play must never be dead (1.0.68, user video:
+            // paused frozen, tapping play did nothing). Two dead
+            // branches: readyIndex != nil but the item is .failed
+            // (held PiP failure) — play() on a failed item is a
+            // no-op and no buffer observer ever fires; and
+            // readyIndex == nil with no error/pending card, where
+            // neither branch below ran at all. Reopen at the kept
+            // position instead. In PiP (backgrounded + window up)
+            // keep holding — reopening there kills the window;
+            // return-to-app reopens, and play in the window at
+            // least re-asserts intent/lease below.
+            let failedItem: Bool = (engine as? AVPlayerEngine)?.itemFailed == true
+            if failedItem || pipHeldFailureIndex == i
+                || (readyIndex == nil && errors[i] == nil
+                    && pendingPiPError?.index != i && !waitingForMedia) {
+                logPiPSeek("play=dead-reopen failed=\(failedItem) held=\(pipHeldFailureIndex == i) ready=\(readyIndex != nil)")
+                let pos: Double = pipHeldFailurePosition > 0.05
+                    ? pipHeldFailurePosition : failureResumePosition(i)
+                pipHeldFailureIndex = nil
+                pipHeldFailurePosition = 0
+                if !isLive, pos > 0.05 { carryPosition = (i, pos) }
+                attempts[i]?.engines = []
+                startTimer()
+                pipSuppressHandoverPreset = true
+                activate(i)
+                pipSuppressHandoverPreset = false
+                publishNowPlaying()
+                return
+            }
+        }
         if value {
             // Freeze the paused picture before pausing (1.0.45).
             if hasFirstFrame, let i = readyIndex ?? current, openedIndex == i { freezeFrame(for: i) }
