@@ -673,10 +673,13 @@ import UIKit
         return d
     }
     var bufferedUntil: Double {
-        guard let ranges = player.currentItem?.loadedTimeRanges.map(\.timeRangeValue) else { return 0 }
+        // 1.0.70 diag: bufLead=-1756 meant this returned 0 with the
+        // clock at 1756 (no loaded range containing the playhead).
+        // Lead is never negative: no containing/ahead range = lead 0.
         let t = currentTime
-        let r = ranges.first { $0.start.seconds <= t + 1 && ($0.start + $0.duration).seconds >= t } ?? ranges.first
-        return r.map { ($0.start + $0.duration).seconds } ?? 0
+        guard let ranges = player.currentItem?.loadedTimeRanges.map(\.timeRangeValue) else { return t }
+        let ends = ranges.map { ($0.start + $0.duration).seconds }.filter { $0 >= t }
+        return ends.min() ?? t
     }
     /// True when the inline AVPlayerLayer is mounted on screen and must actually display decoded video frames.
     private var requiresVisibleVideoFrame: Bool {

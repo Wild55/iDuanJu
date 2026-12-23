@@ -616,6 +616,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var midStallSample: (bytes: Int, bufferedUntil: Double, time: Double)?
     var frozenClockSeconds = 0.0
     var frozenClockPos = -1.0
+    var explicitPlayAt = 0.0
     @Published var firstFrames: [Int: UIImage] = [:]
 
     init(series: HGSeries, engine: PlayerEngine? = nil, resolve: ((Int) async throws -> Source)? = nil) {

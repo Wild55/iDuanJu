@@ -47,6 +47,7 @@ extension PlaybackCoordinator {
         } else { recoverInterruptedTransport = false }
         wantsPlayback = !value
         transportPaused = value
+        if !value { explicitPlayAt = CACurrentMediaTime() }
         if !value {
             // Explicit ▶ is highest priority (1.0.55): fresh stall
             // budget and prefetch running, so the hysteresis/watchdog
@@ -1161,7 +1162,11 @@ extension PlaybackCoordinator {
                 frozenClockPos = t
                 frozenClockSeconds = 0
             }
-            if frozenClockSeconds >= 8, let i = readyIndex, let src = openedSource {
+            // Explicit ▶ tap: recover after 3 s frozen, not 8 — the
+            // user already told us it is dead (1.0.70). Passive freeze
+            // keeps 8 s so normal slow buffering is not reopened.
+            let frozenLimit: Double = CACurrentMediaTime() - explicitPlayAt < 15 ? 3 : 8
+            if frozenClockSeconds >= frozenLimit, let i = readyIndex, let src = openedSource {
                 frozenClockSeconds = 0
                 frozenClockPos = -1
                 logPiPSeek("frozenClock=reopen waiting=\(waiting) paused=\(engine.isPaused) bufLead=\(String(format: "%.1f", buffered - t))")

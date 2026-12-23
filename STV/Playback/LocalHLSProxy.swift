@@ -491,7 +491,7 @@ final class LocalHLSProxy: @unchecked Sendable {
     /// and the old->new segment URL map. The route token and the
     /// rootUpstream alias AVPlayer holds stay untouched, so no item
     /// replacement happens and PiP survives. Single-flight; budget
-    /// 2 per 180 s with a 10 s cooldown, then the caller replies the
+    /// 4 per 180 s with a 5 s cooldown, then the caller replies the
     /// original error and the coordinator ladder takes over.
     func refreshRoute(_ token: String) async -> Bool {
         lock.lock()
@@ -504,8 +504,8 @@ final class LocalHLSProxy: @unchecked Sendable {
             rt.refreshWindowStart = nil; rt.refreshCount = 0
         }
         if rt.refreshWindowStart == nil { rt.refreshWindowStart = now }
-        guard rt.refreshCount < 2,
-              rt.lastRefreshAt.map({ now.timeIntervalSince($0) >= 10 }) ?? true else {
+        guard rt.refreshCount < 4,
+              rt.lastRefreshAt.map({ now.timeIntervalSince($0) >= 5 }) ?? true else {
             routes[token] = rt; lock.unlock()
             stvDiag("route refresh budget spent")
             return false
@@ -1042,6 +1042,19 @@ final class LocalHLSProxy: @unchecked Sendable {
                 return reply(c, 200, "video/mp2t", d, head: isHead)
             } catch {
                 if let st = error as? SegmentFeed.Status { recordSegmentAuthFailure(token: segs[0], code: st.code) }
+                // 1.0.70: this complete-segment path replied the 403
+                // straight to AVPlayer (item -1102, PiP removed) with
+                // no transparent refresh — only the relay head path
+                // refreshed. Refresh in place and retry once.
+                let authCode = (error as? SegmentFeed.Status)?.code ?? 0
+                if [401, 403, 404, 410].contains(authCode),
+                   await refreshRoute(segs[0]) {
+                    let freshUnit = pf.resolveUnit(upstream: url)
+                    if let d = try? await pf.data(for: freshUnit.key, fallback: freshUnit) {
+                        pf.endUrgentExclusive(for: unit.key)
+                        return reply(c, 200, "video/mp2t", d, head: isHead)
+                    }
+                }
                 pf.endUrgentExclusive(for: unit.key)
                 return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
             }
@@ -1673,7 +1686,9 @@ final class LocalHLSProxy: @unchecked Sendable {
                 // retry, total deadline from feed creation. The old
                 // 5 s + 8 s + remainder ladder cancelled merely-slow heads
                 // and each cancel restarted the queue on the same CDN.
-                for attempt in 0..<RelayPacing.maxHeadAttempts {
+                var attempt = 0
+                var refreshedHeadRetry = false
+                while attempt < RelayPacing.maxHeadAttempts {
                     guard let current = feed else { break }
                     if Task.isCancelled {
                         if own { current.cancel() } else { onClientAbort?(current) }
@@ -1725,7 +1740,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                         // fresh URL. Replying the 403 is what failed
                         // the item (-1102) and, via reopen, killed PiP.
                         let authCode = (error as? SegmentFeed.Status)?.code ?? 0
-                        if [401, 403, 404, 410].contains(authCode),
+                        if !refreshedHeadRetry, [401, 403, 404, 410].contains(authCode),
                            let token, let upstream = upstream ?? resume?.url,
                            await self.refreshRoute(token),
                            let freshURL = self.refreshedSegmentURL(token, upstream: upstream),
@@ -1736,6 +1751,12 @@ final class LocalHLSProxy: @unchecked Sendable {
                                 request: Self.request(freshURL, rt.headers),
                                 lan: resume?.lan)
                             stvDiag("relay head refreshed retry code=\(authCode)")
+                            // 1.0.70: refreshed retry must not consume
+                            // a head attempt — with maxHeadAttempts=2
+                            // a timeout then 403+refresh exhausted the
+                            // loop and replied 502 (-1005) despite the
+                            // fresh token being ready.
+                            refreshedHeadRetry = true
                             continue
                         }
                         let retriable = error is HeadWatchdogTimeout
@@ -1751,6 +1772,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                             return .replied
                         }
                         feed = again
+                        attempt += 1
                     }
                 }
                 guard let resp else {
