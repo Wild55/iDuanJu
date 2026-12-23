@@ -1009,8 +1009,15 @@ extension PlaybackCoordinator {
             let pokeAfter: Double = 5.0
             let cushionReady = pipForegroundEquivalent || !hasFirstFrame || isLive || buffered >= t + cushionNeeded
             if cushionReady && (pipForegroundEquivalent || autoResumeStoppedSeconds >= 1.0) || autoResumeStoppedSeconds >= pokeAfter {
-                autoResumeStoppedSeconds = 0
-                play()
+                // 1.0.67 audit: 0.25s poke + 0.3s transport suppress
+                // swallowed PiP pause taps. Throttle PiP poke to 2s.
+                if pipForegroundEquivalent, CACurrentMediaTime() - pipLastPokeAt < 2.0 {
+                    // wait
+                } else {
+                    pipLastPokeAt = CACurrentMediaTime()
+                    autoResumeStoppedSeconds = 0
+                    play()
+                }
             }
         } else {
             autoResumeStoppedSeconds = 0

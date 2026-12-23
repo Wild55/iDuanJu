@@ -530,6 +530,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var pipSeekEvents: [String] = []
     var pipDiagLoaded = false
     var pipStallLogged = false
+    var pipSuppressHandoverPreset = false
+    var pipLastPokeAt: CFTimeInterval = 0
     var pipLeaseRenewTask: Task<Void, Never>?
     func logPiPSeek(_ event: String) {
         // 1.0.67: no OSD popup on return (user rejected it). Ring

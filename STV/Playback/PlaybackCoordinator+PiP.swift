@@ -110,6 +110,7 @@ extension PlaybackCoordinator {
                 guard let self, !Task.isCancelled, self.pipRestartGeneration == generation,
                       self.continuePiP, !self.restoringPiP else { break }
                 if self.pip?.isPictureInPictureActive == true,
+                   self.readyIndex != nil, self.readyIndex == self.current,
                    self.engine.pipIdentity == self.pipIdentity {
                     // Restart confirmed against system truth (1.0.63):
                     // one of the only places continuePiP clears.
@@ -143,8 +144,11 @@ extension PlaybackCoordinator {
                     self.pipObservation = nil
                     self.pip?.delegate = nil
                     self.pip = nil
+                    // 1.0.67 audit P0: clearing task ref first so
+                    // refreshPiP can re-arm; old break abandoned handover.
+                    self.pipRestartTask = nil
                     self.refreshPiP()
-                    break
+                    return
                 } else if let controller: AVPictureInPictureController = self.pip,
                           controller.isPictureInPicturePossible,
                           self.wantsPlayback, !self.interrupted,
@@ -222,7 +226,6 @@ extension PlaybackCoordinator {
             // renderer alive; the bounded restart loop retries instead
             // of the window simply never coming back. The rejected start
             // does not spend the attempt budget (1.0.63).
-            pipRestartStartAttempts = 0
             logPiPSeek("restart=failedToStart")
             schedulePiPRestart()
             return
@@ -339,7 +342,7 @@ extension PlaybackCoordinator {
             pausedByBackground = false
             return
         }
-        if pipPossible, wantsPlayback, !paused {
+        if wantsPlayback, !paused, engine.kind == .avplayer {
             // Automatic PiP race (1.0.57): willStart may not have arrived
             // yet. Pausing now (backgroundPlay off) or detaching the
             // playerLayer for background audio (on) can prevent the
@@ -442,7 +445,9 @@ extension PlaybackCoordinator {
                 pipHeldFailurePosition = 0
                 if pos > 0.05 { carryPosition = (held, pos) }
                 attempts[held]?.engines = []
+                pipSuppressHandoverPreset = true
                 activate(held)
+                pipSuppressHandoverPreset = false
             }
         }
     }
