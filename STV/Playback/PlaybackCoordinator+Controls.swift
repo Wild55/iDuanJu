@@ -88,7 +88,21 @@ extension PlaybackCoordinator {
                 && engine.currentTime > 0.5
                 && (engine.isWaiting || engine.isPaused)
                 && engine.bufferedUntil <= engine.currentTime + 0.3
-            if failedItem || pipHeldFailureIndex == i || starved
+            if starved && !failedItem && pipHeldFailureIndex != i {
+                // 1.0.71: reopening re-resolves through the plugin and
+                // reloads the item — seconds of waiting (user: still
+                // waits). Seek in place instead: forces a fresh
+                // segment request through the proxy (token refresh
+                // included) on the same item, no resolve, no reload.
+                // If the clock is still frozen after 3 s the frozen
+                // watchdog reopens as the last resort.
+                logPiPSeek("play=starved-seek pos=\(engine.currentTime)")
+                startTimer()
+                enqueueSeek(to: engine.currentTime)
+                publishNowPlaying()
+                return
+            }
+            if failedItem || pipHeldFailureIndex == i
                 || (readyIndex == nil && errors[i] == nil
                     && pendingPiPError?.index != i && !waitingForMedia) {
                 logPiPSeek("play=dead-reopen failed=\(failedItem) held=\(pipHeldFailureIndex == i) starved=\(starved) ready=\(readyIndex != nil)")

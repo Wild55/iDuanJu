@@ -471,6 +471,7 @@ final class LocalHLSProxy: @unchecked Sendable {
         stvDiag("segment auth failure code=\(code) token=\(token.prefix(4))")
     }
 
+    private(set) var lastRefreshDiag = "none"
     func segmentAuthFailure(_ token: String) -> (code: Int, at: Date)? {
         route(token)?.lastSegmentAuthFailure
     }
@@ -482,7 +483,13 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     /// Fresh URL for a segment whose request carries the old token.
     func refreshedSegmentURL(_ token: String, upstream: URL) -> URL? {
-        route(token)?.refreshedSegmentURLs[PrefetchStore.segmentKey(upstream)]
+        let map = route(token)?.refreshedSegmentURLs
+        // 1.0.71: re-resolve can land on a different CDN host, so the
+        // host+path segment key misses and the refresh was wasted
+        // (auth=403 persisted, item -1102, PiP removed). Fall back to
+        // the segment filename, which is stable across hosts/tokens.
+        return map?[PrefetchStore.segmentKey(upstream)]
+            ?? map?["name:" + upstream.lastPathComponent]
     }
 
     /// Transparent token refresh (1.0.66): re-resolve the same stream
@@ -496,6 +503,7 @@ final class LocalHLSProxy: @unchecked Sendable {
     func refreshRoute(_ token: String) async -> Bool {
         lock.lock()
         guard var rt = routes[token], let handler = rt.refreshHandler else {
+            lastRefreshDiag = "no-handler"
             lock.unlock(); return false
         }
         if let task = rt.refreshTask { lock.unlock(); return await task.value }
@@ -506,7 +514,7 @@ final class LocalHLSProxy: @unchecked Sendable {
         if rt.refreshWindowStart == nil { rt.refreshWindowStart = now }
         guard rt.refreshCount < 4,
               rt.lastRefreshAt.map({ now.timeIntervalSince($0) >= 5 }) ?? true else {
-            routes[token] = rt; lock.unlock()
+            routes[token] = rt; lastRefreshDiag = "budget"; lock.unlock()
             stvDiag("route refresh budget spent")
             return false
         }
@@ -529,6 +537,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                 return self.applyRefreshedRoute(token, fresh,
                                                 elapsed: Date().timeIntervalSince(started))
             } catch {
+                self.lastRefreshDiag = "failed"
                 stvDiag("route refresh failed \(error.localizedDescription)")
                 self.lock.lock(); self.routes[token]?.refreshTask = nil; self.lock.unlock()
                 return false
@@ -570,7 +579,10 @@ final class LocalHLSProxy: @unchecked Sendable {
         rt.rootPlaylistCache = nil
         rt.lastSegmentAuthFailure = nil
         if let units {
-            for u in units { rt.refreshedSegmentURLs[u.key] = u.url }
+            for u in units {
+                rt.refreshedSegmentURLs[u.key] = u.url
+                rt.refreshedSegmentURLs["name:" + u.url.lastPathComponent] = u.url
+            }
         }
         // Inline sub-playlist entries keep their ids (AVPlayer holds
         // p.m3u8?d=<id>); swap the video media text in place.
@@ -587,6 +599,7 @@ final class LocalHLSProxy: @unchecked Sendable {
         lock.unlock()
         pf?.updateHeaders(fresh.headers)
         if let units { pf?.setUnits(units) }
+        lastRefreshDiag = "ok-units\(units?.count ?? 0)"
         stvDiag("route refresh ok units=\(units?.count ?? 0) elapsed=\(String(format: "%.1f", elapsed))s")
         return units != nil
     }

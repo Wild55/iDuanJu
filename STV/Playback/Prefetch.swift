@@ -819,6 +819,10 @@ final class Prefetcher: @unchecked Sendable {
             // in-place route refresh.
             return units[i]
         }
+        // 1.0.71: CDN host can rotate on re-resolve; match by filename.
+        if let i = units.firstIndex(where: { $0.url.lastPathComponent == upstream.lastPathComponent }) {
+            return units[i]
+        }
         return PrefetchUnit(key: key, url: upstream, range: nil, start: 0, duration: 0)
     }
 
