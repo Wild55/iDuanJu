@@ -100,7 +100,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         #if DEBUG
         if ProcessInfo.processInfo.environment["STV_NO_FALLBACK"] == "1" { return false }
         #endif
-        guard case .direct(let u)? = src, u.host == "127.0.0.1", let stream else { return false }
+        guard case .direct(let u)? = src, LocalHLSProxy.isProxyHost(u.host), let stream else { return false }
         return !stream.url.hasPrefix("tdfile://") && !stream.url.hasPrefix("file://") && LocalHLSProxy.token(of: stream.url) == nil
     }
 
@@ -113,7 +113,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             case .file: return nil
             }
         }()
-        return host == "127.0.0.1" || host == "localhost"
+        return LocalHLSProxy.isProxyHost(host)
     }
 
     /// User-facing failure text with the AVFoundation code (so a device report pins the cause).

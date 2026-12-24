@@ -362,7 +362,7 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     /// Token of a proxy URL we issued (nil for anything else).
     static func token(of url: String) -> String? {
-        guard let u = URL(string: url), u.host == "127.0.0.1" else { return nil }
+        guard let u = URL(string: url), LocalHLSProxy.isProxyHost(u.host) else { return nil }
         let segs = u.path.split(separator: "/")
         guard segs.count == 2 else { return nil }
         return segs[0] == "tg" ? "tg-\(tdFileId(segs[1]))" : String(segs[0])
@@ -387,7 +387,7 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     /// True when `url` is not a `LocalHLSProxy` loopback URL, or when its bound port and route token are still live.
     func isLiveProxyURL(_ url: URL) -> Bool {
-        guard url.host == "127.0.0.1" else { return true }
+        guard LocalHLSProxy.isProxyHost(url.host) else { return true }
         guard let tok = Self.token(of: url.absoluteString) else { return true }
         let p = boundPort
         guard p > 0, url.port == p else { return false }
@@ -720,6 +720,14 @@ final class LocalHLSProxy: @unchecked Sendable {
             }
         }
         return bindListener(port: .any, allowReuse: true)
+    }
+
+    static func isProxyHost(_ host: String?) -> Bool {
+        guard let host else { return false }
+        if host == "127.0.0.1" || host == "localhost" { return true }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        return parts[0] == 10 || (parts[0] == 172 && (16...31).contains(parts[1])) || (parts[0] == 192 && parts[1] == 168)
     }
 
     static func lanHost() -> String {

@@ -1518,7 +1518,7 @@ extension PlaybackCoordinator {
               let stream = chosen[i],
               stream.kind == .hls || stream.kind == .hlsAES,
               case .direct(let u) = src,
-              u.host == "127.0.0.1",
+              LocalHLSProxy.isProxyHost(u.host),
               u.lastPathComponent == "p.m3u8",
               let token = LocalHLSProxy.token(of: u.absoluteString)
         else { return src }
