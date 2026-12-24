@@ -1040,7 +1040,7 @@ extension PlaybackCoordinator {
     }
 
     nonisolated static func streamHost(src: Source, stream: HGStream?) -> String {
-        if let raw = stream?.url, let u = URL(string: raw), let h = u.host, !h.isEmpty, h != "127.0.0.1", h != "localhost" {
+        if let raw = stream?.url, let u = URL(string: raw), let h = u.host, !h.isEmpty, !LocalHLSProxy.isProxyHost(h) {
             return h.lowercased()
         }
         let u: URL? = {
@@ -1050,7 +1050,7 @@ extension PlaybackCoordinator {
             case .stream(_, let s): return URL(string: s)
             }
         }()
-        if let h = u?.host, !h.isEmpty, h != "127.0.0.1", h != "localhost" { return h.lowercased() }
+        if let h = u?.host, !h.isEmpty, !LocalHLSProxy.isProxyHost(h) { return h.lowercased() }
         return ""
     }
 

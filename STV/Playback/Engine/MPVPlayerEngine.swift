@@ -728,11 +728,11 @@ final class MPVMetalView: UIView {
             out[canonical] = v
             seenLower.insert(lower)
         }
-        if url.scheme?.hasPrefix("http") == true, !seenLower.contains("cookie"), url.host != "127.0.0.1",
+        if url.scheme?.hasPrefix("http") == true, !seenLower.contains("cookie"), !LocalHLSProxy.isProxyHost(url.host),
            let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
             out.merge(HTTPCookie.requestHeaderFields(with: cookies)) { a, _ in a }
         }
-        if !seenLower.contains("user-agent"), url.host != "127.0.0.1", url.scheme?.hasPrefix("http") == true {
+        if !seenLower.contains("user-agent"), !LocalHLSProxy.isProxyHost(url.host), url.scheme?.hasPrefix("http") == true {
             out["User-Agent"] = SiteHTTP.userAgent
         }
         return out
