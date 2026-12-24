@@ -6,6 +6,20 @@ import AVFoundation
 import AVKit
 import UIKit
 
+/// AirPlay route picker (投屏到电视, user 2026-12-24): system
+/// button listing AirPlay TVs/speakers. AVPlayer external playback
+/// carries the video; MPV has no AirPlay video path.
+struct AirPlayRoutePicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let v = AVRoutePickerView()
+        v.tintColor = .white
+        v.activeTintColor = .systemBlue
+        v.prioritizesVideoDevices = true
+        return v
+    }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
 /// Idle-timer policy for video playback so active long-video watching prevents screen auto-lock.
 enum PlaybackIdleTimerPolicy {
     static func shouldKeepScreenAwake(
@@ -882,6 +896,9 @@ struct PlayerScreen: View {
                     PlayerIconButton(symbol: "chevron.left", label: "返回") { exitPlayer() }
                     Spacer()
                     PlayerIconCluster {
+                        AirPlayRoutePicker()
+                            .frame(width: 36, height: 36)
+                            .accessibilityIdentifier("player.airplay")
                         PlayerClusterIcon(symbol: "pip.enter", label: "画中画") { co.togglePiP() }
                             .disabled(!co.pipPossible).opacity(co.pipPossible ? 1 : 0.5)
                             .accessibilityIdentifier("player.pip")
