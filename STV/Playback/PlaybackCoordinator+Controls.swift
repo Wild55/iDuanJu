@@ -469,11 +469,7 @@ extension PlaybackCoordinator {
                 }
                 break
             }
-            // Embedded legible not rendering inline on device (2026-12-24):
-            // keep host-drawn selected inline as guarantee; PiP uses embedded.
-            if externalSubtitles.selected == nil, let preferred = preferredExternalTrackID() {
-                externalSubtitles.select(preferred) { _ in }
-            }
+            if externalSubtitles.selected != nil { externalSubtitles.select(nil) }
             if let current = engine.selectedSubtitle,
                let lang = preferredSubtitleLanguage,
                let currentTrack = st.first(where: { $0.id == current }),
