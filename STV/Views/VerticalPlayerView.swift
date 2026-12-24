@@ -104,6 +104,7 @@ struct PlayerScreen: View {
     @State private var speedBaseIndex = 0
     @State private var lastStepOffset = 0
     @State private var padDrawerOpen = true
+    @State private var airPlayActive = false
     @State private var nextDramaPick: NextDramaPick?
     @State private var favoriteTick = 0
     /// Feed content offset: the shared video layer rides along with the page. Held as a plain reference so a scrolling
@@ -176,6 +177,18 @@ struct PlayerScreen: View {
                     }
                     .offset(x: area.minX, y: area.minY)
                     .allowsHitTesting(false)
+                    if airPlayActive {
+                        // Casting: app shows control page only, no picture (user 2026-12-24)
+                        ZStack {
+                            Color.black
+                            VStack(spacing: 12) {
+                                Image(systemName: "airplay.video").font(.system(size: 44)).foregroundStyle(.white)
+                                Text("投屏中").foregroundStyle(.white)
+                            }
+                        }
+                        .frame(width: area.width, height: area.height)
+                        .allowsHitTesting(false)
+                    }
                     if let held = co.heldFrame, held.index != co.current {
                         // Previous episode's last frame, riding with the swipe until the next one is on screen.
                         // Same-episode held frames must NOT use this unconditional
@@ -425,6 +438,9 @@ struct PlayerScreen: View {
                 homeIndicatorAutoHidden: true,
                 animated: false
             )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
+            airPlayActive = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
