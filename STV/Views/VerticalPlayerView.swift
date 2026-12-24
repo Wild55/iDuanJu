@@ -6,19 +6,6 @@ import AVFoundation
 import AVKit
 import UIKit
 
-/// AirPlay route picker (投屏到电视, user 2026-12-24): system
-/// button listing AirPlay TVs/speakers. AVPlayer external playback
-/// carries the video; MPV has no AirPlay video path.
-struct AirPlayRoutePicker: UIViewRepresentable {
-    func makeUIView(context: Context) -> AVRoutePickerView {
-        let v = AVRoutePickerView()
-        v.tintColor = .white
-        v.activeTintColor = .systemBlue
-        v.prioritizesVideoDevices = true
-        return v
-    }
-    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
-}
 
 /// Idle-timer policy for video playback so active long-video watching prevents screen auto-lock.
 enum PlaybackIdleTimerPolicy {
@@ -105,6 +92,8 @@ struct PlayerScreen: View {
     @State private var lastStepOffset = 0
     @State private var padDrawerOpen = true
     @State private var airPlayActive = false
+    @StateObject private var dlna = DLNACaster()
+    @State private var showDLNA = false
     @State private var nextDramaPick: NextDramaPick?
     @State private var favoriteTick = 0
     /// Feed content offset: the shared video layer rides along with the page. Held as a plain reference so a scrolling
@@ -177,13 +166,13 @@ struct PlayerScreen: View {
                     }
                     .offset(x: area.minX, y: area.minY)
                     .allowsHitTesting(false)
-                    if airPlayActive {
+                    if airPlayActive || dlna.casting != nil {
                         // Casting: app shows control page only, no picture (user 2026-12-24)
                         ZStack {
                             Color.black
                             VStack(spacing: 12) {
                                 Image(systemName: "airplay.video").font(.system(size: 44)).foregroundStyle(.white)
-                                Text("投屏中").foregroundStyle(.white)
+                                Text(dlna.casting.map { "投屏中 · \($0.name)" } ?? "投屏中").foregroundStyle(.white)
                             }
                         }
                         .frame(width: area.width, height: area.height)
@@ -438,6 +427,25 @@ struct PlayerScreen: View {
                 homeIndicatorAutoHidden: true,
                 animated: false
             )
+        }
+        .sheet(isPresented: $showDLNA) {
+            NavigationView {
+                List {
+                    if dlna.searching { HStack { ProgressView(); Text("正在搜索设备…") } }
+                    ForEach(dlna.devices) { dev in
+                        Button(dev.name) {
+                            if let url = co.castURL {
+                                Task { await dlna.cast(to: dev, url: url, title: series.title); await dlna.seek(seconds: co.time); co.setPaused(true) }
+                            }
+                            showDLNA = false
+                        }
+                    }
+                    if dlna.casting != nil {
+                        Button("停止投屏", role: .destructive) { Task { await dlna.stop() }; showDLNA = false }
+                    }
+                }
+                .navigationTitle("选择投屏设备")
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
             airPlayActive = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
@@ -912,8 +920,7 @@ struct PlayerScreen: View {
                     PlayerIconButton(symbol: "chevron.left", label: "返回") { exitPlayer() }
                     Spacer()
                     PlayerIconCluster {
-                        AirPlayRoutePicker()
-                            .frame(width: 36, height: 36)
+                        PlayerClusterIcon(symbol: "airplay.video", label: "投屏") { showDLNA = true; dlna.search() }
                             .accessibilityIdentifier("player.airplay")
                         PlayerClusterIcon(symbol: "pip.enter", label: "画中画") { co.togglePiP() }
                             .disabled(!co.pipPossible).opacity(co.pipPossible ? 1 : 0.5)

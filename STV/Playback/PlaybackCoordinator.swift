@@ -168,6 +168,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     let telemetry = PlaybackTelemetry()
     var time: Double { clock.sample.time }
     var duration: Double { clock.sample.duration }
+    var castURL: URL? {
+        guard let i = current, let src = openedSource ?? prepared[i] else { return nil }
+        switch src { case .direct(let u), .remote(let u, _), .file(let u): return u; case .stream: return nil }
+    }
     var bufferedUntil: Double { clock.sample.bufferedUntil }
     /// User intent survives buffering, episode replacement and system interruptions.
     @Published var wantsPlayback = true

@@ -22,8 +22,6 @@ import UIKit
     let player: AVQueuePlayer = {
         let p = AVQueuePlayer()
         p.actionAtItemEnd = .pause
-        p.allowsExternalPlayback = true // AirPlay 投屏 (user 2026-12-24)
-        p.usesExternalPlaybackWhileExternalScreenIsActive = true
         p.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         // Never start early into a stutter; keep filling the forward buffer while paused/stalled.
         // 1.0.45: start on first decodable data; the stall-minimising wait
