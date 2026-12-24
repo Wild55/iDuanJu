@@ -1061,38 +1061,39 @@ struct PluginsView: View {
 
     private func pickPluginFile() async {
         let urls = await SystemFilePicker.pick(types: [.json, .data, .plainText, .item])
-        guard let url = urls.first else { return }
+        guard !urls.isEmpty else { return }
         busy = "prepare"; message = nil
-        do {
-            let loaded = try await Task.detached(priority: .userInitiated) {
-                try SystemFilePicker.readAndClean(url, maxBytes: 64 << 20)
-            }.value
-            let d = loaded.data
-            let file = loaded.name
-            if AppBackup.isBackupData(d) {
-                let summary = try await AppBackup.restore(from: d)
-                busy = nil
-                message = summary.toastText
-                return
+        var prepared: [PendingInstall] = []
+        var failures: [String] = []
+        for url in urls {
+            do {
+                let loaded = try await Task.detached(priority: .userInitiated) {
+                    try SystemFilePicker.readAndClean(url, maxBytes: 64 << 20)
+                }.value
+                let d = loaded.data
+                let file = loaded.name
+                if AppBackup.isBackupData(d) {
+                    message = try await AppBackup.restore(from: d).toastText
+                    continue
+                }
+                if let list = String(data: d, encoding: .utf8), M3UImport.isChannelList(list) {
+                    let baseName = (file as NSString).deletingPathExtension
+                    prepared.append(try await Task.detached { try PluginInstaller.prepareM3U(list, url: nil, name: baseName, origin: "文件：" + file) }.value)
+                } else {
+                    prepared.append(try await Task.detached { try PluginInstaller.prepare(bundle: d, origin: "文件：" + file) }.value)
+                }
+            } catch {
+                failures.append(error.localizedDescription)
             }
-            if let list = String(data: d, encoding: .utf8), M3UImport.isChannelList(list) {
-                let baseName = (file as NSString).deletingPathExtension
-                let p = try await Task.detached { try PluginInstaller.prepareM3U(list, url: nil, name: baseName, origin: "文件：" + file) }.value
-                busy = nil
-                try? await Task.sleep(nanoseconds: 400_000_000)
-                pending = p
-                return
-            }
-            let p = try await Task.detached { try PluginInstaller.prepare(bundle: d, origin: "文件：" + file) }.value
-            busy = nil
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            pending = p
-        } catch CocoaError.fileReadTooLarge {
-            busy = nil
-            message = "文件过大（超过 64 MB）"
-        } catch {
-            busy = nil
-            message = error.localizedDescription
+        }
+        busy = nil
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        if prepared.count == 1, failures.isEmpty {
+            pending = prepared[0]
+        } else if !prepared.isEmpty {
+            batch = BatchInstall(items: prepared, failed: failures)
+        } else if let first = failures.first {
+            message = first
         }
     }
 

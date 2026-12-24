@@ -152,7 +152,7 @@ import UIKit
             // raised the first-frame bar after every seek/resume on a slow
             // CDN. Restored to 6 s only after playback has actually
             // advanced (`restoreForwardBufferWhenPlaying`).
-            item.preferredForwardBufferDuration = 12 // upstream cushion
+            item.preferredForwardBufferDuration = 6 // cushion, seek faster (user 2026-12-24)
         }
         let itemURL: URL? = {
             switch src {

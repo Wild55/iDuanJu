@@ -259,7 +259,7 @@ final class LocalHLSProxy: @unchecked Sendable {
         if let old { Task { await old.cancel() } }
         // `.mp4` extension: AVFoundation picks the container from the URL/Content-Type; extensionless URLs
         // are a classic "Cannot Open" (-11829) on device.
-        return "http://127.0.0.1:\(port)/tg/\(ref.id).mp4"
+        return "http://\(Self.lanHost()):\(port)/tg/\(ref.id).mp4"
     }
 
     #if DEBUG
@@ -306,7 +306,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             if r.prefetcher != nil { PrefetchStore.shared.remove(k) }
             if let td = r.td { Task { await td.cancel() } }
         }
-        return "http://127.0.0.1:\(port)/\(token)/\(kind)?u=\(Self.b64(upstream))"
+        return "http://\(Self.lanHost()):\(port)/\(token)/\(kind)?u=\(Self.b64(upstream))"
     }
 
     private func makePrefetcher(_ token: String, _ budget: Int, _ headers: [String: String], _ strip: Bool, _ lan: Bool?, _ direct: Bool = false) -> Prefetcher {
@@ -722,11 +722,31 @@ final class LocalHLSProxy: @unchecked Sendable {
         return bindListener(port: .any, allowReuse: true)
     }
 
+    static func lanHost() -> String {
+        var addr: String? = nil
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0 {
+            var ptr = ifaddr
+            while let cur = ptr {
+                let name = String(cString: cur.pointee.ifa_name)
+                if name == "en0", let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        addr = String(cString: host)
+                    }
+                }
+                ptr = cur.pointee.ifa_next
+            }
+            freeifaddrs(ifaddr)
+        }
+        return addr ?? "127.0.0.1"
+    }
+
     private func bindListener(port targetPort: NWEndpoint.Port, allowReuse: Bool) -> UInt16? {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: targetPort)
+        params.requiredLocalEndpoint = .hostPort(host: "0.0.0.0", port: targetPort) // AirPlay: TV fetches segments from phone LAN IP
         params.allowLocalEndpointReuse = allowReuse
         guard let l = try? NWListener(using: params) else { return nil }
         let ready = DispatchSemaphore(value: 0)
@@ -2156,14 +2176,14 @@ final class LocalHLSProxy: @unchecked Sendable {
             }
             text = entry.isSubtitle ? entry.text : HLSAdFilter.apply(entry.text, base: entry.base)
             base = entry.base
-            variantURI = "http://127.0.0.1:\(activePort)/\(token)/p.m3u8?d=\(inlineID)"
+            variantURI = "http://\(Self.lanHost()):\(activePort)/\(token)/p.m3u8?d=\(inlineID)"
         } else if let encoded = Self.queryValue("u", in: query),
                   let upstream = Self.unb64(encoded),
                   let url = URL(string: upstream),
                   url.scheme == "https" || url.scheme == "http" {
             do { try await LanPolicy.check(upstream, lan: rt.lan) }
             catch { return reply(c, 403, "text/plain", Data(error.localizedDescription.utf8), head: head) }
-            variantURI = "http://127.0.0.1:\(activePort)/\(token)/p.m3u8?u=\(encoded)"
+            variantURI = "http://\(Self.lanHost()):\(activePort)/\(token)/p.m3u8?u=\(encoded)"
             if let inline = rt.inlineManifest, rt.rootUpstream == upstream {
                 guard Self.isValidPlaylist(inline) else {
                     return reply(c, 502, "text/plain", Data("upstream did not return a valid HLS playlist".utf8), head: head)
@@ -2273,7 +2293,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             if let lang = normalizedSubtitleLanguage(sub.language, name: name) {
                 line += ",LANGUAGE=\"\(lang)\""
             }
-            line += ",URI=\"http://127.0.0.1:\(port)/\(token)/sub.m3u8?n=\(i)&rend=1\""
+            line += ",URI=\"http://\(Self.lanHost()):\(port)/\(token)/sub.m3u8?n=\(i)&rend=1\""
             return line
         }
     }
@@ -2316,7 +2336,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                 "#EXT-X-MEDIA-SEQUENCE:0",
                 "#EXT-X-PLAYLIST-TYPE:VOD",
                 "#EXTINF:36000.0,",
-                "http://127.0.0.1:\(activePort)/\(token)/sub.vtt?n=\(n)&rend=1",
+                "http://\(Self.lanHost()):\(activePort)/\(token)/sub.vtt?n=\(n)&rend=1",
                 "#EXT-X-ENDLIST",
             ].joined(separator: "\n")
             return reply(c, 200, "application/vnd.apple.mpegurl", Data(playlist.utf8), head: head)
@@ -2523,12 +2543,12 @@ final class LocalHLSProxy: @unchecked Sendable {
                 if kind == "p.m3u8", let decoded = Self.decodeDataPlaylist(raw) {
                     let id = PrefetchStore.key((isSubtitle ? "sub:" : "pl:") + raw)
                     inlineSubPlaylists[id] = InlineSubPlaylist(text: decoded, base: base, isSubtitle: isSubtitle, isRendition: rendition || isSubtitle)
-                    return "http://127.0.0.1:\(activePort)/\(token)/p.m3u8?d=\(id)"
+                    return "http://\(Self.lanHost()):\(activePort)/\(token)/p.m3u8?d=\(id)"
                 }
                 return raw
             }
             guard let u = URL(string: raw, relativeTo: base)?.absoluteURL else { return raw }
-            return "http://127.0.0.1:\(activePort)/\(token)/\(kind)?u=\(Self.b64(u.absoluteString))" + (rendition ? "&rend=1" : "")
+            return "http://\(Self.lanHost()):\(activePort)/\(token)/\(kind)?u=\(Self.b64(u.absoluteString))" + (rendition ? "&rend=1" : "")
         }
         func replaceURI(in line: String, transform: (String) -> String) -> String {
             guard let regex = Self.uriAttrRegex,
@@ -2551,7 +2571,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             if up.hasPrefix("#EXT-X-STREAM-INF") { expectPlaylist = true; return line }
             if up.hasPrefix("#EXT-X-KEY") || up.hasPrefix("#EXT-X-MAP") || up.hasPrefix("#EXT-X-MEDIA") || up.hasPrefix("#EXT-X-I-FRAME-STREAM-INF") {
                 if up.hasPrefix("#EXT-X-KEY"), hasStaticKey {
-                    return replaceURI(in: line) { _ in "http://127.0.0.1:\(activePort)/\(token)/k.key" }
+                    return replaceURI(in: line) { _ in "http://\(Self.lanHost()):\(activePort)/\(token)/k.key" }
                 }
                 let isMediaSub = up.hasPrefix("#EXT-X-MEDIA") && up.contains("TYPE=SUBTITLES")
                 let kind = up.hasPrefix("#EXT-X-MEDIA") || up.hasPrefix("#EXT-X-I-FRAME") ? "p.m3u8" : "r"
