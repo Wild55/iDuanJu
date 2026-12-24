@@ -28,7 +28,7 @@ final class DLNACaster: ObservableObject {
             if case .ready = state {
                 let msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:service:AVTransport:1\r\n\r\n"
                 c.send(content: Data(msg.utf8), completion: .contentProcessed { _ in })
-                self?.receive(c)
+                Task { @MainActor in self?.receive(c) }
             }
         }
         c.start(queue: .main)
@@ -45,7 +45,7 @@ final class DLNACaster: ObservableObject {
                     Task { await self.loadDevice(url) }
                 }
             }
-            self.receive(c)
+            Task { @MainActor in self.receive(c) }
         }
     }
 
