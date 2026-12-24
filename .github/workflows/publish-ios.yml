@@ -42,7 +42,7 @@ jobs:
         env:
           STV_RUN_TESTS: '0'
           STV_BUILD_SIMULATOR: '0'
-        run: scripts/package.sh "$RUNNER_TEMP/dist"
+        run: bash scripts/package.sh "$RUNNER_TEMP/dist"
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
