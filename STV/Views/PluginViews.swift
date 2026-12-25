@@ -267,7 +267,17 @@ struct PluginsView: View {
             }
         }
         .sheet(item: $batch) { b in
-            PluginBatchConsentSheet(batch: b) { ok in
+            VStack(spacing: 0) {
+                Button("继续添加（换文件夹再选）") {
+                    let acc = b
+                    batch = nil
+                    Task {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        await pickPluginFile(accumulating: acc)
+                    }
+                }
+                .padding(.top, 14)
+                PluginBatchConsentSheet(batch: b) { ok in
                 batch = nil
                 guard ok else { return }
                 var installed = 0
@@ -277,6 +287,7 @@ struct PluginsView: View {
                     catch { failures.append("\(p.manifest.name)：\(error.localizedDescription)") }
                 }
                 message = "已安装 \(installed) 个插件" + (failures.isEmpty ? "" : "；跳过 \(failures.count) 个：\(failures.joined(separator: "；"))")
+                }
             }
         }
         .dsDialog("插件或订阅网址", isPresented: $showURL, message: "支持 .idjplugin、manifest.json、订阅链接与 M3U 频道列表") {
@@ -1059,12 +1070,15 @@ struct PluginsView: View {
         }
     }
 
-    private func pickPluginFile() async {
+    private func pickPluginFile(accumulating: BatchInstall? = nil) async {
         let urls = await SystemFilePicker.pick(types: [.json, .data, .plainText, .item], multiple: true)
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty else {
+            if let accumulating { batch = accumulating }
+            return
+        }
         busy = "prepare"; message = nil
-        var prepared: [PendingInstall] = []
-        var failures: [String] = []
+        var prepared: [PendingInstall] = accumulating?.items ?? []
+        var failures: [String] = accumulating?.failed ?? []
         for url in urls {
             do {
                 let loaded = try await Task.detached(priority: .userInitiated) {

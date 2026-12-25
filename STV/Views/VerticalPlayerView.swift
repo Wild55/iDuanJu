@@ -96,6 +96,8 @@ struct PlayerScreen: View {
     @State private var airPlayActive = false
     @StateObject private var dlna = DLNACaster()
     @State private var showDLNA = false
+    @State private var castSheetWasPlaying = false
+    @State private var castScrub: Double?
     @State private var nextDramaPick: NextDramaPick?
     @State private var favoriteTick = 0
     /// Feed content offset: the shared video layer rides along with the page. Held as a plain reference so a scrolling
@@ -209,7 +211,7 @@ struct PlayerScreen: View {
                     // Stall self-pause included (1.0.52b): transportPaused
                     // with play intent is a buffering stall, not a user
                     // pause — the frozen frame must stay up, never black.
-                    if let held = co.heldFrame, held.index == co.current,
+                    if let held = co.heldFrame, held.index == co.current, co.seekPictureTarget == nil,
                        co.waitingForMedia || co.recoveringIndex == held.index || !co.hasFirstFrame
                         || (co.transportPaused && co.wantsPlayback) {
                         ZStack {
@@ -233,7 +235,7 @@ struct PlayerScreen: View {
                         danmakuLayer(co.current ?? 0, full: full, ins: ins, previewActive: previewDanmaku)
                     }
                     // Expanded controls alone need contrast scrims. Compact always-on chrome is transparent.
-                    if !inPiP, controlsVisible && !locked && !previewDanmaku {
+                    if !inPiP, dlna.casting == nil, controlsVisible && !locked && !previewDanmaku {
                         gradients(full)
                     }
                     if dlna.casting != nil {
@@ -289,7 +291,7 @@ struct PlayerScreen: View {
                                 .transition(.opacity)
                         }
                         // Full controls appear only when HUD chrome is shown; immersive playback stays clean.
-                        if !previewDanmaku {
+                        if !previewDanmaku, dlna.casting == nil {
                             controls(full, ins: ins, chrome: controlsVisible && !locked, interactive: !locked && !speedMode)
                         }
                     }
@@ -431,14 +433,19 @@ struct PlayerScreen: View {
                 animated: false
             )
         }
-        .sheet(isPresented: $showDLNA) {
+        .sheet(isPresented: $showDLNA, onDismiss: {
+            if dlna.casting == nil, castSheetWasPlaying { co.setPaused(false) }
+            castSheetWasPlaying = false
+        }) {
             NavigationView {
                 List {
                     if dlna.searching { HStack { ProgressView(); Text("正在搜索设备…") } }
                     ForEach(dlna.devices) { dev in
                         Button(dev.name) {
                             if let url = co.castURL {
-                                Task { await dlna.cast(to: dev, url: url, title: series.title, startAt: co.time); await dlna.seek(seconds: co.time); co.setPaused(true) }
+                                let sub = url.absoluteString.contains("master.m3u8")
+                                    ? URL(string: url.absoluteString.replacingOccurrences(of: "master.m3u8", with: "sub.vtt")) : nil
+                                Task { await dlna.cast(to: dev, url: url, title: series.title, startAt: co.time, subtitleURL: sub); await dlna.seek(seconds: co.time); co.setPaused(true) }
                             }
                             showDLNA = false
                         }
@@ -448,6 +455,8 @@ struct PlayerScreen: View {
                     }
                 }
                 .navigationTitle("选择投屏设备")
+                .presentationDetents([.medium, .large])
+                .presentationBackground(Color.black)
                 .toolbar {
                     ToolbarItem(placement: .navigationBarTrailing) {
                         Button { dlna.search() } label: {
@@ -932,7 +941,7 @@ struct PlayerScreen: View {
                     PlayerIconButton(symbol: "chevron.left", label: "返回") { exitPlayer() }
                     Spacer()
                     PlayerIconCluster {
-                        PlayerClusterIcon(symbol: "airplay.video", label: "投屏") { showDLNA = true; dlna.search() }
+                        PlayerClusterIcon(symbol: "airplay.video", label: "投屏") { castSheetWasPlaying = co.wantsPlayback; co.setPaused(true); showDLNA = true; if dlna.devices.isEmpty { dlna.search() } }
                             .accessibilityIdentifier("player.airplay")
                         PlayerClusterIcon(symbol: "pip.enter", label: "画中画") { co.togglePiP() }
                             .disabled(!co.pipPossible).opacity(co.pipPossible ? 1 : 0.5)
@@ -1487,7 +1496,7 @@ struct PlayerScreen: View {
                             .frame(width: 44, height: 44).background(Circle().fill(.white.opacity(0.12)))
                     }
                     Spacer()
-                    Button { dlna.search(); showDLNA = true } label: {
+                    Button { showDLNA = true } label: {
                         HStack(spacing: 6) {
                             Text("换设备").font(.headline)
                             Image(systemName: "arrow.left.arrow.right")
@@ -1517,28 +1526,28 @@ struct PlayerScreen: View {
                 ZStack {
                     Circle().fill(.white.opacity(0.08)).frame(width: 280, height: 280)
                     VStack {
-                        Button { Task { await dlna.volume(by: 5) } } label: {
+                        Button { castHaptic(); Task { await dlna.volume(by: 5) } } label: {
                             Image(systemName: "speaker.wave.2.fill").font(.system(size: 26))
                                 .frame(width: 72, height: 56)
                         }
                         Spacer()
-                        Button { Task { await dlna.volume(by: -5) } } label: {
+                        Button { castHaptic(); Task { await dlna.volume(by: -5) } } label: {
                             Image(systemName: "speaker.wave.1.fill").font(.system(size: 26))
                                 .frame(width: 72, height: 56)
                         }
                     }.frame(height: 280)
                     HStack {
-                        Button { Task { await dlna.seekBy(-10) } } label: {
+                        Button { castHaptic(); Task { await dlna.seekBy(-10) } } label: {
                             Image(systemName: "backward.fill").font(.system(size: 26))
                                 .frame(width: 64, height: 72)
                         }
                         Spacer()
-                        Button { Task { await dlna.seekBy(10) } } label: {
+                        Button { castHaptic(); Task { await dlna.seekBy(10) } } label: {
                             Image(systemName: "forward.fill").font(.system(size: 26))
                                 .frame(width: 64, height: 72)
                         }
                     }.frame(width: 280)
-                    Button { Task { await dlna.togglePause() } } label: {
+                    Button { castHaptic(); Task { await dlna.togglePause() } } label: {
                         Image(systemName: dlna.isPaused ? "play.fill" : "pause.fill")
                             .font(.system(size: 34))
                             .frame(width: 104, height: 104)
@@ -1570,11 +1579,55 @@ struct PlayerScreen: View {
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 36)
-                .padding(.bottom, ins.bottom + 36)
+                castProgressBar
+                    .padding(.horizontal, 24)
+                    .padding(.top, 10)
+                    .padding(.bottom, ins.bottom + 28)
             }
             .frame(width: full.width, height: full.height)
         }
         .frame(width: full.width, height: full.height)
+    }
+
+    private func castHaptic() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.6)
+    }
+
+    private var castProgressBar: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let dur = max(co.duration, 1)
+            let pos = castScrub ?? min(dlna.position, dur)
+            VStack(spacing: 2) {
+                HStack {
+                    Text(Self.castTime(pos)).font(.footnote.monospacedDigit())
+                    Spacer()
+                    Text(Self.castTime(dur)).font(.footnote.monospacedDigit())
+                }
+                .foregroundStyle(.white.opacity(0.8))
+                Slider(value: Binding(get: { pos }, set: { castScrub = $0 }),
+                       in: 0...dur) { editing in
+                    if !editing, let target = castScrub {
+                        castHaptic()
+                        Task { await dlna.seek(seconds: target) }
+                        castScrub = nil
+                    }
+                }
+                .tint(.white)
+            }
+        }
+        .task {
+            while dlna.casting != nil {
+                await dlna.refreshPosition()
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+    }
+
+    private static func castTime(_ s: Double) -> String {
+        let t = max(0, Int(s))
+        return t >= 3600
+            ? String(format: "%d:%02d:%02d", t / 3600, (t % 3600) / 60, t % 60)
+            : String(format: "%02d:%02d", t / 60, t % 60)
     }
 
     /// Switch episode while casting: keep the same TV, cast the new

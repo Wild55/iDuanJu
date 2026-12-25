@@ -27,8 +27,9 @@ final class DLNACaster: ObservableObject {
         return basePosition + Date().timeIntervalSince(startedAt)
     }
 
-    func search() {
-        devices = []; seen = []; searching = true
+    func search(keepExisting: Bool = false) {
+        if !keepExisting { devices = []; seen = [] }
+        searching = true
         // 1.0.74: NWConnection to the SSDP multicast group found
         // nothing on device (multicast needs a special entitlement;
         // unicast replies also don't match a multicast-bound
@@ -36,22 +37,20 @@ final class DLNACaster: ObservableObject {
         // multicast group AND the subnet broadcast, receive the
         // unicast replies on the same socket. Several ST values —
         // some TVs only answer MediaRenderer / ssdp:all.
+        // Incremental (1.0.77): show each device as soon as it answers.
         Task.detached(priority: .userInitiated) { [weak self] in
-            let locations = Self.discoverLocations()
-            await MainActor.run {
-                guard let self else { return }
-                for loc in locations where !self.seen.contains(loc) {
+            _ = Self.discoverLocations { loc in
+                Task { @MainActor in
+                    guard let self, !self.seen.contains(loc) else { return }
                     self.seen.insert(loc)
-                    if let url = URL(string: loc) {
-                        Task { await self.loadDevice(url) }
-                    }
+                    if let url = URL(string: loc) { await self.loadDevice(url) }
                 }
-                self.searching = false
             }
+            await MainActor.run { self?.searching = false }
         }
     }
 
-    nonisolated private static func discoverLocations() -> [String] {
+    nonisolated private static func discoverLocations(onLocation: @escaping @Sendable (String) -> Void = { _ in }) -> [String] {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return [] }
         defer { close(fd) }
@@ -108,7 +107,7 @@ final class DLNACaster: ObservableObject {
             for line in text.split(separator: "\r\n") where line.lowercased().hasPrefix("location:") {
                 let loc = line.dropFirst("location:".count).trimmingCharacters(in: .whitespaces)
                 if !loc.isEmpty, !foundSet.contains(loc) {
-                    foundSet.insert(loc); found.append(loc)
+                    foundSet.insert(loc); found.append(loc); onLocation(loc)
                 }
             }
         }
@@ -169,12 +168,12 @@ final class DLNACaster: ObservableObject {
         return String(xml[a.upperBound..<b.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func cast(to dev: Device, url: URL, title: String, startAt: Double = 0) async {
+    func cast(to dev: Device, url: URL, title: String, startAt: Double = 0, subtitleURL: URL? = nil) async {
         casting = dev
         isPaused = false
         basePosition = startAt
         startedAt = Date()
-        let meta = "&lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot; xmlns:upnp=&quot;urn:schemas-upnp-org:metadata-1-0/upnp/&quot;&gt;&lt;item id=&quot;0&quot; parentID=&quot;-1&quot; restricted=&quot;1&quot;&gt;&lt;dc:title&gt;\(title)&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.videoItem&lt;/upnp:class&gt;&lt;res protocolInfo=&quot;http-get:*:application/vnd.apple.mpegurl:*&quot;&gt;\(url.absoluteString)&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"
+        let meta = "&lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot; xmlns:upnp=&quot;urn:schemas-upnp-org:metadata-1-0/upnp/&quot;&gt;&lt;item id=&quot;0&quot; parentID=&quot;-1&quot; restricted=&quot;1&quot;&gt;&lt;dc:title&gt;\(title)&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.videoItem&lt;/upnp:class&gt;&lt;res protocolInfo=&quot;http-get:*:application/vnd.apple.mpegurl:*&quot;&gt;\(url.absoluteString)&lt;/res&gt;\(subtitleURL.map { "&lt;res protocolInfo=&quot;http-get:*:text/vtt:*&quot;&gt;\($0.absoluteString)&lt;/res&gt;" } ?? "")&lt;/item&gt;&lt;/DIDL-Lite&gt;"
         await soap(dev, action: "SetAVTransportURI", body: "<InstanceID>0</InstanceID><CurrentURI>\(url.absoluteString)</CurrentURI><CurrentURIMetaData>\(meta)</CurrentURIMetaData>")
         await soap(dev, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
     }
@@ -201,6 +200,20 @@ final class DLNACaster: ObservableObject {
         await soap(d, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(t)</Target>")
     }
     func seekBy(_ delta: Double) async { await seek(seconds: position + delta) }
+
+    /// Sync the progress bar with what the TV is actually playing
+    /// (user 2026-12-25: 播到哪显示到哪) instead of trusting local elapsed.
+    func refreshPosition() async {
+        guard let d = casting,
+              let rel = await soapValue(d.controlURL, service: "AVTransport:1",
+                                        action: "GetPositionInfo",
+                                        body: "<InstanceID>0</InstanceID>", tag: "RelTime")
+        else { return }
+        let parts = rel.split(separator: ":").compactMap { Double($0) }
+        guard parts.count == 3 else { return }
+        basePosition = parts[0] * 3600 + parts[1] * 60 + parts[2]
+        if !isPaused { startedAt = Date() }
+    }
     func volume(by delta: Int) async {
         guard let d = casting else { return }
         // Some renderers expose RenderingControl on the AVTransport
@@ -212,16 +225,9 @@ final class DLNACaster: ObservableObject {
         let now = Int(cur ?? "") ?? volume ?? 20
         let next = min(100, max(0, now + delta))
         volume = next
-        // Step one unit at a time: a single jump often changes the level
-        // silently, while stepped SetVolume makes the TV show its volume
-        // OSD (user 2026-12-25: 电视显示音量值).
-        let step = delta > 0 ? 1 : -1
-        var v = now
-        while v != next {
-            v += step
-            _ = await soapValue(rURL, service: svc, action: "SetVolume",
-                                body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(v)</DesiredVolume>", tag: "DesiredVolume")
-        }
+        // Single jump (user 2026-12-25: 不要一格一格加).
+        _ = await soapValue(rURL, service: svc, action: "SetVolume",
+                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(next)</DesiredVolume>", tag: "DesiredVolume")
     }
 
     private func soapValue(_ url: URL, service: String, action: String, body: String, tag: String) async -> String? {

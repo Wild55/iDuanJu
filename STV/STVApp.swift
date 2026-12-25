@@ -94,10 +94,14 @@ struct STVApp: App {
                 }
                 .fullScreenCover(isPresented: $pipRestorePresented) {
                     if let co = PlaybackCoordinator.retainedForPiP {
+                        // Fresh coordinator (1.0.77): reusing the retained
+                        // one in a second player page left both pages
+                        // fighting over one video layer -> black freeze.
+                        // Position resumes from the saved progress.
                         NavigationStack {
-                            VerticalPlayerView(series: co.series, startIndex: co.current ?? 0,
-                                               existingCoordinator: co)
+                            VerticalPlayerView(series: co.series, startIndex: co.current ?? 0)
                         }
+                        .onAppear { co.teardown(force: true) }
                     }
                 }
             }
