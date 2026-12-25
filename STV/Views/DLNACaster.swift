@@ -79,6 +79,9 @@ final class DLNACaster: ObservableObject {
                    "urn:schemas-upnp-org:service:AVTransport:2",
                    "urn:schemas-upnp-org:device:MediaRenderer:1",
                    "urn:schemas-upnp-org:device:MediaRenderer:2",
+                   "urn:schemas-upnp-org:service:RenderingControl:1",
+                   "urn:schemas-upnp-org:device:MediaRenderer:3",
+                   "upnp:rootdevice",
                    "ssdp:all"]
         var found: [String] = []
         var foundSet = Set<String>()
@@ -168,8 +171,12 @@ final class DLNACaster: ObservableObject {
     }
 
     static func tag(_ xml: String, _ name: String) -> String? {
-        guard let a = xml.range(of: "<\(name)>"), let b = xml.range(of: "</\(name)>", range: a.upperBound..<xml.endIndex) else { return nil }
-        return String(xml[a.upperBound..<b.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Tolerant: some devices use attributes or namespace prefixes.
+        let pattern = "<(?:[A-Za-z0-9_-]+:)?\(name)(?:\\s[^>]*)?>(.*?)</(?:[A-Za-z0-9_-]+:)?\(name)>"
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]),
+              let m = re.firstMatch(in: xml, range: NSRange(xml.startIndex..., in: xml)),
+              let r = Range(m.range(at: 1), in: xml) else { return nil }
+        return String(xml[r]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func cast(to dev: Device, url: URL, title: String, startAt: Double = 0, subtitleURL: URL? = nil) async {
