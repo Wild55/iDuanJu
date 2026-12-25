@@ -364,7 +364,12 @@ final class PrefetchStore: @unchecked Sendable {
         return String(h, radix: 16)
     }
 
-    private func file(_ token: String, _ key: String) -> URL { root.appendingPathComponent(token).appendingPathComponent(key) }
+    // 1.0.75: cache is keyed by segment identity (host+path hash), not by
+    // the per-session route token. Leaving the player no longer deletes
+    // it, and re-entering the same film hits the segments already
+    // downloaded. LRU trim to the 2 GB cap still bounds total size;
+    // settings clear-all still empties it.
+    private func file(_ token: String, _ key: String) -> URL { root.appendingPathComponent(key) }
 
     func get(_ token: String, _ key: String) -> Data? {
         let f = file(token, key)
@@ -379,32 +384,19 @@ final class PrefetchStore: @unchecked Sendable {
 
     func put(_ token: String, _ key: String, _ data: Data) {
         guard !data.isEmpty else { return }
-        let dir = root.appendingPathComponent(token)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         try? data.write(to: file(token, key), options: .atomic)
     }
 
-    func remove(_ token: String) { try? fm.removeItem(at: root.appendingPathComponent(token)) }
+    /// Session release no longer deletes the cache (1.0.75); segments are
+    /// shared by identity and bounded by the LRU cap / clear-all.
+    func remove(_ token: String) {}
 
     /// Move cached segments from a released route token to its replacement
     /// (1.0.48). Segment keys drop the query, so segments buffered before a
     /// long-background reopen hit under the fresh token instead of being
     /// deleted and re-downloaded cold.
-    func adopt(from old: String, to new: String) {
-        guard old != new else { return }
-        lock.lock(); defer { lock.unlock() }
-        let src = root.appendingPathComponent(old)
-        let dst = root.appendingPathComponent(new)
-        guard let names = try? fm.contentsOfDirectory(atPath: src.path) else { return }
-        try? fm.createDirectory(at: dst, withIntermediateDirectories: true)
-        for name in names {
-            let target = dst.appendingPathComponent(name)
-            if !fm.fileExists(atPath: target.path) {
-                try? fm.moveItem(at: src.appendingPathComponent(name), to: target)
-            }
-        }
-        try? fm.removeItem(at: src)
-    }
+    func adopt(from old: String, to new: String) {}
 
     func clearAll() {
         try? fm.removeItem(at: root)
