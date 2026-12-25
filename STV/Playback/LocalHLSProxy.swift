@@ -979,8 +979,8 @@ final class LocalHLSProxy: @unchecked Sendable {
         }
         let encodedUpstream = Self.queryValue("u", in: query)
         guard segs.count == 2, let encodedUpstream,
-              let upstream = Self.unb64(encodedUpstream), let url = URL(string: upstream) ?? upstream.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)),
-              url.scheme == "https" || url.scheme == "http" else { return reply(c, 404, "text/plain", Data(), head: isHead) }
+              let upstream = Self.unb64(encodedUpstream), let rawURL = URL(string: upstream) ?? upstream.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)),
+              rawURL.scheme == "https" || rawURL.scheme == "http" else { return reply(c, 404, "text/plain", Data(), head: isHead) }
         guard let rt = route(segs[0]) else { return reply(c, 404, "text/plain", Data(), head: isHead) }
         // 1.0.74: AVPlayer keeps requesting segments from the playlist
         // it parsed before a token refresh, so u= carries the dead
@@ -989,8 +989,8 @@ final class LocalHLSProxy: @unchecked Sendable {
         // hedge, generic fetch) then uses the fresh address instead of
         // 403ing again and burning the refresh budget.
         let url = (segs[1] == "s.ts" || segs[1] == "r")
-            ? (refreshedSegmentURL(segs[0], upstream: url) ?? url) : url
-        do { try await LanPolicy.check(upstream, lan: rt.lan) } catch { return reply(c, 403, "text/plain", Data(error.localizedDescription.utf8), head: isHead) }
+            ? (refreshedSegmentURL(segs[0], upstream: rawURL) ?? rawURL) : rawURL
+        do { try await LanPolicy.check(url.absoluteString, lan: rt.lan) } catch { return reply(c, 403, "text/plain", Data(error.localizedDescription.utf8), head: isHead) }
         let activePort = locked { port != 0 ? port : preferredPort }
         let headers = rt.headers
         if segs[1] == "v.mp4" || (rt.guardedNet != nil && segs[1].hasPrefix("v.")) { return await serveMP4(c, token: segs[0], url: url, route: rt, range: rangeHeader, head: isHead) }
