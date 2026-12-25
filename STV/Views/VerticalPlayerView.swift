@@ -42,11 +42,13 @@ enum EpisodeSwitchOverlayPolicy {
 struct VerticalPlayerView: View {
     let series: HGSeries
     let startIndex: Int?
+    var existingCoordinator: PlaybackCoordinator? = nil
     @State private var switched: HGSeries?
 
     var body: some View {
         let s = switched ?? series
-        PlayerScreen(series: s, startIndex: switched == nil ? startIndex : nil) { next in switched = next }
+        PlayerScreen(series: s, startIndex: switched == nil ? startIndex : nil,
+                     existingCoordinator: switched == nil ? existingCoordinator : nil) { next in switched = next }
             .id(s.id)
     }
 }
