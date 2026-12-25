@@ -15,38 +15,113 @@ final class DLNACaster: ObservableObject {
     @Published var devices: [Device] = []
     @Published var searching = false
     @Published var casting: Device?
-    private var conn: NWConnection?
     private var seen = Set<String>()
 
     func search() {
         devices = []; seen = []; searching = true
-        let host = NWEndpoint.Host("239.255.255.250")
-        let port = NWEndpoint.Port(rawValue: 1900)!
-        let c = NWConnection(host: host, port: port, using: .udp)
-        conn = c
-        c.stateUpdateHandler = { [weak self] state in
-            if case .ready = state {
-                let msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:service:AVTransport:1\r\n\r\n"
-                c.send(content: Data(msg.utf8), completion: .contentProcessed { _ in })
-                Task { @MainActor in self?.receive(c) }
+        // 1.0.74: NWConnection to the SSDP multicast group found
+        // nothing on device (multicast needs a special entitlement;
+        // unicast replies also don't match a multicast-bound
+        // connection). Use a plain UDP socket: send M-SEARCH to the
+        // multicast group AND the subnet broadcast, receive the
+        // unicast replies on the same socket. Several ST values —
+        // some TVs only answer MediaRenderer / ssdp:all.
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let locations = Self.discoverLocations()
+            await MainActor.run {
+                guard let self else { return }
+                for loc in locations where !self.seen.contains(loc) {
+                    self.seen.insert(loc)
+                    if let url = URL(string: loc) {
+                        Task { await self.loadDevice(url) }
+                    }
+                }
+                self.searching = false
             }
         }
-        c.start(queue: .main)
-        Task { try? await Task.sleep(nanoseconds: 4_000_000_000); self.searching = false }
     }
 
-    private func receive(_ c: NWConnection) {
-        c.receiveMessage { [weak self] data, _, _, _ in
-            guard let self, let data, let text = String(data: data, encoding: .utf8) else { return }
-            if let loc = text.split(separator: "\r\n").first(where: { $0.lowercased().hasPrefix("location:") }) {
-                let urlStr = loc.dropFirst("location:".count).trimmingCharacters(in: .whitespaces)
-                if let url = URL(string: urlStr), !self.seen.contains(urlStr) {
-                    self.seen.insert(urlStr)
-                    Task { await self.loadDevice(url) }
+    nonisolated private static func discoverLocations() -> [String] {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return [] }
+        defer { close(fd) }
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = INADDR_ANY
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else { return [] }
+        var tv = timeval(tv_sec: 0, tv_usec: 500_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var targets = ["239.255.255.250", "255.255.255.255"]
+        if let bcast = subnetBroadcast() { targets.append(bcast) }
+        let sts = ["urn:schemas-upnp-org:service:AVTransport:1",
+                   "urn:schemas-upnp-org:device:MediaRenderer:1",
+                   "ssdp:all"]
+        var found: [String] = []
+        var foundSet = Set<String>()
+        let deadline = Date().addingTimeInterval(5)
+        var round = 0
+        while Date() < deadline {
+            if round < 3 {
+                for st in sts {
+                    let msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: \(st)\r\n\r\n"
+                    for target in targets {
+                        var dst = sockaddr_in()
+                        dst.sin_family = sa_family_t(AF_INET)
+                        dst.sin_port = in_port_t(1900).bigEndian
+                        dst.sin_addr.s_addr = inet_addr(target)
+                        _ = msg.withCString { cstr in
+                            withUnsafePointer(to: &dst) {
+                                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                    sendto(fd, cstr, strlen(cstr), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                                }
+                            }
+                        }
+                    }
+                }
+                round += 1
+            }
+            var buf = [UInt8](repeating: 0, count: 8192)
+            let n = recv(fd, &buf, buf.count, 0)
+            guard n > 0 else { continue }
+            let text = String(decoding: buf[..<n], as: UTF8.self)
+            for line in text.split(separator: "\r\n") where line.lowercased().hasPrefix("location:") {
+                let loc = line.dropFirst("location:".count).trimmingCharacters(in: .whitespaces)
+                if !loc.isEmpty, !foundSet.contains(loc) {
+                    foundSet.insert(loc); found.append(loc)
                 }
             }
-            Task { @MainActor in self.receive(c) }
         }
+        return found
+    }
+
+    nonisolated private static func subnetBroadcast() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let c = cur {
+            defer { cur = c.pointee.ifa_next }
+            guard let name = c.pointee.ifa_name, String(cString: name) == "en0",
+                  let sa = c.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET),
+                  let mask = c.pointee.ifa_netmask else { continue }
+            let ip = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            let m = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+            let bcast = ip | ~m
+            var out = in_addr(s_addr: bcast)
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &out, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
+            return String(cString: buf)
+        }
+        return nil
     }
 
     private func loadDevice(_ url: URL) async {

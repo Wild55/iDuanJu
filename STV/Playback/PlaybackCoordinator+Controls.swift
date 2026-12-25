@@ -247,6 +247,9 @@ extension PlaybackCoordinator {
         logPiPSeek("adopt->\(Int(clamped))")
         lastAdoptedExternalSeek = (clamped, clamped - (from ?? lastTickTime), now)
         pipSeekEchoGraceUntil = now + 2.5
+        heldFrame = nil
+        recoveringIndex = nil
+        seekPictureTarget = clamped
         (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
         seekHold = (clamped, now + 3.0, now + 10.0)
         clockAnchor = (clamped, now, engine.currentTime)
@@ -630,6 +633,7 @@ extension PlaybackCoordinator {
         // Frozen frames remain for stall/reopen only.
         heldFrame = nil
         recoveringIndex = nil
+        seekPictureTarget = target
         (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
         clock.update { $0.time = target }
         seekHold = (target, now + 3.0, now + 10.0)
@@ -972,7 +976,11 @@ extension PlaybackCoordinator {
             let stallPaused = wantsPlayback && !interrupted && engine.isPaused && seekHold == nil
                 && readyIndex == current && (duration <= 0 || t < duration - 0.5)
                 && (recoveringIndex != nil || waitingForMedia || buffered <= t + 0.3)
-            if (waiting || stallPaused) && seekHold == nil,
+            if let target = seekPictureTarget, !waiting, engine.hasRenderedFrame,
+               abs(t - target) < 2.5 {
+                seekPictureTarget = nil
+            }
+            if (waiting || stallPaused) && seekHold == nil && seekPictureTarget == nil,
                let i = readyIndex ?? current, openedIndex == i {
                 // Always (re)arm recovering while stalled — previously this
                 // only ran when heldFrame was nil, so a held frame from a

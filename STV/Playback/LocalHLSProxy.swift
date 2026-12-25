@@ -91,6 +91,7 @@ final class LocalHLSProxy: @unchecked Sendable {
         var lastRefreshAt: Date? = nil
         var refreshWindowStart: Date? = nil
         var refreshCount = 0
+        var lastRefreshOKAt: Date? = nil
         /// Segment key (host+path, token dropped) -> fresh URL after
         /// a refresh, for relays whose request carries the old URL.
         var refreshedSegmentURLs: [String: URL] = [:]
@@ -501,22 +502,54 @@ final class LocalHLSProxy: @unchecked Sendable {
     /// 4 per 180 s with a 5 s cooldown, then the caller replies the
     /// original error and the coordinator ladder takes over.
     func refreshRoute(_ token: String) async -> Bool {
+        // 1.0.74: a cooldown refusal used to reply the original 403 to
+        // AVPlayer (item -1102, PiP removed; 1.0.73 log refresh=budget).
+        // Segment 403s arrive in bursts after a token dies: the first
+        // refresh succeeds, queued old-URL requests 403 within the 5 s
+        // cooldown and were refused. Wait the cooldown out instead, and
+        // when the count budget is spent but a refresh recently
+        // succeeded, let the caller retry the already-mapped fresh URL.
+        while true {
+            lock.lock()
+            guard var rt = routes[token], let handler = rt.refreshHandler else {
+                lastRefreshDiag = "no-handler"
+                lock.unlock(); return false
+            }
+            if let task = rt.refreshTask { lock.unlock(); return await task.value }
+            let now = Date()
+            if let start = rt.refreshWindowStart, now.timeIntervalSince(start) > 180 {
+                rt.refreshWindowStart = nil; rt.refreshCount = 0
+            }
+            if rt.refreshWindowStart == nil { rt.refreshWindowStart = now }
+            if rt.refreshCount >= 4 {
+                let reuse = rt.lastRefreshOKAt.map { now.timeIntervalSince($0) <= 180 } ?? false
+                routes[token] = rt
+                lastRefreshDiag = reuse ? "budget-reuse" : "budget-count"
+                lock.unlock()
+                stvDiag("route refresh budget spent reuse=\(reuse)")
+                return reuse
+            }
+            if let last = rt.lastRefreshAt, now.timeIntervalSince(last) < 5 {
+                routes[token] = rt; lock.unlock()
+                try? await Task.sleep(nanoseconds: UInt64((5 - now.timeIntervalSince(last)) * 1_000_000_000))
+                continue
+            }
+            routes[token] = rt; lock.unlock()
+            return await startRefresh(token, rt: rt, handler: handler, now: now)
+        }
+    }
+
+    private func startRefresh(_ token: String, rt initial: Route,
+                              handler: @escaping @Sendable () async throws -> RefreshedRoute,
+                              now: Date) async -> Bool {
         lock.lock()
-        guard var rt = routes[token], let handler = rt.refreshHandler else {
-            lastRefreshDiag = "no-handler"
-            lock.unlock(); return false
-        }
+        guard var rt = routes[token] else { lock.unlock(); return false }
         if let task = rt.refreshTask { lock.unlock(); return await task.value }
-        let now = Date()
-        if let start = rt.refreshWindowStart, now.timeIntervalSince(start) > 180 {
-            rt.refreshWindowStart = nil; rt.refreshCount = 0
-        }
-        if rt.refreshWindowStart == nil { rt.refreshWindowStart = now }
-        guard rt.refreshCount < 4,
-              rt.lastRefreshAt.map({ now.timeIntervalSince($0) >= 5 }) ?? true else {
-            routes[token] = rt; lastRefreshDiag = "budget"; lock.unlock()
-            stvDiag("route refresh budget spent")
-            return false
+        _ = initial
+        // Re-check after the unlock above: another caller may have
+        // started a refresh (handled) or spent the budget meanwhile.
+        if rt.refreshCount >= 4 || (rt.lastRefreshAt.map { now.timeIntervalSince($0) < 5 } ?? false) {
+            lock.unlock(); return await refreshRoute(token)
         }
         rt.refreshCount += 1
         rt.lastRefreshAt = now
@@ -574,6 +607,8 @@ final class LocalHLSProxy: @unchecked Sendable {
         lock.lock()
         guard var rt = routes[token] else { lock.unlock(); return false }
         rt.headers = fresh.headers
+        rt.rootUpstream = fresh.rootUpstream
+        if units != nil { rt.lastRefreshOKAt = Date() }
         if let inline = fresh.inlineManifest { rt.inlineManifest = inline }
         if let key = fresh.hlsKey { rt.hlsKey = key }
         rt.rootPlaylistCache = nil
@@ -947,6 +982,14 @@ final class LocalHLSProxy: @unchecked Sendable {
               let upstream = Self.unb64(encodedUpstream), let url = URL(string: upstream) ?? upstream.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)),
               url.scheme == "https" || url.scheme == "http" else { return reply(c, 404, "text/plain", Data(), head: isHead) }
         guard let rt = route(segs[0]) else { return reply(c, 404, "text/plain", Data(), head: isHead) }
+        // 1.0.74: AVPlayer keeps requesting segments from the playlist
+        // it parsed before a token refresh, so u= carries the dead
+        // token. Map segment/resource requests to the refreshed URL up
+        // front; every downstream path (follow feed, relay resume,
+        // hedge, generic fetch) then uses the fresh address instead of
+        // 403ing again and burning the refresh budget.
+        let url = (segs[1] == "s.ts" || segs[1] == "r")
+            ? (refreshedSegmentURL(segs[0], upstream: url) ?? url) : url
         do { try await LanPolicy.check(upstream, lan: rt.lan) } catch { return reply(c, 403, "text/plain", Data(error.localizedDescription.utf8), head: isHead) }
         let activePort = locked { port != 0 ? port : preferredPort }
         let headers = rt.headers
@@ -1087,13 +1130,19 @@ final class LocalHLSProxy: @unchecked Sendable {
                 // straight to AVPlayer (item -1102, PiP removed) with
                 // no transparent refresh — only the relay head path
                 // refreshed. Refresh in place and retry once.
-                let authCode = (error as? SegmentFeed.Status)?.code ?? 0
-                if [401, 403, 404, 410].contains(authCode),
-                   await refreshRoute(segs[0]) {
+                var authCode = (error as? SegmentFeed.Status)?.code ?? 0
+                // 1.0.74: retry twice — the first refreshed token can
+                // itself be refused (rotation race); replying that 403
+                // fails the item and removes PiP.
+                for _ in 0..<2 where [401, 403, 404, 410].contains(authCode) {
+                    guard await refreshRoute(segs[0]) else { break }
                     let freshUnit = pf.resolveUnit(upstream: url)
-                    if let d = try? await pf.data(for: freshUnit.key, fallback: freshUnit) {
+                    do {
+                        let d = try await pf.data(for: freshUnit.key, fallback: freshUnit)
                         pf.endUrgentExclusive(for: unit.key)
                         return reply(c, 200, "video/mp2t", d, head: isHead)
+                    } catch {
+                        authCode = (error as? SegmentFeed.Status)?.code ?? 0
                     }
                 }
                 pf.endUrgentExclusive(for: unit.key)
@@ -1204,6 +1253,40 @@ final class LocalHLSProxy: @unchecked Sendable {
                 reply(c, 200, mime, d, head: isHead)
             }
         } catch {
+            // 1.0.74: generic fetch (no prefetcher / playlist / resource)
+            // replied auth failures straight to the player. Refresh in
+            // place and retry once with the fresh address.
+            let authCode = (error as? SegmentFeed.Status)?.code ?? 0
+            if [401, 403, 404, 410].contains(authCode), rt.guardedNet == nil,
+               await refreshRoute(segs[0]), let fresh = route(segs[0]) {
+                let retryURL: URL? = segs[1] == "p.m3u8"
+                    ? fresh.rootUpstream.flatMap(URL.init(string:))
+                    : refreshedSegmentURL(segs[0], upstream: url)
+                if let retryURL {
+                    var rr = Self.request(retryURL, fresh.headers)
+                    rr.timeoutInterval = 8
+                    if let got = try? await fetchWithRetry(rr, session: isControl ? controlSession : session,
+                                                           limit: segs[1] == "p.m3u8" ? Self.maxPlaylist : SegmentFeed.limit,
+                                                           lan: lan, attempts: 2),
+                       (200..<300).contains(got.response.statusCode) {
+                        if segs[1] == "p.m3u8" {
+                            let rawPlaylist = String(decoding: got.data, as: UTF8.self)
+                            if Self.isValidPlaylist(rawPlaylist),
+                               let text = try? rewriteAndStore(HLSAdFilter.apply(rawPlaylist, base: retryURL),
+                                                                base: retryURL, token: segs[0],
+                                                                activePort: activePort, route: fresh,
+                                                                isRenditionPlaylist: Self.queryValue("rend", in: query) == "1") {
+                                return reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8), head: isHead)
+                            }
+                        } else if segs[1] == "s.ts" {
+                            return reply(c, 200, "video/mp2t", Self.normalizeSegment(got.data, strip: fresh.strip), head: isHead)
+                        } else {
+                            let mime = got.response.mimeType ?? "application/octet-stream"
+                            return reply(c, 200, mime, got.data, head: isHead)
+                        }
+                    }
+                }
+            }
             reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
         }
     }
@@ -1728,7 +1811,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                 // 5 s + 8 s + remainder ladder cancelled merely-slow heads
                 // and each cancel restarted the queue on the same CDN.
                 var attempt = 0
-                var refreshedHeadRetry = false
+                var refreshedHeadRetries = 0
                 while attempt < RelayPacing.maxHeadAttempts {
                     guard let current = feed else { break }
                     if Task.isCancelled {
@@ -1781,7 +1864,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                         // fresh URL. Replying the 403 is what failed
                         // the item (-1102) and, via reopen, killed PiP.
                         let authCode = (error as? SegmentFeed.Status)?.code ?? 0
-                        if !refreshedHeadRetry, [401, 403, 404, 410].contains(authCode),
+                        if refreshedHeadRetries < 2, [401, 403, 404, 410].contains(authCode),
                            let token, let upstream = upstream ?? resume?.url,
                            await self.refreshRoute(token),
                            let freshURL = self.refreshedSegmentURL(token, upstream: upstream),
@@ -1797,7 +1880,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                             // a timeout then 403+refresh exhausted the
                             // loop and replied 502 (-1005) despite the
                             // fresh token being ready.
-                            refreshedHeadRetry = true
+                            refreshedHeadRetries += 1
                             continue
                         }
                         let retriable = error is HeadWatchdogTimeout
@@ -1949,7 +2032,12 @@ final class LocalHLSProxy: @unchecked Sendable {
                         var partFeeds: [SegmentFeed] = []
                         var partTasks: [Task<Data, Error>] = []
                         for range in slices {
-                            var req = Self.request(resume.url, resume.headers)
+                            // 1.0.74: resume.url can carry the dead token
+                            // from before a refresh; use the mapped fresh
+                            // URL and current route headers.
+                            let sliceURL = token.flatMap { self.refreshedSegmentURL($0, upstream: resume.url) } ?? resume.url
+                            let sliceHeaders = token.flatMap { self.route($0)?.headers } ?? resume.headers
+                            var req = Self.request(sliceURL, sliceHeaders)
                             req.timeoutInterval = 8
                             req.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
                             let partFeed = SegmentFeed(session: self.upstreamSession(direct: resume.direct),
@@ -2013,14 +2101,18 @@ final class LocalHLSProxy: @unchecked Sendable {
                     }
                 }
                 var resumeAttempts = 0
-                while offset < known, left > 0, resumeAttempts < 4, !Task.isCancelled {
+                var tailRefreshes = 0
+                while offset < known, left > 0, resumeAttempts < 6, !Task.isCancelled {
                     resumeAttempts += 1
                     try? await Task.sleep(nanoseconds: UInt64(resumeAttempts) * 250_000_000)
                     if Task.isCancelled { return .clientCancelled }
                     let rangeStart = resumeBase + offset
                     let wantEnd = resumeBase + min(known - 1, offset + left - 1)
                     guard wantEnd >= rangeStart else { break }
-                    var req = Self.request(resume.url, resume.headers)
+                    // 1.0.74: mapped fresh URL + current headers (see above).
+                    let tailURL = token.flatMap { self.refreshedSegmentURL($0, upstream: resume.url) } ?? resume.url
+                    let tailHeaders = token.flatMap { self.route($0)?.headers } ?? resume.headers
+                    var req = Self.request(tailURL, tailHeaders)
                     req.timeoutInterval = 8
                     req.setValue("bytes=\(rangeStart)-\(wantEnd)", forHTTPHeaderField: "Range")
                     var tailFeed = SegmentFeed(session: self.upstreamSession(direct: resume.direct),
@@ -2051,6 +2143,13 @@ final class LocalHLSProxy: @unchecked Sendable {
                     } catch {
                         if let st = error as? SegmentFeed.Status, let token {
                             self.recordSegmentAuthFailure(token: token, code: st.code)
+                            // 1.0.74: tail resume never refreshed; it
+                            // retried the dead-token URL until attempts
+                            // ran out and the segment truncated.
+                            if [401, 403, 404, 410].contains(st.code), tailRefreshes < 2 {
+                                tailRefreshes += 1
+                                _ = await self.refreshRoute(token)
+                            }
                         }
                         tailFeed.cancel()
                         continue

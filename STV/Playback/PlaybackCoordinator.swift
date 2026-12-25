@@ -373,6 +373,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var nextPrepared = false
     /// A seek in flight: ticks keep showing the target until the core settles there, so the knob never snaps back to 0.
     var seekHold: (target: Double, until: CFTimeInterval, hardUntil: CFTimeInterval)?
+    /// Seek landing picture pending (1.0.74): while set, the stall
+    /// frozen-frame overlay must not re-arm with the pre-seek frame —
+    /// that covered the landing frame in-app (PiP, which has no
+    /// overlay, followed the seek fine). Cleared once the clock is at
+    /// the target and not waiting.
+    var seekPictureTarget: Double?
     /// Seek loop: a newer seek supersedes (cancels) the in-flight one so the
     /// latest target is issued immediately, not after the old seek completes.
     var seekTask: Task<Void, Never>?

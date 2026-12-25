@@ -1060,7 +1060,7 @@ struct PluginsView: View {
     }
 
     private func pickPluginFile() async {
-        let urls = await SystemFilePicker.pick(types: [.json, .data, .plainText, .item])
+        let urls = await SystemFilePicker.pick(types: [.json, .data, .plainText, .item], multiple: true)
         guard !urls.isEmpty else { return }
         busy = "prepare"; message = nil
         var prepared: [PendingInstall] = []
