@@ -5,6 +5,7 @@ struct STVApp: App {
     @UIApplicationDelegateAdaptor(OrientationGate.self) private var orientation
     @ObservedObject private var theme = AppThemeStore.shared
     @ObservedObject private var statusBar = StatusBarGate.shared
+    @State private var pipRestorePresented = false
     init() {
         CFSolver.install()
         // Load plugin indexes & theme before anything reads `Sites.all`, `SourceGate`, or `STVTheme`.
@@ -85,6 +86,20 @@ struct STVApp: App {
                     }
                 }
                 .background(STVTheme.bg)
+                // PiP restore from any page (user 2026-12-25): reopen the
+                // player with the retained coordinator; close tap stays
+                // a close (handled in didStop teardown).
+                .onReceive(NotificationCenter.default.publisher(for: Notification.Name("stv.pipRestoreRequested"))) { _ in
+                    if PlaybackCoordinator.retainedForPiP != nil { pipRestorePresented = true }
+                }
+                .fullScreenCover(isPresented: $pipRestorePresented) {
+                    if let co = PlaybackCoordinator.retainedForPiP {
+                        NavigationStack {
+                            VerticalPlayerView(series: co.series, startIndex: co.current ?? 0,
+                                               existingCoordinator: co)
+                        }
+                    }
+                }
             }
             .ignoresSafeArea()
             .persistentSystemOverlays(statusBar.homeIndicatorAutoHidden ? .hidden : .automatic)

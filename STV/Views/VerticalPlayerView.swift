@@ -234,6 +234,9 @@ struct PlayerScreen: View {
                     if !inPiP, controlsVisible && !locked && !previewDanmaku {
                         gradients(full)
                     }
+                    if dlna.casting != nil {
+                        castingControlPage(full, ins: ins)
+                    }
                     if panel != nil {
                         Color.black.opacity(previewDanmaku ? 0.001 : 0.32).frame(width: full.width, height: full.height)
                             .contentShape(Rectangle()).onTapGesture { closePanel() }
@@ -266,14 +269,15 @@ struct PlayerScreen: View {
                         Button { co.togglePiP() } label: { PlayerGlassPill(title: "返回播放器", symbol: "pip.exit", height: 46) }
                         .buttonStyle(PressScale())
                         .position(x: full.width / 2, y: full.height / 2)
-                        // Explicit back while PiP is up: the edge swipe is
-                        // unreliable over the feed (1.0.76).
-                        Button { exitPlayer() } label: {
-                            Image(systemName: "chevron.left").font(.system(size: 17, weight: .semibold))
-                                .frame(width: 44, height: 44).background(Circle().fill(.white.opacity(0.12)))
-                        }
-                        .foregroundStyle(.white)
-                        .position(x: 44, y: ins.top + 36)
+                        // Gesture-only return while PiP is up (user
+                        // 2026-12-25): a reliable left-edge swipe that
+                        // the feed cannot swallow.
+                        Color.clear.frame(width: 36, height: full.height)
+                            .contentShape(Rectangle())
+                            .position(x: 18, y: full.height / 2)
+                            .gesture(DragGesture(minimumDistance: 24).onEnded { v in
+                                if v.translation.width > 60, abs(v.translation.height) < 80 { exitPlayer() }
+                            })
                     } else {
                         if locked {
                             if controlsVisible { lockOnly(full, ins: ins).transition(.opacity) }
@@ -286,9 +290,6 @@ struct PlayerScreen: View {
                         if !previewDanmaku {
                             controls(full, ins: ins, chrome: controlsVisible && !locked, interactive: !locked && !speedMode)
                         }
-                    }
-                    if dlna.casting != nil {
-                        castingControlPage(full, ins: ins)
                     }
                     if let p = panel, !locked {
                         popover(p, full: full, ins: ins)
@@ -1441,12 +1442,6 @@ struct PlayerScreen: View {
             .frame(maxHeight: maxH, alignment: .top)
             .fixedSize(horizontal: false, vertical: !scrolls(p))
             .playerPanel(landscape ? 26 : 30)
-            .overlay(alignment: .topTrailing) {
-                Button { closePanel() } label: {
-                    Image(systemName: "xmark").font(.system(size: 13, weight: .bold))
-                        .frame(width: 32, height: 32).background(Circle().fill(.white.opacity(0.14)))
-                }.foregroundStyle(.white).padding(10)
-            }
             .gesture(DragGesture(minimumDistance: 24).onEnded { v in if v.translation.height > 60 { closePanel() } })
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("player.popover.\(p.rawValue)")

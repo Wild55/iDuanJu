@@ -597,8 +597,11 @@ import UIKit
         // Asymmetric tolerance (1.0.52): never land before the target —
         // landing up to 0.75 s early replayed that slice on every
         // fast-forward. After-tolerance keeps the fast start.
-        let tolBefore = CMTime(seconds: 0.05, preferredTimescale: 600)
-        let tolAfter = CMTime(seconds: 0.75, preferredTimescale: 600)
+        // 1.0.76 user chose PiP-style landing: tolerance ±2 s lands on
+        // the nearest keyframe so the picture follows the seek on cold
+        // segments; landing may differ from target by a second or two.
+        let tolBefore = CMTime(seconds: 2.0, preferredTimescale: 600)
+        let tolAfter = CMTime(seconds: 2.0, preferredTimescale: 600)
         item.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600),
                   toleranceBefore: tolBefore, toleranceAfter: tolAfter) { [weak self] finished in
             Task { @MainActor in

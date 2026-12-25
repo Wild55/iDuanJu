@@ -165,12 +165,6 @@ struct DramaDetailView: View {
                                    $0.series.seriesId == series.seriesId ? $0 : nil
                                })
         }
-        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("stv.pipRestoreRequested"))) { note in
-            guard let co = note.object as? PlaybackCoordinator,
-                  co.series.seriesId == series.seriesId else { return }
-            sheetPlayIndex = co.current ?? 0
-            pushSheetPlay = true
-        }
         .navigationDestination(isPresented: Binding(
             get: { activeBlockVideo != nil },
             set: { if !$0 { activeBlockVideo = nil } }
