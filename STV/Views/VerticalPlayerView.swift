@@ -166,18 +166,6 @@ struct PlayerScreen: View {
                     }
                     .offset(x: area.minX, y: area.minY)
                     .allowsHitTesting(false)
-                    if airPlayActive || dlna.casting != nil {
-                        // Casting: app shows control page only, no picture (user 2026-12-24)
-                        ZStack {
-                            Color.black
-                            VStack(spacing: 12) {
-                                Image(systemName: "airplay.video").font(.system(size: 44)).foregroundStyle(.white)
-                                Text(dlna.casting.map { "投屏中 · \($0.name)" } ?? "投屏中").foregroundStyle(.white)
-                            }
-                        }
-                        .frame(width: area.width, height: area.height)
-                        .allowsHitTesting(false)
-                    }
                     if let held = co.heldFrame, held.index != co.current {
                         // Previous episode's last frame, riding with the swipe until the next one is on screen.
                         // Same-episode held frames must NOT use this unconditional
@@ -290,6 +278,9 @@ struct PlayerScreen: View {
                         if !previewDanmaku {
                             controls(full, ins: ins, chrome: controlsVisible && !locked, interactive: !locked && !speedMode)
                         }
+                    }
+                    if dlna.casting != nil {
+                        castingControlPage(full, ins: ins)
                     }
                     if let p = panel, !locked {
                         popover(p, full: full, ins: ins)
@@ -435,7 +426,7 @@ struct PlayerScreen: View {
                     ForEach(dlna.devices) { dev in
                         Button(dev.name) {
                             if let url = co.castURL {
-                                Task { await dlna.cast(to: dev, url: url, title: series.title); await dlna.seek(seconds: co.time); co.setPaused(true) }
+                                Task { await dlna.cast(to: dev, url: url, title: series.title, startAt: co.time); await dlna.seek(seconds: co.time); co.setPaused(true) }
                             }
                             showDLNA = false
                         }
@@ -445,6 +436,15 @@ struct PlayerScreen: View {
                     }
                 }
                 .navigationTitle("选择投屏设备")
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button { dlna.search() } label: {
+                            if dlna.searching { ProgressView() }
+                            else { Label("刷新", systemImage: "arrow.clockwise") }
+                        }
+                        .disabled(dlna.searching)
+                    }
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
@@ -1461,6 +1461,116 @@ struct PlayerScreen: View {
         }
     }
 
+
+    // DLNA casting control page (user 2026-12-25, like 图3): no picture,
+    // big round remote — volume up/down, seek back/forward, pause centre.
+    @ViewBuilder private func castingControlPage(_ full: CGSize, ins: EdgeInsets) -> some View {
+        let epTitle = co.current.flatMap { co.episodes.indices.contains($0) ? co.episodes[$0].title : nil } ?? ""
+        ZStack {
+            Color.black
+            VStack(spacing: 0) {
+                HStack {
+                    Button { stopCasting() } label: {
+                        Image(systemName: "chevron.left").font(.system(size: 17, weight: .semibold))
+                            .frame(width: 44, height: 44).background(Circle().fill(.white.opacity(0.12)))
+                    }
+                    Spacer()
+                    Button { dlna.search(); showDLNA = true } label: {
+                        HStack(spacing: 6) {
+                            Text("换设备").font(.headline)
+                            Image(systemName: "arrow.left.arrow.right")
+                        }.foregroundStyle(.white)
+                    }
+                    Spacer()
+                    Button { stopCasting() } label: {
+                        Image(systemName: "power").font(.system(size: 17, weight: .semibold))
+                            .frame(width: 44, height: 44).background(Circle().fill(.white.opacity(0.12)))
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 20)
+                .padding(.top, ins.top + 10)
+                Text(series.title).font(.title3.weight(.semibold)).foregroundStyle(.white)
+                    .lineLimit(1).padding(.top, 28)
+                if !epTitle.isEmpty {
+                    Text(epTitle).font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1).padding(.top, 4)
+                }
+                Text(dlna.casting.map { "投屏中 · \($0.name)" } ?? "投屏中")
+                    .font(.footnote).foregroundStyle(.white.opacity(0.5)).padding(.top, 6)
+                Spacer()
+                ZStack {
+                    Circle().fill(.white.opacity(0.08)).frame(width: 280, height: 280)
+                    VStack {
+                        Button { Task { await dlna.volume(by: 5) } } label: {
+                            Image(systemName: "speaker.wave.2.fill").font(.system(size: 26))
+                                .frame(width: 72, height: 56)
+                        }
+                        Spacer()
+                        Button { Task { await dlna.volume(by: -5) } } label: {
+                            Image(systemName: "speaker.wave.1.fill").font(.system(size: 26))
+                                .frame(width: 72, height: 56)
+                        }
+                    }.frame(height: 280)
+                    HStack {
+                        Button { Task { await dlna.seekBy(-10) } } label: {
+                            Image(systemName: "backward.fill").font(.system(size: 26))
+                                .frame(width: 64, height: 72)
+                        }
+                        Spacer()
+                        Button { Task { await dlna.seekBy(10) } } label: {
+                            Image(systemName: "forward.fill").font(.system(size: 26))
+                                .frame(width: 64, height: 72)
+                        }
+                    }.frame(width: 280)
+                    Button { Task { await dlna.togglePause() } } label: {
+                        Image(systemName: dlna.isPaused ? "play.fill" : "pause.fill")
+                            .font(.system(size: 34))
+                            .frame(width: 104, height: 104)
+                            .background(Circle().fill(.white.opacity(0.12)))
+                    }
+                }
+                .foregroundStyle(.white)
+                Spacer()
+                HStack {
+                    Button { panel = .episodes } label: {
+                        VStack(spacing: 6) {
+                            Image(systemName: "square.stack.3d.up").font(.system(size: 22))
+                            Text("选集").font(.subheadline)
+                        }.frame(width: 80)
+                    }
+                    Spacer()
+                    Button {
+                        if let cur = co.current, cur + 1 < co.episodes.count {
+                            Task { await dlna.stop(); co.select(cur + 1) }
+                        }
+                    } label: {
+                        VStack(spacing: 6) {
+                            Image(systemName: "forward.end.fill").font(.system(size: 22))
+                            Text("下一集").font(.subheadline)
+                        }.frame(width: 80)
+                    }
+                    .disabled(co.current == nil || (co.current ?? 0) + 1 >= co.episodes.count)
+                    .opacity(co.current == nil || (co.current ?? 0) + 1 >= co.episodes.count ? 0.35 : 1)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 36)
+                .padding(.bottom, ins.bottom + 36)
+            }
+            .frame(width: full.width, height: full.height)
+        }
+        .frame(width: full.width, height: full.height)
+    }
+
+    private func stopCasting() {
+        let pos = dlna.position
+        Task {
+            await dlna.stop()
+            if co.duration > 0, pos > 0 { co.seek(fraction: min(0.999, pos / co.duration)) }
+            co.setPaused(false)
+        }
+    }
+
     @ViewBuilder private func popoverContent(_ p: PlayerPanel) -> some View {
         let i = co.current ?? 0
         switch p {
@@ -1508,7 +1618,7 @@ struct PlayerScreen: View {
                                 style: co.lines.count > 1 ? .titles : (longForm ? .rows : .numbers),
                                 lines: co.lines, lineIndex: co.lineIndex,
                                 dateLine: series.onlineTime > 0 ? Self.date(series.onlineTime) : nil,
-                                onPick: { idx in closePanel(); co.select(idx) },
+                                onPick: { idx in closePanel(); if dlna.casting != nil { Task { await dlna.stop() } }; co.select(idx) },
                                 onSeason: { id in
                                     guard id != series.seriesId, let s = seasons.first(where: { $0.seriesId == id }) else { return }
                                     panel = nil; onSwitchSeries(s)

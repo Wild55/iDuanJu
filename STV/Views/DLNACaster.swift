@@ -11,11 +11,19 @@ final class DLNACaster: ObservableObject {
         let id: String
         let name: String
         let controlURL: URL
+        var renderingURL: URL?
     }
     @Published var devices: [Device] = []
     @Published var searching = false
     @Published var casting: Device?
+    @Published var isPaused = false
     private var seen = Set<String>()
+    private var basePosition: Double = 0
+    private var startedAt: Date?
+    var position: Double {
+        guard let startedAt, !isPaused else { return basePosition }
+        return basePosition + Date().timeIntervalSince(startedAt)
+    }
 
     func search() {
         devices = []; seen = []; searching = true
@@ -134,7 +142,14 @@ final class DLNACaster: ObservableObject {
         guard let ctrl = Self.tag(tail, "controlURL") else { return }
         let base = Self.tag(xml, "URLBase").flatMap { URL(string: $0) } ?? url
         guard let control = URL(string: ctrl, relativeTo: base)?.absoluteURL else { return }
-        let dev = Device(id: url.absoluteString, name: name, controlURL: control)
+        var rendering: URL?
+        if let rRange = xml.range(of: "RenderingControl") {
+            let rTail = String(xml[rRange.lowerBound...])
+            if let rCtrl = Self.tag(rTail, "controlURL") {
+                rendering = URL(string: rCtrl, relativeTo: base)?.absoluteURL
+            }
+        }
+        let dev = Device(id: url.absoluteString, name: name, controlURL: control, renderingURL: rendering)
         if !devices.contains(dev) { devices.append(dev) }
     }
 
@@ -143,19 +158,53 @@ final class DLNACaster: ObservableObject {
         return String(xml[a.upperBound..<b.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func cast(to dev: Device, url: URL, title: String) async {
+    func cast(to dev: Device, url: URL, title: String, startAt: Double = 0) async {
         casting = dev
+        isPaused = false
+        basePosition = startAt
+        startedAt = Date()
         let meta = "&lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot; xmlns:upnp=&quot;urn:schemas-upnp-org:metadata-1-0/upnp/&quot;&gt;&lt;item id=&quot;0&quot; parentID=&quot;-1&quot; restricted=&quot;1&quot;&gt;&lt;dc:title&gt;\(title)&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.videoItem&lt;/upnp:class&gt;&lt;res protocolInfo=&quot;http-get:*:application/vnd.apple.mpegurl:*&quot;&gt;\(url.absoluteString)&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"
         await soap(dev, action: "SetAVTransportURI", body: "<InstanceID>0</InstanceID><CurrentURI>\(url.absoluteString)</CurrentURI><CurrentURIMetaData>\(meta)</CurrentURIMetaData>")
         await soap(dev, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
     }
-    func pause() async { if let d = casting { await soap(d, action: "Pause", body: "<InstanceID>0</InstanceID>") } }
-    func play() async { if let d = casting { await soap(d, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>") } }
-    func stop() async { if let d = casting { await soap(d, action: "Stop", body: "<InstanceID>0</InstanceID>") }; casting = nil }
+    func pause() async {
+        basePosition = position; startedAt = nil; isPaused = true
+        if let d = casting { await soap(d, action: "Pause", body: "<InstanceID>0</InstanceID>") }
+    }
+    func play() async {
+        startedAt = Date(); isPaused = false
+        if let d = casting { await soap(d, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>") }
+    }
+    func togglePause() async { if isPaused { await play() } else { await pause() } }
+    func stop() async { if let d = casting { await soap(d, action: "Stop", body: "<InstanceID>0</InstanceID>") }; casting = nil; isPaused = false; startedAt = nil }
     func seek(seconds: Double) async {
         guard let d = casting else { return }
-        let t = String(format: "%02d:%02d:%02d", Int(seconds)/3600, (Int(seconds)%3600)/60, Int(seconds)%60)
+        basePosition = max(0, seconds)
+        if !isPaused { startedAt = Date() }
+        let t = String(format: "%02d:%02d:%02d", Int(basePosition)/3600, (Int(basePosition)%3600)/60, Int(basePosition)%60)
         await soap(d, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(t)</Target>")
+    }
+    func seekBy(_ delta: Double) async { await seek(seconds: position + delta) }
+    func volume(by delta: Int) async {
+        guard let d = casting, let rURL = d.renderingURL else { return }
+        let cur = await soapValue(rURL, service: "RenderingControl", action: "GetVolume",
+                                  body: "<InstanceID>0</InstanceID><Channel>Master</Channel>", tag: "CurrentVolume")
+        let now = Int(cur ?? "") ?? 20
+        let next = min(100, max(0, now + delta))
+        _ = await soapValue(rURL, service: "RenderingControl", action: "SetVolume",
+                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(next)</DesiredVolume>", tag: "DesiredVolume")
+    }
+
+    private func soapValue(_ url: URL, service: String, action: String, body: String, tag: String) async -> String? {
+        let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:\(action) xmlns:u=\"urn:schemas-upnp-org:service:\(service):1\">\(body)</u:\(action)></s:Body></s:Envelope>"
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
+        req.setValue("\"urn:schemas-upnp-org:service:\(service):1#\(action)\"", forHTTPHeaderField: "SOAPACTION")
+        req.httpBody = Data(xml.utf8)
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return Self.tag(text, tag)
     }
 
     private func soap(_ dev: Device, action: String, body: String) async {

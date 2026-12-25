@@ -381,7 +381,7 @@ struct PluginsView: View {
                         Label("从网址 / 订阅添加", systemImage: "link")
                     }
                     .accessibilityIdentifier("plugins.add.url")
-                    Button { Task { await pickPluginFile() } } label: {
+                    Button { Task { try? await Task.sleep(nanoseconds: 400_000_000); await pickPluginFile() } } label: {
                         Label("导入文件 (.idjplugin / .m3u / 备份)", systemImage: "doc.badge.plus")
                     }
                     .accessibilityIdentifier("plugins.add.file")
@@ -1087,7 +1087,7 @@ struct PluginsView: View {
             }
         }
         busy = nil
-        try? await Task.sleep(nanoseconds: 150_000_000)
+        try? await Task.sleep(nanoseconds: 500_000_000)
         if prepared.count == 1, failures.isEmpty {
             pending = prepared[0]
         } else if !prepared.isEmpty {
