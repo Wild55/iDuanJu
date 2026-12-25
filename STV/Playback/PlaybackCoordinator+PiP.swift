@@ -219,6 +219,13 @@ extension PlaybackCoordinator {
         let wasRestoring = restoringPiP
         pipActive = false
         restoringPiP = false
+        // 1.0.75: player page already left and teardown was deferred to
+        // keep this window playing; PiP has now stopped for real (close
+        // tap / restore with no page to restore to), so finish teardown.
+        if teardownDeferredForPiP, !continuePiP {
+            teardown(force: true)
+            return
+        }
         clockAnchor = nil
         // A software source or fallback can replace the PiP content during an episode load.
         // That stop belongs to the handover, not to the user pressing the close button.

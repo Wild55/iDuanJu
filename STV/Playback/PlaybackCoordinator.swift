@@ -431,6 +431,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var observer: Any?
     var endObserver: NSObjectProtocol?
     var teardownCompleted = false
+    /// 1.0.75: leaving the player page while PiP is up (back to detail)
+    /// must keep PiP playing normally instead of tearing the engine down
+    /// under the live window (grey spinner). The coordinator is retained
+    /// here until PiP stops, then teardown runs for real.
+    static var retainedForPiP: PlaybackCoordinator?
+    var teardownDeferredForPiP = false
     var lastSave = Date.distantPast
     var activation = UUID()
     var pip: AVPictureInPictureController?
@@ -652,6 +658,11 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func start() {
         guard observer == nil else { return }
+        // A new player supersedes a PiP-retained coordinator from a
+        // previous page: stop the old one so two streams never play.
+        if let retained = Self.retainedForPiP, retained !== self {
+            retained.teardown(force: true)
+        }
         teardownCompleted = false
         // Do not create MPNowPlayingSession for AVPlayer: on iOS 16.1 its deallocation leaves
         // a stale KVO observance on the player, which can trap in AVPlayer's later rate callback.
@@ -795,8 +806,16 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         }
     }
 
-    func teardown() {
+    func teardown(force: Bool = false) {
         guard !teardownCompleted else { return }
+        if !force, pip?.isPictureInPictureActive == true || pipActive || continuePiP {
+            teardownDeferredForPiP = true
+            Self.retainedForPiP = self
+            save(force: true)
+            return
+        }
+        teardownDeferredForPiP = false
+        if Self.retainedForPiP === self { Self.retainedForPiP = nil }
         teardownCompleted = true
         activation = UUID()
         seekTask?.cancel()
