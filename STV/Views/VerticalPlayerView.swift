@@ -122,10 +122,10 @@ struct PlayerScreen: View {
         layoutMetrics.isTabletCanvas && layoutMetrics.isLandscape && layoutMetrics.width >= 840 && aspect < 1.0 && !co.pipActive && !co.episodes.isEmpty
     }
 
-    init(series: HGSeries, startIndex: Int?, detail: HGSeriesDetail? = nil, resolve: ((Int) async throws -> PlaybackCoordinator.Source)? = nil, onSwitchSeries: @escaping (HGSeries) -> Void = { _ in }) {
+    init(series: HGSeries, startIndex: Int?, detail: HGSeriesDetail? = nil, resolve: ((Int) async throws -> PlaybackCoordinator.Source)? = nil, existingCoordinator: PlaybackCoordinator? = nil, onSwitchSeries: @escaping (HGSeries) -> Void = { _ in }) {
         self.series = series; self.startIndex = startIndex; self.onSwitchSeries = onSwitchSeries
         suppliedDetail = detail
-        _co = StateObject(wrappedValue: PlaybackCoordinator(series: series, resolve: resolve))
+        _co = StateObject(wrappedValue: existingCoordinator ?? PlaybackCoordinator(series: series, resolve: resolve))
     }
 
     // MARK: Geometry
@@ -266,6 +266,14 @@ struct PlayerScreen: View {
                         Button { co.togglePiP() } label: { PlayerGlassPill(title: "返回播放器", symbol: "pip.exit", height: 46) }
                         .buttonStyle(PressScale())
                         .position(x: full.width / 2, y: full.height / 2)
+                        // Explicit back while PiP is up: the edge swipe is
+                        // unreliable over the feed (1.0.76).
+                        Button { exitPlayer() } label: {
+                            Image(systemName: "chevron.left").font(.system(size: 17, weight: .semibold))
+                                .frame(width: 44, height: 44).background(Circle().fill(.white.opacity(0.12)))
+                        }
+                        .foregroundStyle(.white)
+                        .position(x: 44, y: ins.top + 36)
                     } else {
                         if locked {
                             if controlsVisible { lockOnly(full, ins: ins).transition(.opacity) }
@@ -394,6 +402,7 @@ struct PlayerScreen: View {
             [.primary("好") { co.pipError = nil }]
         }
         .onAppear {
+            co.reclaimFromPiPRetention()
             MusicPlayerEngine.shared.enterImmersive("video")
             StatusBarGate.shared.acquire(
                 owner: statusBarOwner,
@@ -1432,6 +1441,12 @@ struct PlayerScreen: View {
             .frame(maxHeight: maxH, alignment: .top)
             .fixedSize(horizontal: false, vertical: !scrolls(p))
             .playerPanel(landscape ? 26 : 30)
+            .overlay(alignment: .topTrailing) {
+                Button { closePanel() } label: {
+                    Image(systemName: "xmark").font(.system(size: 13, weight: .bold))
+                        .frame(width: 32, height: 32).background(Circle().fill(.white.opacity(0.14)))
+                }.foregroundStyle(.white).padding(10)
+            }
             .gesture(DragGesture(minimumDistance: 24).onEnded { v in if v.translation.height > 60 { closePanel() } })
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("player.popover.\(p.rawValue)")
@@ -1498,6 +1513,9 @@ struct PlayerScreen: View {
                 }
                 Text(dlna.casting.map { "投屏中 · \($0.name)" } ?? "投屏中")
                     .font(.footnote).foregroundStyle(.white.opacity(0.5)).padding(.top, 6)
+                if let v = dlna.volume {
+                    Text("音量 \(v)").font(.footnote).foregroundStyle(.white.opacity(0.7)).padding(.top, 2)
+                }
                 Spacer()
                 ZStack {
                     Circle().fill(.white.opacity(0.08)).frame(width: 280, height: 280)
@@ -1542,7 +1560,7 @@ struct PlayerScreen: View {
                     Spacer()
                     Button {
                         if let cur = co.current, cur + 1 < co.episodes.count {
-                            Task { await dlna.stop(); co.select(cur + 1) }
+                            castSelect(cur + 1)
                         }
                     } label: {
                         VStack(spacing: 6) {
@@ -1560,6 +1578,23 @@ struct PlayerScreen: View {
             .frame(width: full.width, height: full.height)
         }
         .frame(width: full.width, height: full.height)
+    }
+
+    /// Switch episode while casting: keep the same TV, cast the new
+    /// episode once its stream is ready instead of exiting casting.
+    private func castSelect(_ idx: Int) {
+        guard let dev = dlna.casting else { co.select(idx); return }
+        co.select(idx)
+        Task {
+            for _ in 0..<60 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if co.readyIndex == idx, let url = co.castURL {
+                    await dlna.cast(to: dev, url: url, title: series.title, startAt: 0)
+                    co.setPaused(true)
+                    return
+                }
+            }
+        }
     }
 
     private func stopCasting() {
@@ -1618,7 +1653,7 @@ struct PlayerScreen: View {
                                 style: co.lines.count > 1 ? .titles : (longForm ? .rows : .numbers),
                                 lines: co.lines, lineIndex: co.lineIndex,
                                 dateLine: series.onlineTime > 0 ? Self.date(series.onlineTime) : nil,
-                                onPick: { idx in closePanel(); if dlna.casting != nil { Task { await dlna.stop() } }; co.select(idx) },
+                                onPick: { idx in closePanel(); if dlna.casting != nil { castSelect(idx) } else { co.select(idx) } },
                                 onSeason: { id in
                                     guard id != series.seriesId, let s = seasons.first(where: { $0.seriesId == id }) else { return }
                                     panel = nil; onSwitchSeries(s)

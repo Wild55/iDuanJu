@@ -160,7 +160,16 @@ struct DramaDetailView: View {
         .toolbar(.hidden, for: .navigationBar)
         .continuityZoomDestination(series.id, in: ns)
         .navigationDestination(isPresented: $pushSheetPlay) {
-            VerticalPlayerView(series: series, startIndex: sheetPlayIndex)
+            VerticalPlayerView(series: series, startIndex: sheetPlayIndex,
+                               existingCoordinator: PlaybackCoordinator.retainedForPiP.flatMap {
+                                   $0.series.seriesId == series.seriesId ? $0 : nil
+                               })
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("stv.pipRestoreRequested"))) { note in
+            guard let co = note.object as? PlaybackCoordinator,
+                  co.series.seriesId == series.seriesId else { return }
+            sheetPlayIndex = co.current ?? 0
+            pushSheetPlay = true
         }
         .navigationDestination(isPresented: Binding(
             get: { activeBlockVideo != nil },

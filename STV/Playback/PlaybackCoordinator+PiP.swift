@@ -198,6 +198,11 @@ extension PlaybackCoordinator {
         guard matchesController else { return false }
         restoringPiP = true
         pipActive = false
+        if teardownDeferredForPiP {
+            // Player page was left (browsing detail): ask it to reopen.
+            NotificationCenter.default.post(name: Notification.Name("stv.pipRestoreRequested"), object: self)
+            return true
+        }
         return observer != nil
     }
 
@@ -223,7 +228,17 @@ extension PlaybackCoordinator {
         // keep this window playing; PiP has now stopped for real (close
         // tap / restore with no page to restore to), so finish teardown.
         if teardownDeferredForPiP, !continuePiP {
-            teardown(force: true)
+            if wasRestoring {
+                // Give the detail page a moment to reopen the player and
+                // reclaim this coordinator; tear down only if it doesn't.
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard let self, self.teardownDeferredForPiP else { return }
+                    self.teardown(force: true)
+                }
+            } else {
+                teardown(force: true)
+            }
             return
         }
         clockAnchor = nil

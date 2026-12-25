@@ -806,6 +806,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         }
     }
 
+    /// Player page is back on screen for a PiP-retained coordinator.
+    func reclaimFromPiPRetention() {
+        teardownDeferredForPiP = false
+        if Self.retainedForPiP === self { Self.retainedForPiP = nil }
+    }
+
     func teardown(force: Bool = false) {
         guard !teardownCompleted else { return }
         if !force, pip?.isPictureInPictureActive == true || pipActive || continuePiP {

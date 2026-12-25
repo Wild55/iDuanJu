@@ -15,14 +15,17 @@ import UniformTypeIdentifiers
 @MainActor
 enum SystemFilePicker {
     private static var activeSession: Session?
+    fileprivate static var lastPresentationFailed = false
 
     static func pick(
         types: [UTType] = [.item, .data, .content],
         multiple: Bool = false
     ) async -> [URL] {
         guard activeSession == nil else { return [] }
-        // Wait if a preceding sheet (e.g. import options) is still animating out so UIKit does not drop presentation.
-        for _ in 0..<25 {
+        // Wait if a preceding sheet/menu is still animating out so UIKit
+        // does not drop presentation (1.0.76: first import tap did
+        // nothing — the menu popover dismissal outlasted the old wait).
+        for _ in 0..<80 {
             if !hasDismissingModal() { break }
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
@@ -32,7 +35,7 @@ enum SystemFilePicker {
         for fallback in [UTType.data, UTType.item] where !allTypes.contains(fallback) {
             allTypes.append(fallback)
         }
-        return await withCheckedContinuation { cont in
+        let urls: [URL] = await withCheckedContinuation { cont in
             let picker = UIDocumentPickerViewController(forOpeningContentTypes: allTypes, asCopy: true)
             picker.allowsMultipleSelection = multiple
             let session = Session(picker: picker, continuation: cont)
@@ -41,12 +44,19 @@ enum SystemFilePicker {
             picker.presentationController?.delegate = session
             presenter.present(picker, animated: true)
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 150_000_000)
+                try? await Task.sleep(nanoseconds: 600_000_000)
                 if activeSession === session, picker.presentingViewController == nil, !picker.isBeingPresented {
+                    session.presentationFailed = true
                     await session.finish([])
                 }
             }
         }
+        if urls.isEmpty, lastPresentationFailed {
+            lastPresentationFailed = false
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            return await pick(types: types, multiple: multiple)
+        }
+        return urls
     }
 
     static func shareFile(_ url: URL) async {
@@ -115,6 +125,7 @@ enum SystemFilePicker {
     private final class Session: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
         private weak var picker: UIDocumentPickerViewController?
         private var continuation: CheckedContinuation<[URL], Never>?
+        var presentationFailed = false
 
         init(picker: UIDocumentPickerViewController, continuation: CheckedContinuation<[URL], Never>) {
             self.picker = picker
@@ -143,6 +154,7 @@ enum SystemFilePicker {
             }
             try? await Task.sleep(nanoseconds: 20_000_000)
             SystemFilePicker.activeSession = nil
+            if presentationFailed { SystemFilePicker.lastPresentationFailed = true }
             cont.resume(returning: urls)
         }
     }

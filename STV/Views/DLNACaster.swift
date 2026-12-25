@@ -17,6 +17,7 @@ final class DLNACaster: ObservableObject {
     @Published var searching = false
     @Published var casting: Device?
     @Published var isPaused = false
+    @Published var volume: Int?
     private var seen = Set<String>()
     private var basePosition: Double = 0
     private var startedAt: Date?
@@ -71,14 +72,16 @@ final class DLNACaster: ObservableObject {
         var targets = ["239.255.255.250", "255.255.255.255"]
         if let bcast = subnetBroadcast() { targets.append(bcast) }
         let sts = ["urn:schemas-upnp-org:service:AVTransport:1",
+                   "urn:schemas-upnp-org:service:AVTransport:2",
                    "urn:schemas-upnp-org:device:MediaRenderer:1",
+                   "urn:schemas-upnp-org:device:MediaRenderer:2",
                    "ssdp:all"]
         var found: [String] = []
         var foundSet = Set<String>()
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(8)
         var round = 0
         while Date() < deadline {
-            if round < 3 {
+            if round < 5 {
                 for st in sts {
                     let msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: \(st)\r\n\r\n"
                     for target in targets {
@@ -176,7 +179,12 @@ final class DLNACaster: ObservableObject {
         if let d = casting { await soap(d, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>") }
     }
     func togglePause() async { if isPaused { await play() } else { await pause() } }
-    func stop() async { if let d = casting { await soap(d, action: "Stop", body: "<InstanceID>0</InstanceID>") }; casting = nil; isPaused = false; startedAt = nil }
+    func stop() async {
+        // Optimistic (1.0.76): clear casting first so the control page
+        // exits immediately; a slow TV must not hold the UI hostage.
+        let d = casting; casting = nil; isPaused = false; startedAt = nil
+        if let d { await soap(d, action: "Stop", body: "<InstanceID>0</InstanceID>") }
+    }
     func seek(seconds: Double) async {
         guard let d = casting else { return }
         basePosition = max(0, seconds)
@@ -186,11 +194,15 @@ final class DLNACaster: ObservableObject {
     }
     func seekBy(_ delta: Double) async { await seek(seconds: position + delta) }
     func volume(by delta: Int) async {
-        guard let d = casting, let rURL = d.renderingURL else { return }
+        guard let d = casting else { return }
+        // Some renderers expose RenderingControl on the AVTransport
+        // control URL or omit it from the description; fall back to it.
+        let rURL = d.renderingURL ?? d.controlURL
         let cur = await soapValue(rURL, service: "RenderingControl", action: "GetVolume",
                                   body: "<InstanceID>0</InstanceID><Channel>Master</Channel>", tag: "CurrentVolume")
-        let now = Int(cur ?? "") ?? 20
+        let now = Int(cur ?? "") ?? volume ?? 20
         let next = min(100, max(0, now + delta))
+        volume = next
         _ = await soapValue(rURL, service: "RenderingControl", action: "SetVolume",
                             body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(next)</DesiredVolume>", tag: "DesiredVolume")
     }
@@ -202,6 +214,7 @@ final class DLNACaster: ObservableObject {
         req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
         req.setValue("\"urn:schemas-upnp-org:service:\(service):1#\(action)\"", forHTTPHeaderField: "SOAPACTION")
         req.httpBody = Data(xml.utf8)
+        req.timeoutInterval = 4
         guard let (data, _) = try? await URLSession.shared.data(for: req),
               let text = String(data: data, encoding: .utf8) else { return nil }
         return Self.tag(text, tag)
@@ -214,6 +227,7 @@ final class DLNACaster: ObservableObject {
         req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
         req.setValue("\"urn:schemas-upnp-org:service:AVTransport:1#\(action)\"", forHTTPHeaderField: "SOAPACTION")
         req.httpBody = Data(xml.utf8)
+        req.timeoutInterval = 4
         _ = try? await URLSession.shared.data(for: req)
     }
 }
