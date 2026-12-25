@@ -224,6 +224,13 @@ struct PlayerScreen: View {
                         .offset(x: area.minX, y: area.minY)
                         .allowsHitTesting(false).accessibilityHidden(true)
                     }
+                    if let preview = co.seekPreviewFrame, co.seekPictureTarget != nil {
+                        Image(uiImage: preview).resizable()
+                            .aspectRatio(contentMode: fillScreen ? .fill : .fit)
+                            .frame(width: area.width, height: area.height)
+                            .clipped().offset(x: area.minX, y: area.minY)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
                     let inPiP = co.pipActive && !co.restoringPiP
                     if !inPiP {
                         PlayerSubtitleOverlay(telemetry: co.telemetry, landscape: landscape, bottom: (landscape ? 70 : 200) + ins.bottom)
@@ -444,7 +451,7 @@ struct PlayerScreen: View {
                         Button(dev.name) {
                             if let url = co.castURL {
                                 let sub = url.absoluteString.contains("master.m3u8")
-                                    ? URL(string: url.absoluteString.replacingOccurrences(of: "master.m3u8", with: "sub.vtt")) : nil
+                                    ? URL(string: url.absoluteString.replacingOccurrences(of: "master.m3u8", with: "sub.srt?n=0")) : nil
                                 Task { await dlna.cast(to: dev, url: url, title: series.title, startAt: co.time, subtitleURL: sub); await dlna.seek(seconds: co.time); co.setPaused(true) }
                             }
                             showDLNA = false
@@ -1612,6 +1619,16 @@ struct PlayerScreen: View {
                     }
                 }
                 .tint(.white)
+                .overlay {
+                    GeometryReader { geo in
+                        Color.clear.contentShape(Rectangle())
+                            .gesture(DragGesture(minimumDistance: 0).onEnded { v in
+                                let f = min(1, max(0, v.location.x / max(geo.size.width, 1)))
+                                castHaptic()
+                                Task { await dlna.seek(seconds: f * dur) }
+                            })
+                    }
+                }
             }
         }
         .task {

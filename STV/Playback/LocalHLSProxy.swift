@@ -955,7 +955,7 @@ final class LocalHLSProxy: @unchecked Sendable {
         if segs.count == 2, segs[1] == "master.m3u8" {
             return await serveSyntheticMaster(c, token: segs[0], query: query, head: isHead)
         }
-        if segs.count == 2, segs[1] == "sub.m3u8" || segs[1] == "sub.vtt" {
+        if segs.count == 2, segs[1] == "sub.m3u8" || segs[1] == "sub.vtt" || segs[1] == "sub.srt" {
             return await serveSyntheticSubtitle(c, token: segs[0], kind: segs[1], query: query, head: isHead)
         }
         if segs.count == 2, segs[1] == "p.m3u8", let inlineID = Self.queryValue("d", in: query) {
@@ -2449,6 +2449,7 @@ final class LocalHLSProxy: @unchecked Sendable {
             return reply(c, 200, "application/vnd.apple.mpegurl", Data(playlist.utf8), head: head)
         }
         if let cached = rt.pipSubtitleData[n] {
+            if kind == "sub.srt" { return reply(c, 200, "text/srt", Self.vttToSRT(cached), head: head) }
             return reply(c, 200, "text/vtt", cached, head: head)
         }
         let sub: HGSubtitle = rt.pipSubtitles[n]
@@ -2469,10 +2470,29 @@ final class LocalHLSProxy: @unchecked Sendable {
             lock.lock()
             routes[token]?.pipSubtitleData[n] = vtt
             lock.unlock()
+            if kind == "sub.srt" { return reply(c, 200, "text/srt", Self.vttToSRT(vtt), head: head) }
             return reply(c, 200, "text/vtt", vtt, head: head)
         } catch {
             return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: head)
         }
+    }
+
+    static func vttToSRT(_ vtt: Data) -> Data {
+        var text = String(decoding: vtt, as: UTF8.self)
+        text = text.replacingOccurrences(of: "WEBVTT", with: "")
+        var out: [String] = []
+        var idx = 0
+        for block in text.components(separatedBy: "\n\n") {
+            let lines = block.split(separator: "\n").map(String.init)
+                .filter { !$0.hasPrefix("X-TIMESTAMP") && !$0.isEmpty }
+            guard let ti = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
+            idx += 1
+            out.append("\(idx)")
+            out.append(lines[ti].replacingOccurrences(of: ".", with: ","))
+            out.append(contentsOf: lines[(ti + 1)...])
+            out.append("")
+        }
+        return Data(out.joined(separator: "\n").utf8)
     }
 
     /// External subtitle file → HLS-ready WebVTT. VTT passes through

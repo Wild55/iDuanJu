@@ -267,17 +267,7 @@ struct PluginsView: View {
             }
         }
         .sheet(item: $batch) { b in
-            VStack(spacing: 0) {
-                Button("继续添加（换文件夹再选）") {
-                    let acc = b
-                    batch = nil
-                    Task {
-                        try? await Task.sleep(nanoseconds: 400_000_000)
-                        await pickPluginFile(accumulating: acc)
-                    }
-                }
-                .padding(.top, 14)
-                PluginBatchConsentSheet(batch: b) { ok in
+            PluginBatchConsentSheet(batch: b) { ok in
                 batch = nil
                 guard ok else { return }
                 var installed = 0
@@ -287,7 +277,6 @@ struct PluginsView: View {
                     catch { failures.append("\(p.manifest.name)：\(error.localizedDescription)") }
                 }
                 message = "已安装 \(installed) 个插件" + (failures.isEmpty ? "" : "；跳过 \(failures.count) 个：\(failures.joined(separator: "；"))")
-                }
             }
         }
         .dsDialog("插件或订阅网址", isPresented: $showURL, message: "支持 .idjplugin、manifest.json、订阅链接与 M3U 频道列表") {

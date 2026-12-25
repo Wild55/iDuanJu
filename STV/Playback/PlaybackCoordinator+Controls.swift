@@ -634,6 +634,7 @@ extension PlaybackCoordinator {
         heldFrame = nil
         recoveringIndex = nil
         seekPictureTarget = target
+        loadSeekPreview(at: target)
         (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
         clock.update { $0.time = target }
         seekHold = (target, now + 3.0, now + 10.0)
@@ -654,6 +655,26 @@ extension PlaybackCoordinator {
         // waiting for the engine seek to make the player ask the proxy for it.
         updatePrefetch(at: target, force: true)
         enqueueSeek(to: target)
+    }
+
+    /// Landing-frame preview (1.0.78): grab the target frame so the
+    /// picture jumps with the seek before the segment decodes.
+    func loadSeekPreview(at target: Double) {
+        guard let url = castURL else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 960, height: 960)
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+            guard let cg = try? gen.copyCGImage(at: CMTime(seconds: target, preferredTimescale: 600), actualTime: nil)
+            else { return }
+            let img = UIImage(cgImage: cg)
+            await MainActor.run {
+                guard let self, self.seekPictureTarget == target else { return }
+                self.seekPreviewFrame = img
+            }
+        }
     }
 
     /// Latest seek wins immediately (1.0.43): a new target cancels the in-flight
@@ -976,6 +997,7 @@ extension PlaybackCoordinator {
             let stallPaused = wantsPlayback && !interrupted && engine.isPaused && seekHold == nil
                 && readyIndex == current && (duration <= 0 || t < duration - 0.5)
                 && (recoveringIndex != nil || waitingForMedia || buffered <= t + 0.3)
+            if seekPictureTarget == nil { seekPreviewFrame = nil }
             if let target = seekPictureTarget, !waiting, engine.hasRenderedFrame,
                abs(t - target) < 2.5 {
                 seekPictureTarget = nil

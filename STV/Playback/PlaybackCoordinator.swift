@@ -586,6 +586,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var queuedNextSource: Source?
     var queuedNextContainer: MediaContainer = .unknown
     @Published var heldFrame: (image: UIImage, index: Int)?
+    @Published var seekPreviewFrame: UIImage?
     /// Last known-good decoded frame of the opened episode (1.0.52b),
     /// refreshed while playing and NEVER cleared by a seek: capture after
     /// a seek/stall is often empty (engine cache cleared on seek, async

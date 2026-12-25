@@ -21,6 +21,10 @@ final class DLNACaster: ObservableObject {
     @Published var volume: Int?
     private var seen = Set<String>()
     private var basePosition: Double = 0
+    private var castOffset: Double = 0
+    private var lastURL: URL?
+    private var lastTitle = ""
+    private var lastSubtitle: URL?
     private var startedAt: Date?
     var position: Double {
         guard let startedAt, !isPaused else { return basePosition }
@@ -171,9 +175,11 @@ final class DLNACaster: ObservableObject {
     func cast(to dev: Device, url: URL, title: String, startAt: Double = 0, subtitleURL: URL? = nil) async {
         casting = dev
         isPaused = false
+        castOffset = startAt
         basePosition = startAt
-        startedAt = Date()
-        let meta = "&lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot; xmlns:upnp=&quot;urn:schemas-upnp-org:metadata-1-0/upnp/&quot;&gt;&lt;item id=&quot;0&quot; parentID=&quot;-1&quot; restricted=&quot;1&quot;&gt;&lt;dc:title&gt;\(title)&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.videoItem&lt;/upnp:class&gt;&lt;res protocolInfo=&quot;http-get:*:application/vnd.apple.mpegurl:*&quot;&gt;\(url.absoluteString)&lt;/res&gt;\(subtitleURL.map { "&lt;res protocolInfo=&quot;http-get:*:text/vtt:*&quot;&gt;\($0.absoluteString)&lt;/res&gt;" } ?? "")&lt;/item&gt;&lt;/DIDL-Lite&gt;"
+        startedAt = nil
+        lastURL = url; lastTitle = title; lastSubtitle = subtitleURL
+        let meta = "&lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot; xmlns:upnp=&quot;urn:schemas-upnp-org:metadata-1-0/upnp/&quot;&gt;&lt;item id=&quot;0&quot; parentID=&quot;-1&quot; restricted=&quot;1&quot;&gt;&lt;dc:title&gt;\(title)&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.videoItem&lt;/upnp:class&gt;&lt;res protocolInfo=&quot;http-get:*:application/vnd.apple.mpegurl:*&quot;&gt;\(url.absoluteString)&lt;/res&gt;\(subtitleURL.map { "&lt;res protocolInfo=&quot;http-get:*:text/srt:*&quot;&gt;\($0.absoluteString)&lt;/res&gt;" } ?? "")&lt;/item&gt;&lt;/DIDL-Lite&gt;"
         await soap(dev, action: "SetAVTransportURI", body: "<InstanceID>0</InstanceID><CurrentURI>\(url.absoluteString)</CurrentURI><CurrentURIMetaData>\(meta)</CurrentURIMetaData>")
         await soap(dev, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
     }
@@ -194,9 +200,16 @@ final class DLNACaster: ObservableObject {
     }
     func seek(seconds: Double) async {
         guard let d = casting else { return }
-        basePosition = max(0, seconds)
+        let target = max(0, seconds)
+        if target < castOffset - 1, let url = lastURL {
+            await cast(to: d, url: url, title: lastTitle, startAt: target, subtitleURL: lastSubtitle)
+            if target > 0 { await seek(seconds: target) }
+            return
+        }
+        basePosition = target
         if !isPaused { startedAt = Date() }
-        let t = String(format: "%02d:%02d:%02d", Int(basePosition)/3600, (Int(basePosition)%3600)/60, Int(basePosition)%60)
+        let rel = max(0, target - castOffset)
+        let t = String(format: "%02d:%02d:%02d", Int(rel)/3600, (Int(rel)%3600)/60, Int(rel)%60)
         await soap(d, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(t)</Target>")
     }
     func seekBy(_ delta: Double) async { await seek(seconds: position + delta) }
@@ -211,8 +224,13 @@ final class DLNACaster: ObservableObject {
         else { return }
         let parts = rel.split(separator: ":").compactMap { Double($0) }
         guard parts.count == 3 else { return }
-        basePosition = parts[0] * 3600 + parts[1] * 60 + parts[2]
-        if !isPaused { startedAt = Date() }
+        let relSec = parts[0] * 3600 + parts[1] * 60 + parts[2]
+        let state = await soapValue(d.controlURL, service: "AVTransport:1",
+                                    action: "GetTransportInfo",
+                                    body: "<InstanceID>0</InstanceID>", tag: "CurrentTransportState")
+        basePosition = castOffset + relSec
+        if state == "PLAYING", !isPaused { startedAt = Date() }
+        else if state != "PLAYING" { startedAt = nil }
     }
     func volume(by delta: Int) async {
         guard let d = casting else { return }
