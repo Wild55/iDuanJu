@@ -456,7 +456,6 @@ struct PlayerScreen: View {
                 }
                 .navigationTitle("选择投屏设备")
                 .presentationDetents([.medium, .large])
-                .presentationBackground(Color.black)
                 .toolbar {
                     ToolbarItem(placement: .navigationBarTrailing) {
                         Button { dlna.search() } label: {
