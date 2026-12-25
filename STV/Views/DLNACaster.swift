@@ -12,6 +12,7 @@ final class DLNACaster: ObservableObject {
         let name: String
         let controlURL: URL
         var renderingURL: URL?
+        var renderingVersion: Int = 1
     }
     @Published var devices: [Device] = []
     @Published var searching = false
@@ -146,13 +147,20 @@ final class DLNACaster: ObservableObject {
         let base = Self.tag(xml, "URLBase").flatMap { URL(string: $0) } ?? url
         guard let control = URL(string: ctrl, relativeTo: base)?.absoluteURL else { return }
         var rendering: URL?
+        var renderingVersion = 1
         if let rRange = xml.range(of: "RenderingControl") {
             let rTail = String(xml[rRange.lowerBound...])
             if let rCtrl = Self.tag(rTail, "controlURL") {
                 rendering = URL(string: rCtrl, relativeTo: base)?.absoluteURL
             }
+            // serviceType is urn:...:RenderingControl:N — some TVs reject
+            // the :1 namespace when they advertise :2.
+            let head = String(rTail.prefix(40))
+            if let colon = head.lastIndex(of: ":"), let v = Int(head[head.index(after: colon)...].prefix(1)) {
+                renderingVersion = v
+            }
         }
-        let dev = Device(id: url.absoluteString, name: name, controlURL: control, renderingURL: rendering)
+        let dev = Device(id: url.absoluteString, name: name, controlURL: control, renderingURL: rendering, renderingVersion: renderingVersion)
         if !devices.contains(dev) { devices.append(dev) }
     }
 
@@ -198,21 +206,30 @@ final class DLNACaster: ObservableObject {
         // Some renderers expose RenderingControl on the AVTransport
         // control URL or omit it from the description; fall back to it.
         let rURL = d.renderingURL ?? d.controlURL
-        let cur = await soapValue(rURL, service: "RenderingControl", action: "GetVolume",
+        let svc = "RenderingControl:\(d.renderingVersion)"
+        let cur = await soapValue(rURL, service: svc, action: "GetVolume",
                                   body: "<InstanceID>0</InstanceID><Channel>Master</Channel>", tag: "CurrentVolume")
         let now = Int(cur ?? "") ?? volume ?? 20
         let next = min(100, max(0, now + delta))
         volume = next
-        _ = await soapValue(rURL, service: "RenderingControl", action: "SetVolume",
-                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(next)</DesiredVolume>", tag: "DesiredVolume")
+        // Step one unit at a time: a single jump often changes the level
+        // silently, while stepped SetVolume makes the TV show its volume
+        // OSD (user 2026-12-25: 电视显示音量值).
+        let step = delta > 0 ? 1 : -1
+        var v = now
+        while v != next {
+            v += step
+            _ = await soapValue(rURL, service: svc, action: "SetVolume",
+                                body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(v)</DesiredVolume>", tag: "DesiredVolume")
+        }
     }
 
     private func soapValue(_ url: URL, service: String, action: String, body: String, tag: String) async -> String? {
-        let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:\(action) xmlns:u=\"urn:schemas-upnp-org:service:\(service):1\">\(body)</u:\(action)></s:Body></s:Envelope>"
+        let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:\(action) xmlns:u=\"urn:schemas-upnp-org:service:\(service.contains(":") ? service : service + ":1")\">\(body)</u:\(action)></s:Body></s:Envelope>"
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
-        req.setValue("\"urn:schemas-upnp-org:service:\(service):1#\(action)\"", forHTTPHeaderField: "SOAPACTION")
+        req.setValue("\"urn:schemas-upnp-org:service:\(service.contains(":") ? service : service + ":1")#\(action)\"", forHTTPHeaderField: "SOAPACTION")
         req.httpBody = Data(xml.utf8)
         req.timeoutInterval = 4
         guard let (data, _) = try? await URLSession.shared.data(for: req),
