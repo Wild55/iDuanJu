@@ -568,17 +568,21 @@ import UIKit
 
     func seek(to seconds: Double) async {
         guard let item = player.currentItem, item.status != .failed else { return }
-        _ = captureFrozenFrameNow()
+        // 1.0.75: no synchronous frozen-frame capture on seek — the live
+        // surface shows the landing frame directly (user chose exact
+        // landing without the frozen layer / cancel-redownload path).
         let gen = generation
         seekSerial += 1
         let serial = seekSerial
         outstandingSeeks.insert(serial)
         transport.suppress(for: 0.4)
         player.volume = 1.0
-        // Lower the forward-buffer bar until the seek target renders, then restore
-        // 6 s (1.0.52b); awaitingFirstPlay makes the coordinator's next play() use
+        // 1.0.75: keep the 6 s cushion during seek instead of raising the
+        // forward-buffer bar to 12 s — raising it made the player wait to
+        // accumulate more before rendering the landing frame.
+        // awaitingFirstPlay makes the coordinator's next play() use
         // playImmediately instead of the stall-minimising wait.
-        if !prefersLowLatency, !autonomous { item.preferredForwardBufferDuration = 12 }
+        if !prefersLowLatency, !autonomous { item.preferredForwardBufferDuration = 6 }
         awaitingFirstPlay = true
         loadedStart = max(0, seconds)
         let wasPlaying = player.timeControlStatus != .paused

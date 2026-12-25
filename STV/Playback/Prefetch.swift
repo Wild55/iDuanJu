@@ -849,10 +849,12 @@ final class Prefetcher: @unchecked Sendable {
         if changed { // seek: drop downloads outside the new playhead window (both backward and forward jumps)
             let jump = s < old || s > old + 1
             if jump {
-                // Seek target is absolute priority (1.0.42): cancel *all* bulk, including
-                // the s+1 download inside the old window — it competed with the target
-                // for the same CDN while the player waited on its first byte.
-                cancelBulkLocked(exceptKey: units.indices.contains(s) ? units[s].key : nil)
+                // 1.0.75: do not cancel in-flight downloads on a seek jump.
+                // Cancelling bulk + stale relays on every +10 made continuous
+                // fast-forward restart downloads repeatedly; PiP system seek
+                // cancels nothing and the picture follows. Existing downloads
+                // finish into cache; the urgent gate still suppresses new
+                // bulk pump work while the target is in flight.
             } else {
                 // Window widened past the pump concurrency (1.0.52b): the
                 // playhead advancing one segment used to cancel the s+2
@@ -871,15 +873,12 @@ final class Prefetcher: @unchecked Sendable {
                 // Name the target unit: a stale relay ending must not release this seek's
                 // exclusivity, only the target segment completing (or a newer request) may.
                 beginUrgentLocked(key: units.indices.contains(s) ? units[s].key : nil)
-                cancelStaleRelaysLocked(around: s)
                 stvDiag("seek pos=\(Int(seconds))s unit \(old)->\(s) exclusive pumpInFlight=\(inFlight.count)")
             }
         } else if seek, let targetUnit, urgentKey != targetUnit.key {
             // Same/next-segment seek: no jump, but the player is about to wait on
             // this segment — same absolute priority as a jump target.
-            cancelBulkLocked(exceptKey: targetUnit.key)
             beginUrgentLocked(key: targetUnit.key)
-            cancelStaleRelaysLocked(around: s)
         }
         if seek { cancelSpeculationLocked(except: targetUnit?.key) }
         // Playhead moved past the urgent segment: it is buffered and playing, release.
