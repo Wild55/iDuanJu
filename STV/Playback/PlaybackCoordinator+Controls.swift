@@ -634,6 +634,7 @@ extension PlaybackCoordinator {
         heldFrame = nil
         recoveringIndex = nil
         seekPictureTarget = target
+        diagText = "seek to=\(Int(target)) clock=\(Int(engine.currentTime)) waiting=\(waitingForMedia)"
         loadSeekPreview(at: target)
         (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
         clock.update { $0.time = target }

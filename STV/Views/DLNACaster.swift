@@ -16,6 +16,7 @@ final class DLNACaster: ObservableObject {
     }
     @Published var devices: [Device] = []
     @Published var diagLog: [String] = []
+    func diag(_ s: String) { diagLog.append(s); if diagLog.count > 40 { diagLog.removeFirst(diagLog.count - 40) } }
     @Published var searching = false
     @Published var casting: Device?
     @Published var isPaused = false
@@ -47,7 +48,7 @@ final class DLNACaster: ObservableObject {
             _ = Self.discoverLocations { loc in
                 Task { @MainActor in
                     guard let self, !self.seen.contains(loc) else { return }
-                    self.seen.insert(loc)
+                    self.seen.insert(loc); self.diag("ssdp \(loc)")
                     if let url = URL(string: loc) { await self.loadDevice(url) }
                 }
             }
@@ -146,12 +147,12 @@ final class DLNACaster: ObservableObject {
 
     private func loadDevice(_ url: URL) async {
         guard let (data, _) = try? await URLSession.shared.data(from: url),
-              let xml = String(data: data, encoding: .utf8) else { return }
+              let xml = String(data: data, encoding: .utf8) else { diag("desc fail \(url.absoluteString)"); return }
         let name = Self.tag(xml, "friendlyName") ?? url.host ?? "电视"
         // find AVTransport service block
-        guard let svcRange = xml.range(of: "AVTransport") else { return }
+        guard let svcRange = xml.range(of: "AVTransport") else { diag("no AVTransport \(name)"); return }
         let tail = String(xml[svcRange.lowerBound...])
-        guard let ctrl = Self.tag(tail, "controlURL") else { return }
+        guard let ctrl = Self.tag(tail, "controlURL") else { diag("no controlURL \(name)"); return }
         let base = Self.tag(xml, "URLBase").flatMap { URL(string: $0) } ?? url
         guard let control = URL(string: ctrl, relativeTo: base)?.absoluteURL else { return }
         var rendering: URL?
@@ -169,6 +170,7 @@ final class DLNACaster: ObservableObject {
             }
         }
         let dev = Device(id: url.absoluteString, name: name, controlURL: control, renderingURL: rendering, renderingVersion: renderingVersion)
+        diag("device \(name) ctrl=\(control.absoluteString)")
         if !devices.contains(dev) { devices.append(dev) }
     }
 
@@ -190,6 +192,7 @@ final class DLNACaster: ObservableObject {
         lastURL = url; lastTitle = title; lastSubtitle = subtitleURL
         let castURL = startAt > 1 ? (URL(string: url.absoluteString + (url.absoluteString.contains("?") ? "&" : "?") + "start=\(Int(startAt))") ?? url) : url
         let meta = "&lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot; xmlns:upnp=&quot;urn:schemas-upnp-org:metadata-1-0/upnp/&quot;&gt;&lt;item id=&quot;0&quot; parentID=&quot;-1&quot; restricted=&quot;1&quot;&gt;&lt;dc:title&gt;\(title)&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.videoItem&lt;/upnp:class&gt;&lt;res protocolInfo=&quot;http-get:*:application/vnd.apple.mpegurl:*&quot;&gt;\(url.absoluteString)&lt;/res&gt;\(subtitleURL.map { "&lt;res protocolInfo=&quot;http-get:*:text/srt:*&quot;&gt;\($0.absoluteString)&lt;/res&gt;" } ?? "")&lt;/item&gt;&lt;/DIDL-Lite&gt;"
+        diag("cast \(dev.name) start=\(Int(startAt)) url=\(castURL.absoluteString)")
         await soap(dev, action: "SetAVTransportURI", body: "<InstanceID>0</InstanceID><CurrentURI>\(castURL.absoluteString)</CurrentURI><CurrentURIMetaData>\(meta)</CurrentURIMetaData>")
         await soap(dev, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
     }
@@ -273,6 +276,9 @@ final class DLNACaster: ObservableObject {
         req.setValue("\"urn:schemas-upnp-org:service:AVTransport:1#\(action)\"", forHTTPHeaderField: "SOAPACTION")
         req.httpBody = Data(xml.utf8)
         req.timeoutInterval = 4
-        _ = try? await URLSession.shared.data(for: req)
+        if let (data, resp) = try? await URLSession.shared.data(for: req) {
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            diag("soap \(action) http=\(code) \(String(data: data, encoding: .utf8)?.prefix(120) ?? "")")
+        } else { diag("soap \(action) fail") }
     }
 }

@@ -224,6 +224,11 @@ struct PlayerScreen: View {
                         .offset(x: area.minX, y: area.minY)
                         .allowsHitTesting(false).accessibilityHidden(true)
                     }
+                    if !co.diagText.isEmpty {
+                        Text(co.diagText).font(.caption2).foregroundColor(.yellow)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .padding(.top, 60).padding(.leading, 12).allowsHitTesting(false)
+                    }
                     let inPiP = co.pipActive && !co.restoringPiP
                     if !inPiP {
                         PlayerSubtitleOverlay(telemetry: co.telemetry, landscape: landscape, bottom: (landscape ? 70 : 200) + ins.bottom)

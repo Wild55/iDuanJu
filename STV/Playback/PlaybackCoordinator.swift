@@ -379,6 +379,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// overlay, followed the seek fine). Cleared once the clock is at
     /// the target and not waiting.
     var seekPictureTarget: Double?
+    @Published var diagText: String = ""
     /// Seek loop: a newer seek supersedes (cancels) the in-flight one so the
     /// latest target is issued immediately, not after the old seek completes.
     var seekTask: Task<Void, Never>?
