@@ -505,7 +505,7 @@ extension PlaybackCoordinator {
         // not disturb audio/position. MPV restores vid in its own
         // foreground handler; its dead-VO case is caught by the
         // frame-progress watchdog in tick().
-        if !pipActive, !restoringPiP, readyIndex != nil, engine.kind == .avplayer {
+        if !pipActive, readyIndex != nil, engine.kind == .avplayer {
             engine.recoverVideoSurface()
         }
         // Background return (1.0.46, widened 1.0.49): the loopback

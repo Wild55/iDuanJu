@@ -90,11 +90,10 @@ struct STVApp: App {
                 // player with the retained coordinator; close tap stays
                 // a close (handled in didStop teardown).
                 .onReceive(NotificationCenter.default.publisher(for: Notification.Name("stv.pipRestoreRequested"))) { _ in
-                    guard let co = PlaybackCoordinator.retainedForPiP else { return }
-                    co.pip?.stopPictureInPicture()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                        if PlaybackCoordinator.retainedForPiP != nil { pipRestorePresented = true }
-                    }
+                    guard PlaybackCoordinator.retainedForPiP != nil else { return }
+                    // 1.0.83: present immediately; manual stop + 1s
+                    // delay left a black screen (豆包 review + log).
+                    pipRestorePresented = true
                 }
                 .fullScreenCover(isPresented: $pipRestorePresented) {
                     if let co = PlaybackCoordinator.retainedForPiP {
