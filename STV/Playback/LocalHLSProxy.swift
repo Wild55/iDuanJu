@@ -972,7 +972,8 @@ final class LocalHLSProxy: @unchecked Sendable {
                     pf.setUnits(units)
                 }
                 let text = try rewriteAndStore(original, base: entry.base, token: segs[0], activePort: activePort, route: rt, isSubtitlePlaylist: entry.isSubtitle, isRenditionPlaylist: entry.isRendition || entry.isSubtitle)
-                return reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8), head: isHead)
+                let start = Self.queryValue("start", in: query).flatMap { Double($0) } ?? 0
+                return reply(c, 200, "application/vnd.apple.mpegurl", Data(Self.trimPlaylist(text, start: start).utf8), head: isHead)
             } catch {
                 return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
             }
@@ -1005,7 +1006,8 @@ final class LocalHLSProxy: @unchecked Sendable {
                     pf.setUnits(units)
                 }
                 let text = try rewriteAndStore(original, base: url, token: segs[0], activePort: activePort, route: rt)
-                return reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8), head: isHead)
+                let start = Self.queryValue("start", in: query).flatMap { Double($0) } ?? 0
+                return reply(c, 200, "application/vnd.apple.mpegurl", Data(Self.trimPlaylist(text, start: start).utf8), head: isHead)
             } catch {
                 return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
             }
@@ -1217,7 +1219,8 @@ final class LocalHLSProxy: @unchecked Sendable {
                 let original = rt.guardedNet != nil ? rawPlaylist : HLSAdFilter.apply(rawPlaylist, base: final)
                 let text = try rewriteAndStore(original, base: final, token: segs[0], activePort: activePort, route: rt,
                                                isRenditionPlaylist: Self.queryValue("rend", in: query) == "1")
-                reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8), head: isHead)
+                let start = Self.queryValue("start", in: query).flatMap { Double($0) } ?? 0
+                reply(c, 200, "application/vnd.apple.mpegurl", Data(Self.trimPlaylist(text, start: start).utf8), head: isHead)
                 let keyURL = (rt.guardedNet == nil && rt.hlsKey == nil) ? Self.firstKeyURL(in: original, base: final) : nil
                 // Subtitle/audio rendition playlists must not replace the video
                 // prefetch units (urgent segment requests would miss the index
@@ -2283,14 +2286,14 @@ final class LocalHLSProxy: @unchecked Sendable {
             }
             text = entry.isSubtitle ? entry.text : HLSAdFilter.apply(entry.text, base: entry.base)
             base = entry.base
-            variantURI = "http://\(Self.lanHost()):\(activePort)/\(token)/p.m3u8?d=\(inlineID)"
+            variantURI = "http://\(Self.lanHost()):\(activePort)/\(token)/p.m3u8?d=\(inlineID)" + (Self.queryValue("start", in: query).map { "&start=\($0)" } ?? "")
         } else if let encoded = Self.queryValue("u", in: query),
                   let upstream = Self.unb64(encoded),
                   let url = URL(string: upstream),
                   url.scheme == "https" || url.scheme == "http" {
             do { try await LanPolicy.check(upstream, lan: rt.lan) }
             catch { return reply(c, 403, "text/plain", Data(error.localizedDescription.utf8), head: head) }
-            variantURI = "http://\(Self.lanHost()):\(activePort)/\(token)/p.m3u8?u=\(encoded)"
+            variantURI = "http://\(Self.lanHost()):\(activePort)/\(token)/p.m3u8?u=\(encoded)" + (Self.queryValue("start", in: query).map { "&start=\($0)" } ?? "")
             if let inline = rt.inlineManifest, rt.rootUpstream == upstream {
                 guard Self.isValidPlaylist(inline) else {
                     return reply(c, 502, "text/plain", Data("upstream did not return a valid HLS playlist".utf8), head: head)
@@ -2617,6 +2620,29 @@ final class LocalHLSProxy: @unchecked Sendable {
             routes[token] = cur
         }
         lock.unlock()
+    }
+
+    static func trimPlaylist(_ text: String, start: Double) -> String {
+        guard start > 0 else { return text }
+        var out: [String] = []
+        var acc = 0.0
+        var pending: [String] = []
+        var pendingDur: Double?
+        for line in text.split(separator: "\n").map(String.init) {
+            if line.hasPrefix("#EXTINF:") {
+                pending = [line]
+                pendingDur = Double(line.dropFirst(8).split(separator: ",").first ?? "")
+            } else if pendingDur != nil, !line.hasPrefix("#") {
+                if acc + (pendingDur ?? 0) > start { out.append(contentsOf: pending); out.append(line) }
+                acc += pendingDur ?? 0
+                pending = []; pendingDur = nil
+            } else if pendingDur != nil {
+                pending.append(line)
+            } else {
+                out.append(line)
+            }
+        }
+        return out.joined(separator: "\n")
     }
 
     private func rewriteAndStore(

@@ -1610,25 +1610,28 @@ struct PlayerScreen: View {
                     Text(Self.castTime(dur)).font(.footnote.monospacedDigit())
                 }
                 .foregroundStyle(.white.opacity(0.8))
-                Slider(value: Binding(get: { pos }, set: { castScrub = $0 }),
-                       in: 0...dur) { editing in
-                    if !editing, let target = castScrub {
-                        castHaptic()
-                        Task { await dlna.seek(seconds: target) }
-                        castScrub = nil
+                GeometryReader { geo in
+                    let f = min(1, max(0, pos / dur))
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(0.3)).frame(height: 4)
+                        Capsule().fill(.white).frame(width: geo.size.width * f, height: 4)
+                        Circle().fill(.white).frame(width: 16, height: 16)
+                            .offset(x: geo.size.width * f - 8)
                     }
+                    .frame(height: 28)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            castScrub = min(1, max(0, v.location.x / max(geo.size.width, 1))) * dur
+                        }
+                        .onEnded { v in
+                            let target = min(1, max(0, v.location.x / max(geo.size.width, 1))) * dur
+                            castHaptic()
+                            castScrub = nil
+                            Task { await dlna.seek(seconds: target) }
+                        })
                 }
-                .tint(.white)
-                .overlay {
-                    GeometryReader { geo in
-                        Color.clear.contentShape(Rectangle())
-                            .gesture(DragGesture(minimumDistance: 0).onEnded { v in
-                                let f = min(1, max(0, v.location.x / max(geo.size.width, 1)))
-                                castHaptic()
-                                Task { await dlna.seek(seconds: f * dur) }
-                            })
-                    }
-                }
+                .frame(height: 28)
             }
         }
         .task {

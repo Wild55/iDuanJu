@@ -103,9 +103,9 @@ struct STVApp: App {
                         // fighting over one video layer -> black freeze.
                         // Position resumes from the saved progress.
                         NavigationStack {
-                            VerticalPlayerView(series: co.series, startIndex: co.current ?? 0)
+                            VerticalPlayerView(series: co.series, startIndex: co.current ?? 0, existingCoordinator: co)
                         }
-                        .onAppear { co.teardown(force: true) }
+                        .background(Color.black)
                     }
                 }
             }

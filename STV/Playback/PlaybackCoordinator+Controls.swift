@@ -660,7 +660,8 @@ extension PlaybackCoordinator {
     /// Landing-frame preview (1.0.78): grab the target frame so the
     /// picture jumps with the seek before the segment decodes.
     func loadSeekPreview(at target: Double) {
-        guard let url = castURL else { return }
+        guard let raw = castURL else { return }
+        let url = URL(string: raw.absoluteString.replacingOccurrences(of: "master.m3u8", with: "p.m3u8")) ?? raw
         Task.detached(priority: .userInitiated) { [weak self] in
             let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
             gen.appliesPreferredTrackTransform = true

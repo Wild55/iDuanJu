@@ -60,6 +60,7 @@ final class DLNACaster: ObservableObject {
         defer { close(fd) }
         var on: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = 0
@@ -85,7 +86,7 @@ final class DLNACaster: ObservableObject {
                    "ssdp:all"]
         var found: [String] = []
         var foundSet = Set<String>()
-        let deadline = Date().addingTimeInterval(8)
+        let deadline = Date().addingTimeInterval(12)
         var round = 0
         while Date() < deadline {
             if round < 5 {
@@ -186,8 +187,9 @@ final class DLNACaster: ObservableObject {
         basePosition = startAt
         startedAt = nil
         lastURL = url; lastTitle = title; lastSubtitle = subtitleURL
+        let castURL = startAt > 1 ? (URL(string: url.absoluteString + (url.absoluteString.contains("?") ? "&" : "?") + "start=\(Int(startAt))") ?? url) : url
         let meta = "&lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot; xmlns:upnp=&quot;urn:schemas-upnp-org:metadata-1-0/upnp/&quot;&gt;&lt;item id=&quot;0&quot; parentID=&quot;-1&quot; restricted=&quot;1&quot;&gt;&lt;dc:title&gt;\(title)&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.videoItem&lt;/upnp:class&gt;&lt;res protocolInfo=&quot;http-get:*:application/vnd.apple.mpegurl:*&quot;&gt;\(url.absoluteString)&lt;/res&gt;\(subtitleURL.map { "&lt;res protocolInfo=&quot;http-get:*:text/srt:*&quot;&gt;\($0.absoluteString)&lt;/res&gt;" } ?? "")&lt;/item&gt;&lt;/DIDL-Lite&gt;"
-        await soap(dev, action: "SetAVTransportURI", body: "<InstanceID>0</InstanceID><CurrentURI>\(url.absoluteString)</CurrentURI><CurrentURIMetaData>\(meta)</CurrentURIMetaData>")
+        await soap(dev, action: "SetAVTransportURI", body: "<InstanceID>0</InstanceID><CurrentURI>\(castURL.absoluteString)</CurrentURI><CurrentURIMetaData>\(meta)</CurrentURIMetaData>")
         await soap(dev, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
     }
     func pause() async {
@@ -208,16 +210,10 @@ final class DLNACaster: ObservableObject {
     func seek(seconds: Double) async {
         guard let d = casting else { return }
         let target = max(0, seconds)
-        if target < castOffset - 1, let url = lastURL {
+        // TVs ignore/mis-handle Seek (1.0.79): re-send trimmed from target.
+        if let url = lastURL {
             await cast(to: d, url: url, title: lastTitle, startAt: target, subtitleURL: lastSubtitle)
-            if target > 0 { await seek(seconds: target) }
-            return
         }
-        basePosition = target
-        if !isPaused { startedAt = Date() }
-        let rel = max(0, target - castOffset)
-        let t = String(format: "%02d:%02d:%02d", Int(rel)/3600, (Int(rel)%3600)/60, Int(rel)%60)
-        await soap(d, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(t)</Target>")
     }
     func seekBy(_ delta: Double) async { await seek(seconds: position + delta) }
 
