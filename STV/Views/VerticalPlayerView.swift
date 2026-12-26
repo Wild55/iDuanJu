@@ -224,13 +224,6 @@ struct PlayerScreen: View {
                         .offset(x: area.minX, y: area.minY)
                         .allowsHitTesting(false).accessibilityHidden(true)
                     }
-                    if let preview = co.seekPreviewFrame, co.seekPictureTarget != nil {
-                        Image(uiImage: preview).resizable()
-                            .aspectRatio(contentMode: fillScreen ? .fill : .fit)
-                            .frame(width: area.width, height: area.height)
-                            .clipped().offset(x: area.minX, y: area.minY)
-                            .allowsHitTesting(false).accessibilityHidden(true)
-                    }
                     let inPiP = co.pipActive && !co.restoringPiP
                     if !inPiP {
                         PlayerSubtitleOverlay(telemetry: co.telemetry, landscape: landscape, bottom: (landscape ? 70 : 200) + ins.bottom)
@@ -452,13 +445,17 @@ struct PlayerScreen: View {
                             if let url = co.castURL {
                                 let sub = url.absoluteString.contains("master.m3u8")
                                     ? URL(string: url.absoluteString.replacingOccurrences(of: "master.m3u8", with: "sub.srt?n=0")) : nil
-                                Task { await dlna.cast(to: dev, url: url, title: series.title, startAt: co.time, subtitleURL: sub, duration: co.duration); co.setPaused(true) }
+                                let plain = URL(string: url.absoluteString.replacingOccurrences(of: "master.m3u8", with: "p.m3u8")) ?? url
+                                Task { await dlna.cast(to: dev, url: plain, title: series.title, startAt: co.time, subtitleURL: sub, duration: co.duration); co.setPaused(true) }
                             }
                             showDLNA = false
                         }
                     }
                     if dlna.casting != nil {
                         Button("停止投屏", role: .destructive) { Task { await dlna.stop() }; showDLNA = false }
+                    }
+                    ForEach(Array(dlna.diagLog.suffix(12).enumerated()), id: \.offset) { _, line in
+                        Text(line).font(.caption2).foregroundColor(.secondary)
                     }
                 }
                 .navigationTitle("选择投屏设备")
@@ -1658,7 +1655,7 @@ struct PlayerScreen: View {
             for _ in 0..<60 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 if co.readyIndex == idx, let url = co.castURL {
-                    await dlna.cast(to: dev, url: url, title: series.title, startAt: 0)
+                    await dlna.cast(to: dev, url: URL(string: url.absoluteString.replacingOccurrences(of: "master.m3u8", with: "p.m3u8")) ?? url, title: series.title, startAt: 0)
                     co.setPaused(true)
                     return
                 }

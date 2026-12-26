@@ -15,7 +15,7 @@ final class DLNACaster: ObservableObject {
         var renderingVersion: Int = 1
     }
     @Published var devices: [Device] = []
-    var diagLog: [String] = []
+    @Published var diagLog: [String] = []
     @Published var searching = false
     @Published var casting: Device?
     @Published var isPaused = false
