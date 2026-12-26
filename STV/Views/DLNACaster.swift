@@ -15,6 +15,7 @@ final class DLNACaster: ObservableObject {
         var renderingVersion: Int = 1
     }
     @Published var devices: [Device] = []
+    var diagLog: [String] = []
     @Published var searching = false
     @Published var casting: Device?
     @Published var isPaused = false
@@ -180,7 +181,7 @@ final class DLNACaster: ObservableObject {
         return String(xml[r]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func cast(to dev: Device, url: URL, title: String, startAt: Double = 0, subtitleURL: URL? = nil) async {
+    func cast(to dev: Device, url: URL, title: String, startAt: Double = 0, subtitleURL: URL? = nil, duration: Double = 0) async {
         casting = dev
         isPaused = false
         castOffset = startAt

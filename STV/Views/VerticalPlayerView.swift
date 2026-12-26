@@ -452,7 +452,7 @@ struct PlayerScreen: View {
                             if let url = co.castURL {
                                 let sub = url.absoluteString.contains("master.m3u8")
                                     ? URL(string: url.absoluteString.replacingOccurrences(of: "master.m3u8", with: "sub.srt?n=0")) : nil
-                                Task { await dlna.cast(to: dev, url: url, title: series.title, startAt: co.time, subtitleURL: sub); await dlna.seek(seconds: co.time); co.setPaused(true) }
+                                Task { await dlna.cast(to: dev, url: url, title: series.title, startAt: co.time, subtitleURL: sub, duration: co.duration); co.setPaused(true) }
                             }
                             showDLNA = false
                         }

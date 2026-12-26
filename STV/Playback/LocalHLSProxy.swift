@@ -2638,10 +2638,14 @@ final class LocalHLSProxy: @unchecked Sendable {
                 pending = []; pendingDur = nil
             } else if pendingDur != nil {
                 pending.append(line)
+            } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE") {
+                out.append("#EXT-X-MEDIA-SEQUENCE:0")
+                out.append("#EXT-X-DISCONTINUITY")
             } else {
                 out.append(line)
             }
         }
+        if !out.contains("#EXT-X-ENDLIST") { out.append("#EXT-X-ENDLIST") }
         return out.joined(separator: "\n")
     }
 
