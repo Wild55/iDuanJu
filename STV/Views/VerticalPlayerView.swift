@@ -468,9 +468,6 @@ struct PlayerScreen: View {
                     if dlna.casting != nil {
                         Button("停止投屏", role: .destructive) { Task { await dlna.stop() }; showDLNA = false }
                     }
-                    ForEach(Array(dlna.diagLog.suffix(12).enumerated()), id: \.offset) { _, line in
-                        Text(line).font(.caption2).foregroundColor(.secondary)
-                    }
                 }
                 .navigationTitle("选择投屏设备")
                 .presentationDetents([.medium, .large])
