@@ -972,8 +972,8 @@ final class LocalHLSProxy: @unchecked Sendable {
                     pf.setUnits(units)
                 }
                 let text = try rewriteAndStore(original, base: entry.base, token: segs[0], activePort: activePort, route: rt, isSubtitlePlaylist: entry.isSubtitle, isRenditionPlaylist: entry.isRendition || entry.isSubtitle)
-                let start = Self.queryValue("start", in: query).flatMap { Double($0) } ?? 0
-                return reply(c, 200, "application/vnd.apple.mpegurl", Data(Self.trimPlaylist(text, start: start).utf8), head: isHead)
+                let start = Self.queryValue("xstart", in: query).flatMap { Double($0) } ?? 0
+                return reply(c, 200, "application/vnd.apple.mpegurl", Data(Self.playlistWithStart(text, start: start).utf8), head: isHead)
             } catch {
                 return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
             }
@@ -1006,8 +1006,8 @@ final class LocalHLSProxy: @unchecked Sendable {
                     pf.setUnits(units)
                 }
                 let text = try rewriteAndStore(original, base: url, token: segs[0], activePort: activePort, route: rt)
-                let start = Self.queryValue("start", in: query).flatMap { Double($0) } ?? 0
-                return reply(c, 200, "application/vnd.apple.mpegurl", Data(Self.trimPlaylist(text, start: start).utf8), head: isHead)
+                let start = Self.queryValue("xstart", in: query).flatMap { Double($0) } ?? 0
+                return reply(c, 200, "application/vnd.apple.mpegurl", Data(Self.playlistWithStart(text, start: start).utf8), head: isHead)
             } catch {
                 return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
             }
@@ -1219,8 +1219,8 @@ final class LocalHLSProxy: @unchecked Sendable {
                 let original = rt.guardedNet != nil ? rawPlaylist : HLSAdFilter.apply(rawPlaylist, base: final)
                 let text = try rewriteAndStore(original, base: final, token: segs[0], activePort: activePort, route: rt,
                                                isRenditionPlaylist: Self.queryValue("rend", in: query) == "1")
-                let start = Self.queryValue("start", in: query).flatMap { Double($0) } ?? 0
-                reply(c, 200, "application/vnd.apple.mpegurl", Data(Self.trimPlaylist(text, start: start).utf8), head: isHead)
+                let start = Self.queryValue("xstart", in: query).flatMap { Double($0) } ?? 0
+                reply(c, 200, "application/vnd.apple.mpegurl", Data(Self.playlistWithStart(text, start: start).utf8), head: isHead)
                 let keyURL = (rt.guardedNet == nil && rt.hlsKey == nil) ? Self.firstKeyURL(in: original, base: final) : nil
                 // Subtitle/audio rendition playlists must not replace the video
                 // prefetch units (urgent segment requests would miss the index
@@ -2620,6 +2620,20 @@ final class LocalHLSProxy: @unchecked Sendable {
             routes[token] = cur
         }
         lock.unlock()
+    }
+
+    // 1.0.84: cast start position via EXT-X-START instead of trimming
+    // (trim reset TV timeline to 0; full playlist made TV download
+    // from the beginning too, slowing cast). Timeline stays intact.
+    static func playlistWithStart(_ text: String, start: Double) -> String {
+        guard start > 1, text.contains("#EXTINF") else { return text }
+        var lines = text.split(separator: "\n").map(String.init)
+        if let i = lines.firstIndex(where: { $0.hasPrefix("#EXT-X-TARGETDURATION") || $0.hasPrefix("#EXT-X-MEDIA-SEQUENCE") }) {
+            lines.insert("#EXT-X-START:TIME-OFFSET=\(Int(start)),PRECISE=YES", at: i + 1)
+        } else if lines.first?.hasPrefix("#EXTM3U") == true {
+            lines.insert("#EXT-X-START:TIME-OFFSET=\(Int(start)),PRECISE=YES", at: 1)
+        }
+        return lines.joined(separator: "\n")
     }
 
     static func trimPlaylist(_ text: String, start: Double) -> String {

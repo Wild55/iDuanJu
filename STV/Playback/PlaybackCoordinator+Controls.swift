@@ -250,6 +250,7 @@ extension PlaybackCoordinator {
         heldFrame = nil
         recoveringIndex = nil
         seekPictureTarget = clamped
+        seekPreviewUntil = CACurrentMediaTime() + 2.0
         (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
         seekHold = (clamped, now + 3.0, now + 10.0)
         clockAnchor = (clamped, now, engine.currentTime)
@@ -634,6 +635,7 @@ extension PlaybackCoordinator {
         heldFrame = nil
         recoveringIndex = nil
         seekPictureTarget = target
+        seekPreviewUntil = CACurrentMediaTime() + 2.0
         diagText = "seek to=\(Int(target)) clock=\(Int(engine.currentTime)) waiting=\(waitingForMedia)"
         loadSeekPreview(at: target)
         (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
@@ -999,6 +1001,9 @@ extension PlaybackCoordinator {
             let stallPaused = wantsPlayback && !interrupted && engine.isPaused && seekHold == nil
                 && readyIndex == current && (duration <= 0 || t < duration - 0.5)
                 && (recoveringIndex != nil || waitingForMedia || buffered <= t + 0.3)
+            if seekPictureTarget != nil, CACurrentMediaTime() > seekPreviewUntil {
+                seekPictureTarget = nil; seekPreviewFrame = nil
+            }
             if seekPictureTarget == nil { seekPreviewFrame = nil }
             if let target = seekPictureTarget, !waiting, engine.hasRenderedFrame,
                abs(t - target) < 2.5 {

@@ -189,7 +189,18 @@ extension PlaybackCoordinator {
 
     func pictureInPictureController(_ controller: AVPictureInPictureController,
                                     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completion: @escaping (Bool) -> Void) {
-        completion(handlePiPRestoreUI(matchesController: controller === pip))
+        let ok = handlePiPRestoreUI(matchesController: controller === pip)
+        guard ok else { completion(false); return }
+        // 1.0.84: completing before the player page renders left a
+        // white screen (user 2026-12-27). Wait for a rendered frame,
+        // 1s cap, never skip the completion.
+        Task { @MainActor in
+            let deadline = Date().addingTimeInterval(1.0)
+            while Date() < deadline, !engine.hasRenderedFrame {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            completion(true)
+        }
     }
 
     @discardableResult

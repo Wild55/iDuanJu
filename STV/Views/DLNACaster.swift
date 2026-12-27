@@ -184,13 +184,13 @@ final class DLNACaster: ObservableObject {
         let tail = String(xml[svcRange.lowerBound...])
         guard let ctrl = Self.tag(tail, "controlURL") else { diag("no controlURL \(name)"); return }
         let base = Self.tag(xml, "URLBase").flatMap { URL(string: $0) } ?? url
-        guard let control = URL(string: ctrl, relativeTo: base)?.absoluteURL else { diag("bad controlURL \(name) \(ctrl)"); return }
+        guard let control = Self.joinURL(base: base, path: ctrl) else { diag("bad controlURL \(name) \(ctrl)"); return }
         var rendering: URL?
         var renderingVersion = 1
         if let rRange = xml.range(of: "RenderingControl") {
             let rTail = String(xml[rRange.lowerBound...])
             if let rCtrl = Self.tag(rTail, "controlURL") {
-                rendering = URL(string: rCtrl, relativeTo: base)?.absoluteURL
+                rendering = Self.joinURL(base: base, path: rCtrl)
             }
             // serviceType is urn:...:RenderingControl:N — some TVs reject
             // the :1 namespace when they advertise :2.
@@ -200,7 +200,9 @@ final class DLNACaster: ObservableObject {
             }
         }
         var avVersion = 1
-        if let colon = tail.prefix(40).lastIndex(of: ":"), let v = Int(tail[tail.index(after: colon)...].prefix(1)) { avVersion = v }
+        if let m = xml.range(of: #"urn:schemas-upnp-org:service:AVTransport:(\d)"#, options: .regularExpression) {
+            avVersion = Int(xml[m].suffix(1)) ?? 1
+        }
         let dev = Device(id: url.absoluteString, name: name, controlURL: control, renderingURL: rendering, renderingVersion: renderingVersion, avVersion: avVersion)
         diag("device \(name) ctrl=\(control.absoluteString)")
         if !devices.contains(dev) { devices.append(dev) }
@@ -215,6 +217,17 @@ final class DLNACaster: ObservableObject {
         return String(xml[r]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    static func joinURL(base: URL, path: String) -> URL? {
+        if let u = URL(string: path), u.scheme != nil, u.host != nil { return u }
+        // 1.0.84: 极光快投 controlURL is a colon-bearing relative path
+        // (_urn:schemas-upnp-org:service:AVTransport_control) that
+        // URL(string:relativeTo:) rejects; join manually.
+        guard let scheme = base.scheme, let host = base.host else { return nil }
+        let port = base.port.map { ":\($0)" } ?? ""
+        let p = path.hasPrefix("/") ? path : "/" + path
+        return URL(string: "\(scheme)://\(host)\(port)\(p)")
+    }
+
     func cast(to dev: Device, url: URL, title: String, startAt: Double = 0, subtitleURL: URL? = nil, duration: Double = 0) async {
         casting = dev
         isPaused = false
@@ -225,16 +238,43 @@ final class DLNACaster: ObservableObject {
         // 1.0.83: full playlist (no trim — trimmed timeline made TV
         // progress sit at 0); position via Seek after Play. Escape
         // & in URLs/title: raw & made strict TVs (小柚) reply 500.
-        let dur = duration > 0 ? " duration=&quot;\(Self.hms(duration))&quot;" : ""
-        let meta = "&lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot; xmlns:upnp=&quot;urn:schemas-upnp-org:metadata-1-0/upnp/&quot;&gt;&lt;item id=&quot;0&quot; parentID=&quot;-1&quot; restricted=&quot;1&quot;&gt;&lt;dc:title&gt;\(Self.esc(title))&lt;/dc:title&gt;&lt;upnp:class&gt;object.item.videoItem&lt;/upnp:class&gt;&lt;res protocolInfo=&quot;http-get:*:application/vnd.apple.mpegurl:*&quot;\(dur)&gt;\(Self.esc(url.absoluteString))&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;"
-        diag("cast \(dev.name) start=\(Int(startAt)) url=\(url.absoluteString)")
-        await soap(dev, action: "SetAVTransportURI", body: "<InstanceID>0</InstanceID><CurrentURI>\(Self.esc(url.absoluteString))</CurrentURI><CurrentURIMetaData>\(meta)</CurrentURIMetaData>")
+        let dur = duration > 0 ? " duration=\"\(Self.hms(duration))\"" : ""
+        let didl = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>\(Self.esc(title))</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo=\"http-get:*:*:*\"\(dur)>\(Self.esc(castURL.absoluteString))</res></item></DIDL-Lite>"
+        var castURL = url
+        if startAt > 1, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comps.queryItems = (comps.queryItems ?? []) + [URLQueryItem(name: "xstart", value: String(Int(startAt)))]
+            castURL = comps.url ?? url
+        }
+        diag("cast \(dev.name) start=\(Int(startAt)) url=\(castURL.absoluteString)")
+        // 1.0.84: DIDL escaped as a whole (double layer) — single-layer
+        // left raw & in res after envelope parsing, strict TVs 500.
+        let setOK = await soap(dev, action: "SetAVTransportURI", body: "<InstanceID>0</InstanceID><CurrentURI>\(Self.esc(castURL.absoluteString))</CurrentURI><CurrentURIMetaData>\(Self.esc(didl))</CurrentURIMetaData>")
+        guard setOK else { diag("cast rejected by \(dev.name)"); casting = nil; return }
         await soap(dev, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
+        // 1.0.84: Seek during TRANSITIONING is rejected (701) — first
+        // cast started from 0, second worked. Wait for PLAYING first.
+        _ = await waitTransport(dev, "PLAYING", timeout: 4)
         startedAt = Date()
         if startAt > 1 {
-            let ok = await soapOK(dev, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(startAt))</Target>")
-            if ok { castOffset = 0 }
+            var ok = await soapOK(dev, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(startAt))</Target>")
+            if !ok {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                ok = await soapOK(dev, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(startAt))</Target>")
+            }
+            if ok { castOffset = 0; basePosition = startAt; startedAt = Date() }
+            else { diag("seek unsupported at cast, starts from 0"); basePosition = 0; startedAt = Date() }
         }
+    }
+    private func waitTransport(_ dev: Device, _ want: String, timeout: Double) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let st = await soapValue(dev.controlURL, service: "AVTransport:\(dev.avVersion)",
+                                        action: "GetTransportInfo",
+                                        body: "<InstanceID>0</InstanceID>", tag: "CurrentTransportState"),
+               st == want { return true }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        return false
     }
     func pause() async {
         basePosition = position; startedAt = nil; isPaused = true
@@ -261,7 +301,11 @@ final class DLNACaster: ObservableObject {
         guard let d = casting else { return }
         let target = max(0, seconds)
         // 1.0.83: real DLNA Seek; recasting reset TV timeline to 0.
-        let ok = await soapOK(d, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(target))</Target>")
+        var ok = await soapOK(d, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(target))</Target>")
+        if !ok {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            ok = await soapOK(d, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(target))</Target>")
+        }
         if ok { basePosition = target; castOffset = 0; startedAt = isPaused ? nil : Date() }
         else if let url = lastURL {
             await cast(to: d, url: url, title: lastTitle, startAt: target, subtitleURL: lastSubtitle)
@@ -283,9 +327,13 @@ final class DLNACaster: ObservableObject {
         let state = await soapValue(d.controlURL, service: "AVTransport:\(d.avVersion)",
                                     action: "GetTransportInfo",
                                     body: "<InstanceID>0</InstanceID>", tag: "CurrentTransportState")
-        basePosition = relSec
+        // 1.0.84: some TVs report RelTime 0:00:00 forever; trusting it
+        // froze the control-page bar. Only calibrate on sane values,
+        // otherwise keep local ticking.
+        if relSec > 0 || position < 2 { basePosition = relSec }
         if state == "PLAYING", !isPaused { startedAt = Date() }
-        else if state != "PLAYING" { startedAt = nil }
+        else if state != "PLAYING", state != nil { startedAt = nil }
+        else if !isPaused, startedAt == nil { startedAt = Date() }
     }
     func volume(by delta: Int) async {
         guard let d = casting else { return }
