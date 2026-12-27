@@ -2,6 +2,7 @@ import Foundation
 import Network
 import Combine
 import AVFoundation
+import UIKit
 
 /// DLNA casting (user 2026-12-24): SSDP discovery + AVTransport SOAP.
 /// Own device list (no system volume slider); stream URL is the LAN
@@ -17,7 +18,8 @@ final class DLNACaster: ObservableObject {
         var avVersion: Int = 1
     }
     @Published var devices: [Device] = []
-    func diag(_ s: String) {}
+    var diagLines: [String] = []
+    func diag(_ s: String) { diagLines.append(s); if diagLines.count > 60 { diagLines.removeFirst(diagLines.count - 60) }; UIPasteboard.general.string = diagLines.joined(separator: "\n") }
     @Published var searching = false
     @Published var casting: Device?
     @Published var isPaused = false
@@ -332,6 +334,7 @@ final class DLNACaster: ObservableObject {
             try? await Task.sleep(nanoseconds: 500_000_000)
             ok = await soapOK(d, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(target))</Target>")
         }
+        diag("castSeek target=\(Int(target)) ok=\(ok) dev=\(d.name)")
         if ok { basePosition = target; castOffset = 0; startedAt = isPaused ? nil : Date() }
         else if let url = lastURL {
             await cast(to: d, url: url, title: lastTitle, startAt: target, subtitleURL: lastSubtitle)
