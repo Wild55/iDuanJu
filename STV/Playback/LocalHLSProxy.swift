@@ -2636,33 +2636,6 @@ final class LocalHLSProxy: @unchecked Sendable {
         return lines.joined(separator: "\n")
     }
 
-    static func trimPlaylist(_ text: String, start: Double) -> String {
-        guard start > 0 else { return text }
-        var out: [String] = []
-        var acc = 0.0
-        var pending: [String] = []
-        var pendingDur: Double?
-        for line in text.split(separator: "\n").map(String.init) {
-            if line.hasPrefix("#EXTINF:") {
-                pending = [line]
-                pendingDur = Double(line.dropFirst(8).split(separator: ",").first ?? "")
-            } else if pendingDur != nil, !line.hasPrefix("#") {
-                if acc + (pendingDur ?? 0) > start { out.append(contentsOf: pending); out.append(line) }
-                acc += pendingDur ?? 0
-                pending = []; pendingDur = nil
-            } else if pendingDur != nil {
-                pending.append(line)
-            } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE") {
-                out.append("#EXT-X-MEDIA-SEQUENCE:0")
-                out.append("#EXT-X-DISCONTINUITY")
-            } else {
-                out.append(line)
-            }
-        }
-        if !out.contains("#EXT-X-ENDLIST") { out.append("#EXT-X-ENDLIST") }
-        return out.joined(separator: "\n")
-    }
-
     private func rewriteAndStore(
         _ original: String,
         base: URL,

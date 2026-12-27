@@ -17,8 +17,7 @@ final class DLNACaster: ObservableObject {
         var avVersion: Int = 1
     }
     @Published var devices: [Device] = []
-    @Published var diagLog: [String] = []
-    func diag(_ s: String) { diagLog.append(s); if diagLog.count > 40 { diagLog.removeFirst(diagLog.count - 40) } }
+    func diag(_ s: String) {}
     @Published var searching = false
     @Published var casting: Device?
     @Published var isPaused = false

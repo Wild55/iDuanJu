@@ -224,20 +224,6 @@ struct PlayerScreen: View {
                         .offset(x: area.minX, y: area.minY)
                         .allowsHitTesting(false).accessibilityHidden(true)
                     }
-                    // Landing-frame preview (1.0.83 reattached; it was
-                    // dead code after 1.0.81 removed the overlay):
-                    // picture jumps with the seek while segment loads.
-                    if let preview = co.seekPreviewFrame, co.seekPictureTarget != nil {
-                        ZStack {
-                            Color.black
-                            Image(uiImage: preview).resizable()
-                                .aspectRatio(contentMode: fillScreen ? .fill : .fit)
-                        }
-                        .frame(width: area.width, height: area.height)
-                        .clipped()
-                        .offset(x: area.minX, y: area.minY)
-                        .allowsHitTesting(false).accessibilityHidden(true)
-                    }
                     let inPiP = co.pipActive && !co.restoringPiP
                     if !inPiP {
                         PlayerSubtitleOverlay(telemetry: co.telemetry, landscape: landscape, bottom: (landscape ? 70 : 200) + ins.bottom)

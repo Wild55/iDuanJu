@@ -660,34 +660,6 @@ extension PlaybackCoordinator {
         enqueueSeek(to: target)
     }
 
-    /// Landing-frame preview (1.0.78): grab the target frame so the
-    /// picture jumps with the seek before the segment decodes.
-    func loadSeekPreview(at target: Double) {
-        guard let raw = castURL else { return }
-        let url = URL(string: raw.absoluteString.replacingOccurrences(of: "master.m3u8", with: "p.m3u8")) ?? raw
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-            gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 960, height: 960)
-            gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
-            gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
-            // 1.0.85 diagnostic: is the playlist live-clamped or does
-            // frame generation fail? Log duration + error, don't guess.
-            let diagDur = (try? await gen.asset.load(.duration))?.seconds ?? -1
-            do {
-                let cg = try gen.copyCGImage(at: CMTime(seconds: target, preferredTimescale: 600), actualTime: nil)
-                let img = UIImage(cgImage: cg)
-                await MainActor.run {
-                    guard let self, self.seekPictureTarget == target else { return }
-                    self.logPiPSeek("seekPreview ok dur=\(diagDur) target=\(target)")
-                    self.seekPreviewFrame = img
-                }
-            } catch {
-                await MainActor.run { self?.logPiPSeek("seekPreview fail dur=\(diagDur) target=\(target) err=\(error.localizedDescription)") }
-            }
-        }
-    }
-
     /// Latest seek wins immediately (1.0.43): a new target cancels the in-flight
     /// seek loop instead of queueing behind a seek that may wait tens of seconds
     /// for its segment; the engine cancels its pending seek and issues the new
@@ -1009,9 +981,8 @@ extension PlaybackCoordinator {
                 && readyIndex == current && (duration <= 0 || t < duration - 0.5)
                 && (recoveringIndex != nil || waitingForMedia || buffered <= t + 0.3)
             if seekPictureTarget != nil, CACurrentMediaTime() > seekPreviewUntil {
-                seekPictureTarget = nil; seekPreviewFrame = nil
+                seekPictureTarget = nil
             }
-            if seekPictureTarget == nil { seekPreviewFrame = nil }
             if let target = seekPictureTarget, !waiting, engine.hasRenderedFrame,
                abs(t - target) < 2.5 {
                 seekPictureTarget = nil
