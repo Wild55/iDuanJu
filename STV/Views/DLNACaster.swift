@@ -337,7 +337,7 @@ final class DLNACaster: ObservableObject {
         // 1.0.84: some TVs report RelTime 0:00:00 forever; trusting it
         // froze the control-page bar. Only calibrate on sane values,
         // otherwise keep local ticking.
-        if relSec > 0 { basePosition = relSec }
+        if relSec > 0, abs(relSec - position) > 3 { basePosition = relSec }
         if state == "PLAYING", !isPaused { startedAt = Date() }
         else if state != "PLAYING", state != nil { startedAt = nil }
         else if !isPaused, startedAt == nil { startedAt = Date() }
@@ -351,7 +351,8 @@ final class DLNACaster: ObservableObject {
         let cur = await soapValue(rURL, service: svc, action: "GetVolume",
                                   body: "<InstanceID>0</InstanceID><Channel>Master</Channel>", tag: "CurrentVolume")
         let now = Int(cur ?? "") ?? volume ?? 20
-        let next = min(100, max(0, now + delta))
+        let step = delta > 0 ? max(delta, 5) : min(delta, -5)
+        let next = min(100, max(0, now + step))
         volume = next
         diag("volume \(now)->\(next) url=\(rURL.absoluteString) svc=\(svc) cur=\(cur ?? "nil")")
         // Single jump (user 2026-12-25: 不要一格一格加).
@@ -367,8 +368,10 @@ final class DLNACaster: ObservableObject {
         req.setValue("\"urn:schemas-upnp-org:service:\(service.contains(":") ? service : service + ":1")#\(action)\"", forHTTPHeaderField: "SOAPACTION")
         req.httpBody = Data(xml.utf8)
         req.timeoutInterval = 4
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let text = String(data: data, encoding: .utf8) else { return nil }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req) else { diag("soapV \(action) fail"); return nil }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let text = String(data: data, encoding: .utf8) ?? ""
+        if code != 200 { diag("soapV \(action) http=\(code)") }
         return Self.tag(text, tag)
     }
 

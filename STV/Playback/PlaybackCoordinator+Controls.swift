@@ -637,7 +637,7 @@ extension PlaybackCoordinator {
         seekPictureTarget = target
         seekPreviewUntil = CACurrentMediaTime() + 2.0
         diagText = "seek to=\(Int(target)) clock=\(Int(engine.currentTime)) waiting=\(waitingForMedia)"
-        loadSeekPreview(at: target)
+        // 1.0.86: preview grab proven failing + steals bandwidth; removed.
         (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
         clock.update { $0.time = target }
         seekHold = (target, now + 3.0, now + 10.0)
