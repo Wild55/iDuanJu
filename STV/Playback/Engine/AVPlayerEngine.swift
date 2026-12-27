@@ -591,7 +591,7 @@ import UIKit
         // one immediately instead of queueing behind a seek still waiting for its
         // segment; do not await completion before playImmediately, or the player
         // sits paused until the whole seek lands.
-        item.cancelPendingSeeks()
+        if abs(seconds - player.currentTime().seconds) > 15 { item.cancelPendingSeeks() }
         // 0.75 s tolerance: frame-exact seeks force AVPlayer to fetch/decode from a precise
         // point on a slow CDN; landing within a GOP of the target starts far sooner.
         // Asymmetric tolerance (1.0.52): never land before the target —
@@ -717,6 +717,7 @@ import UIKit
     var isVideoSurfaceHealthy: Bool {
         guard expectsVideo, !isPiPActive, pipController?.isPictureInPictureActive != true else { return true }
         guard let item = player.currentItem, item.status == .readyToPlay, player.timeControlStatus == .playing else { return true }
+        if view.window == nil { return true } // not on screen yet (PiP restore): not black screen
         if view.playerLayer.player !== player { return false }
         if item.presentationSize.width <= 0 { return false }
         if view.window != nil && (view.isHidden || view.alpha < 0.01 || !view.playerLayer.isReadyForDisplay) { return false }

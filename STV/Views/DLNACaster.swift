@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Combine
+import AVFoundation
 
 /// DLNA casting (user 2026-12-24): SSDP discovery + AVTransport SOAP.
 /// Own device list (no system volume slider); stream URL is the LAN
@@ -22,6 +23,24 @@ final class DLNACaster: ObservableObject {
     @Published var casting: Device?
     @Published var isPaused = false
     @Published var volume: Int?
+    private var keepAlive: AVAudioPlayer?
+    func startKeepAlive() {
+        // Silent loop so iOS doesn't suspend us while casting (TV pulls via phone proxy).
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if keepAlive == nil {
+            let sr = 8000.0; let frames = Int(sr)
+            var data = Data()
+            func le32(_ v: UInt32) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 4)) }
+            func le16(_ v: UInt16) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 2)) }
+            data.append("RIFF".data(using: .ascii)!); le32(UInt32(36 + frames * 2)); data.append("WAVEfmt ".data(using: .ascii)!)
+            le32(16); le16(1); le16(1); le32(UInt32(sr)); le32(UInt32(sr) * 2); le16(2); le16(16)
+            data.append("data".data(using: .ascii)!); le32(UInt32(frames * 2)); data.append(Data(count: frames * 2))
+            keepAlive = try? AVAudioPlayer(data: data); keepAlive?.numberOfLoops = -1; keepAlive?.volume = 0
+        }
+        keepAlive?.play()
+    }
+    func stopKeepAlive() { keepAlive?.stop() }
     private var seen = Set<String>()
     private var basePosition: Double = 0
     private var castOffset: Double = 0
@@ -229,7 +248,7 @@ final class DLNACaster: ObservableObject {
 
     func cast(to dev: Device, url: URL, title: String, startAt: Double = 0, subtitleURL: URL? = nil, duration: Double = 0) async {
         casting = dev
-        Prefetcher.castingMode = true
+        Prefetcher.castingMode = true; startKeepAlive()
         isPaused = false
         castOffset = startAt
         basePosition = startAt
@@ -238,7 +257,7 @@ final class DLNACaster: ObservableObject {
         // 1.0.83: full playlist (no trim — trimmed timeline made TV
         // progress sit at 0); position via Seek after Play. Escape
         // & in URLs/title: raw & made strict TVs (小柚) reply 500.
-        let dur = "" // 1.0.86: omit duration, TV sums EXTINF
+        let dur = duration > 0 ? " duration=\"\(Self.hms(duration))\"" : ""
         var castURL = url
         if startAt > 1, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             comps.queryItems = (comps.queryItems ?? []) + [URLQueryItem(name: "xstart", value: String(Int(startAt)))]
@@ -296,7 +315,7 @@ final class DLNACaster: ObservableObject {
     func stop() async {
         // Optimistic (1.0.76): clear casting first so the control page
         // exits immediately; a slow TV must not hold the UI hostage.
-        let d = casting; casting = nil; Prefetcher.castingMode = false; isPaused = false; startedAt = nil
+        let d = casting; casting = nil; Prefetcher.castingMode = false; stopKeepAlive(); isPaused = false; startedAt = nil
         if let d { await soap(d, action: "Stop", body: "<InstanceID>0</InstanceID>") }
     }
     static func esc(_ s: String) -> String {
