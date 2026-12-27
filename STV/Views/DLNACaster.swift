@@ -229,6 +229,7 @@ final class DLNACaster: ObservableObject {
 
     func cast(to dev: Device, url: URL, title: String, startAt: Double = 0, subtitleURL: URL? = nil, duration: Double = 0) async {
         casting = dev
+        Prefetcher.castingMode = true
         isPaused = false
         castOffset = startAt
         basePosition = startAt
@@ -237,7 +238,7 @@ final class DLNACaster: ObservableObject {
         // 1.0.83: full playlist (no trim — trimmed timeline made TV
         // progress sit at 0); position via Seek after Play. Escape
         // & in URLs/title: raw & made strict TVs (小柚) reply 500.
-        let dur = duration > 0 ? " duration=\"\(Self.hms(duration))\"" : ""
+        let dur = "" // 1.0.86: omit duration, TV sums EXTINF
         var castURL = url
         if startAt > 1, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             comps.queryItems = (comps.queryItems ?? []) + [URLQueryItem(name: "xstart", value: String(Int(startAt)))]
@@ -295,7 +296,7 @@ final class DLNACaster: ObservableObject {
     func stop() async {
         // Optimistic (1.0.76): clear casting first so the control page
         // exits immediately; a slow TV must not hold the UI hostage.
-        let d = casting; casting = nil; isPaused = false; startedAt = nil
+        let d = casting; casting = nil; Prefetcher.castingMode = false; isPaused = false; startedAt = nil
         if let d { await soap(d, action: "Stop", body: "<InstanceID>0</InstanceID>") }
     }
     static func esc(_ s: String) -> String {

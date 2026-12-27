@@ -469,6 +469,8 @@ final class PrefetchStore: @unchecked Sendable {
 /// Per-stream prefetcher. Units are set when the proxy serves the media playlist (HLS) or learns the
 /// MP4 length; `position` follows the playhead (seek → restart from the new unit).
 final class Prefetcher: @unchecked Sendable {
+    // 1.0.86: while casting, never cancel in-flight segments (TV pulls same token).
+    static var castingMode = false
     let token: String
     let budget: Int
     private var headers: [String: String]
@@ -1185,6 +1187,7 @@ final class Prefetcher: @unchecked Sendable {
     /// resume is observed without chain downloads splitting the bandwidth;
     /// the chain re-arms only when the new attempt passes the old progress.
     func claimTrickleCancel(for key: String) -> Bool {
+        if Self.castingMode { return false }
         lock.lock(); defer { lock.unlock() }
         let used = urgentTrickleRetries[key] ?? 0
         guard TrickleCancelBudgetPolicy.canCancel(used: used) else { return false }
@@ -1214,8 +1217,10 @@ final class Prefetcher: @unchecked Sendable {
         // boundary): keep the ahead downloads building the lead instead of
         // cancelling them every segment (1.0.52b connection churn).
         let flowing = (feeds[key]?.progress.received ?? 0) > 0
-        if !flowing { cancelBulkLocked(exceptKey: key) }
-        cancelSpeculationLocked(except: key)
+        if !Self.castingMode {
+            if !flowing { cancelBulkLocked(exceptKey: key) }
+            cancelSpeculationLocked(except: key)
+        }
         lock.unlock()
         flushGateNotify()
         stvDiag("urgent player request key=\(key.prefix(8)) index=\(target.map(String.init) ?? "miss")")
