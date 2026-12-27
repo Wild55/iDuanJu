@@ -105,6 +105,7 @@ struct STVApp: App {
                             VerticalPlayerView(series: co.series, startIndex: co.current ?? 0, existingCoordinator: co)
                         }
                         .background(Color.black)
+                        .onAppear { co.logPiPSeek("restoreCover onAppear ready=\(co.engine.hasRenderedFrame)") }
                     }
                 }
             }

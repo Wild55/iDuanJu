@@ -671,12 +671,19 @@ extension PlaybackCoordinator {
             gen.maximumSize = CGSize(width: 960, height: 960)
             gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
             gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
-            guard let cg = try? gen.copyCGImage(at: CMTime(seconds: target, preferredTimescale: 600), actualTime: nil)
-            else { return }
-            let img = UIImage(cgImage: cg)
-            await MainActor.run {
-                guard let self, self.seekPictureTarget == target else { return }
-                self.seekPreviewFrame = img
+            // 1.0.85 diagnostic: is the playlist live-clamped or does
+            // frame generation fail? Log duration + error, don't guess.
+            let diagDur = (try? await gen.asset.load(.duration))?.seconds ?? -1
+            do {
+                let cg = try gen.copyCGImage(at: CMTime(seconds: target, preferredTimescale: 600), actualTime: nil)
+                let img = UIImage(cgImage: cg)
+                await MainActor.run {
+                    guard let self, self.seekPictureTarget == target else { return }
+                    self.logPiPSeek("seekPreview ok dur=\(diagDur) target=\(target)")
+                    self.seekPreviewFrame = img
+                }
+            } catch {
+                await MainActor.run { self?.logPiPSeek("seekPreview fail dur=\(diagDur) target=\(target) err=\(error.localizedDescription)") }
             }
         }
     }

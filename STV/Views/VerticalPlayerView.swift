@@ -1648,7 +1648,7 @@ struct PlayerScreen: View {
         .task {
             while dlna.casting != nil {
                 await dlna.refreshPosition()
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
     }

@@ -194,9 +194,8 @@ final class DLNACaster: ObservableObject {
             }
             // serviceType is urn:...:RenderingControl:N — some TVs reject
             // the :1 namespace when they advertise :2.
-            let head = String(rTail.prefix(40))
-            if let colon = head.lastIndex(of: ":"), let v = Int(head[head.index(after: colon)...].prefix(1)) {
-                renderingVersion = v
+            if let m = xml.range(of: #"urn:schemas-upnp-org:service:RenderingControl:(\d)"#, options: .regularExpression) {
+                renderingVersion = Int(xml[m].suffix(1)) ?? 1
             }
         }
         var avVersion = 1
@@ -204,7 +203,7 @@ final class DLNACaster: ObservableObject {
             avVersion = Int(xml[m].suffix(1)) ?? 1
         }
         let dev = Device(id: url.absoluteString, name: name, controlURL: control, renderingURL: rendering, renderingVersion: renderingVersion, avVersion: avVersion)
-        diag("device \(name) ctrl=\(control.absoluteString)")
+        diag("device \(name) ctrl=\(control.absoluteString) rend=\(rendering?.absoluteString ?? "nil") rv=\(renderingVersion) av=\(avVersion)")
         if !devices.contains(dev) { devices.append(dev) }
     }
 
@@ -250,6 +249,9 @@ final class DLNACaster: ObservableObject {
         // left raw & in res after envelope parsing, strict TVs 500.
         let setOK = await soap(dev, action: "SetAVTransportURI", body: "<InstanceID>0</InstanceID><CurrentURI>\(Self.esc(castURL.absoluteString))</CurrentURI><CurrentURIMetaData>\(Self.esc(didl))</CurrentURIMetaData>")
         guard setOK else { diag("cast rejected by \(dev.name)"); casting = nil; return }
+        // 1.0.85: Seek immediately (queueable TVs land on target without
+        // playing the beginning), again after PLAYING, then Pause-Seek-Play.
+        if startAt > 1 { _ = await soapOK(dev, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(startAt))</Target>") }
         await soap(dev, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
         // 1.0.84: Seek during TRANSITIONING is rejected (701) — first
         // cast started from 0, second worked. Wait for PLAYING first.
@@ -260,6 +262,11 @@ final class DLNACaster: ObservableObject {
             if !ok {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 ok = await soapOK(dev, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(startAt))</Target>")
+            }
+            if !ok {
+                _ = await soap(dev, action: "Pause", body: "<InstanceID>0</InstanceID>")
+                ok = await soapOK(dev, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(startAt))</Target>")
+                _ = await soap(dev, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
             }
             if ok { castOffset = 0; basePosition = startAt; startedAt = Date() }
             else { diag("seek unsupported at cast, starts from 0"); basePosition = 0; startedAt = Date() }
@@ -330,7 +337,7 @@ final class DLNACaster: ObservableObject {
         // 1.0.84: some TVs report RelTime 0:00:00 forever; trusting it
         // froze the control-page bar. Only calibrate on sane values,
         // otherwise keep local ticking.
-        if relSec > 0 || position < 2 { basePosition = relSec }
+        if relSec > 0 { basePosition = relSec }
         if state == "PLAYING", !isPaused { startedAt = Date() }
         else if state != "PLAYING", state != nil { startedAt = nil }
         else if !isPaused, startedAt == nil { startedAt = Date() }
@@ -346,6 +353,7 @@ final class DLNACaster: ObservableObject {
         let now = Int(cur ?? "") ?? volume ?? 20
         let next = min(100, max(0, now + delta))
         volume = next
+        diag("volume \(now)->\(next) url=\(rURL.absoluteString) svc=\(svc) cur=\(cur ?? "nil")")
         // Single jump (user 2026-12-25: 不要一格一格加).
         _ = await soapValue(rURL, service: svc, action: "SetVolume",
                             body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(next)</DesiredVolume>", tag: "DesiredVolume")
