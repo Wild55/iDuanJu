@@ -239,12 +239,12 @@ final class DLNACaster: ObservableObject {
         // progress sit at 0); position via Seek after Play. Escape
         // & in URLs/title: raw & made strict TVs (小柚) reply 500.
         let dur = duration > 0 ? " duration=\"\(Self.hms(duration))\"" : ""
-        let didl = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>\(Self.esc(title))</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo=\"http-get:*:*:*\"\(dur)>\(Self.esc(castURL.absoluteString))</res></item></DIDL-Lite>"
         var castURL = url
         if startAt > 1, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             comps.queryItems = (comps.queryItems ?? []) + [URLQueryItem(name: "xstart", value: String(Int(startAt)))]
             castURL = comps.url ?? url
         }
+        let didl = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>\(Self.esc(title))</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo=\"http-get:*:*:*\"\(dur)>\(Self.esc(castURL.absoluteString))</res></item></DIDL-Lite>"
         diag("cast \(dev.name) start=\(Int(startAt)) url=\(castURL.absoluteString)")
         // 1.0.84: DIDL escaped as a whole (double layer) — single-layer
         // left raw & in res after envelope parsing, strict TVs 500.
