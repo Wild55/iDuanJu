@@ -342,9 +342,7 @@ extension PlaybackCoordinator {
         engine.muted = on
     }
 
-    /// ±10 s buttons / double tap.
-    private var pendingSeekBy: Double = 0
-    private var pendingSeekTask: Task<Void, Never>?
+    /// ±10 s buttons / double tap (debounced; state lives in PlaybackCoordinator).
     func seek(by seconds: Double) {
         guard duration > 0, !isLive else { return }
         pendingSeekBy += seconds

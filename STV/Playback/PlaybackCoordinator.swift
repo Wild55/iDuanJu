@@ -389,6 +389,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// auto-resume debounce in tick()).
     var autoResumeStoppedSeconds = 0.0
     var pendingSeekTarget: Double?
+    /// Debounced ±10 s seek accumulation (1.0.89); stored here, not in the Controls extension.
+    var pendingSeekBy: Double = 0
+    var pendingSeekTask: Task<Void, Never>?
     /// Debounced scrub warm-up (1.0.43): drag target segment pre-download.
     var scrubWarmTask: Task<Void, Never>?
     var pipIdentity: ObjectIdentifier?
