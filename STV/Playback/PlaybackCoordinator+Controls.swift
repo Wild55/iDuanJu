@@ -343,11 +343,20 @@ extension PlaybackCoordinator {
     }
 
     /// ±10 s buttons / double tap.
+    private var pendingSeekBy: Double = 0
+    private var pendingSeekTask: Task<Void, Never>?
     func seek(by seconds: Double) {
         guard duration > 0, !isLive else { return }
-        let base = seekHold?.target ?? engine.currentTime
-        let t = max(0, min(duration - 0.5, base + seconds))
-        seek(fraction: t / duration)
+        pendingSeekBy += seconds
+        pendingSeekTask?.cancel()
+        pendingSeekTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self, !Task.isCancelled else { return }
+            let total = self.pendingSeekBy; self.pendingSeekBy = 0
+            let base = self.seekHold?.target ?? self.engine.currentTime
+            let t = max(0, min(self.duration - 0.5, base + total))
+            self.seek(fraction: t / self.duration)
+        }
     }
 
     func attachExternalSubtitles(for index: Int) {

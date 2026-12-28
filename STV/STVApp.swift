@@ -106,6 +106,8 @@ struct STVApp: App {
                         }
                         .background(Color.black)
                         .onAppear { co.logPiPSeek("restoreCover onAppear ready=\(co.engine.hasRenderedFrame)") }
+                    } else {
+                        Color.black.onAppear { pipRestorePresented = false }
                     }
                 }
             }

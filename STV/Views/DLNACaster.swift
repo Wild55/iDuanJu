@@ -290,7 +290,7 @@ final class DLNACaster: ObservableObject {
                 _ = await soap(dev, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
             }
             if ok { castOffset = 0; basePosition = startAt; startedAt = Date() }
-            else { diag("seek unsupported at cast, starts from 0"); basePosition = 0; startedAt = Date() }
+            else { diag("seek unsupported at cast, keep startAt"); basePosition = startAt; startedAt = Date() }
         }
     }
     private func waitTransport(_ dev: Device, _ want: String, timeout: Double) async -> Bool {
