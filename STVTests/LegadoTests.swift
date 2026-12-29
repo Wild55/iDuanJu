@@ -410,6 +410,62 @@ function hello() { return 'hi' }
                                                     let out = try a.string("@js:java.createAsymmetricCrypto('RSA').setPublicKey(java.base64DecodeToByteArray('\(pub)')).decryptStr(java.base64DecodeToByteArray('\(ct)'))")
                                                     XCTAssertEqual(out, String(repeating: "雾港的灯塔在岛的最北边，白色的墙皮已经剥落了大半。守塔人每天傍晚爬上一百二十级台阶去点灯。", count: 2))
                                                 }
+
+    func testDefaultTimeoutPerOperationAndPrefetchedTOCSkipsDuplicateFetch() async throws {
+        var source = htmlSource
+        source.ruleBookInfo = ["name": "tag.h1@text", "author": "id.info@tag.p.0@text"]
+        source.ruleToc = ["chapterList": "id.list@tag.li", "chapterName": "tag.a@text", "chapterUrl": "tag.a@href"]
+        let combinedHTML = """
+        <html><body><h1>雾港</h1><div id="info"><p>作者：测试</p></div>
+        <ul id="list"><li><a href="1.html">第一章 雨夜</a></li><li><a href="2.html">第二章 渡口</a></li></ul></body></html>
+        """
+        let lock = NSLock()
+        nonisolated(unsafe) var seenTimeouts: [TimeInterval] = []
+        nonisolated(unsafe) var fetchCount = 0
+        LegadoHTTP.transport = { req in
+            lock.lock()
+            seenTimeouts.append(req.timeoutInterval)
+            fetchCount += 1
+            lock.unlock()
+            return (Data(combinedHTML.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html"])!)
+        }
+
+        let (info, resp) = try await LegadoClient.run { try LegadoClient.infoWithResponse(source, bookURL: "https://book.test/book/1/") }
+        XCTAssertEqual(info.name, "雾港")
+        XCTAssertEqual(info.tocURL, "https://book.test/book/1/")
+        XCTAssertEqual(seenTimeouts.last, LegadoHTTP.defaultTimeout)
+        let toc = try await LegadoClient.run { try LegadoClient.toc(source, tocURL: info.tocURL, prefetched: resp) }
+        XCTAssertEqual(toc.map(\.title), ["第一章 雨夜", "第二章 渡口"])
+        XCTAssertEqual(fetchCount, 1)
+
+        _ = try await LegadoClient.run(defaultTimeout: 10) { try LegadoClient.info(source, bookURL: "https://book.test/book/1/") }
+        XCTAssertEqual(seenTimeouts.last, 10)
+        _ = try await LegadoClient.run(defaultTimeout: 10) { try LegadoClient.info(source, bookURL: #"https://book.test/book/1/,{"timeout":25000}"#) }
+        XCTAssertEqual(seenTimeouts.last, 25)
+    }
+
+    func testRunCancellationSignalsLegadoCancelToken() async throws {
+        let entered = DispatchSemaphore(value: 0)
+        let cancelled = DispatchSemaphore(value: 0)
+        let task = Task {
+            try await LegadoClient.run { () -> Int in
+                guard let token = LegadoCancelToken.current else { return 0 }
+                token.onCancel { cancelled.signal() }
+                entered.signal()
+                _ = cancelled.wait(timeout: .now() + 2)
+                if token.isCancelled { throw CancellationError() }
+                return 1
+            }
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("expected cancellation")
+        } catch is CancellationError {
+            // Expected
+        }
+    }
                                             }
 
 

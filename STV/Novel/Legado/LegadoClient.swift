@@ -13,7 +13,7 @@ struct LegadoSearchItem: Hashable, Identifiable, Codable {
     var id: String { sourceURL + "|" + bookURL }
 }
 
-struct LegadoBookInfo: Hashable {
+struct LegadoBookInfo: Hashable, Sendable {
     var name: String
     var author: String
     var intro: String
@@ -333,13 +333,18 @@ enum LegadoClient {
     }
 
     static func info(_ s: LegadoSource, bookURL: String) throws -> LegadoBookInfo {
-        if s.isRSS { return try LegadoRSS.info(s, url: bookURL) }
-        if s.isJsSource { return try LegadoJsSource.info(s, bookURL: bookURL) }
+        try infoWithResponse(s, bookURL: bookURL).info
+    }
+
+    static func infoWithResponse(_ s: LegadoSource, bookURL: String) throws -> (info: LegadoBookInfo, response: LegadoResponse?) {
+        if s.isRSS { return (try LegadoRSS.info(s, url: bookURL), nil) }
+        if s.isJsSource { return (try LegadoJsSource.info(s, bookURL: bookURL), nil) }
         let ctx = LegadoContext(source: s)
         ctx.book = ["bookUrl": bookURL, "origin": s.bookSourceUrl, "originName": s.bookSourceName]
         let r = try LegadoURL.request(bookURL, ctx: ctx, base: s.bookSourceUrl)
         let resp = try loginChecked(s, try r.fetch(source: s), ctx: ctx)
-        return try info(s, html: resp.text, url: resp.url.absoluteString, ctx: ctx, original: bookURL)
+        let parsed = try info(s, html: resp.text, url: resp.url.absoluteString, ctx: ctx, original: bookURL)
+        return (parsed, resp)
     }
 
     private static func info(_ s: LegadoSource, html: String, url: String, ctx: LegadoContext, original: String? = nil) throws -> LegadoBookInfo {
@@ -359,7 +364,7 @@ enum LegadoClient {
     }
 
     /// Chapter list, following `nextTocUrl` (up to 100 pages). Supports `preUpdateJs`, `formatJs`, `isVip`, `isPay`, `updateTime`.
-    static func toc(_ s: LegadoSource, tocURL: String, book: [String: Any] = [:]) throws -> [LegadoChapter] {
+    static func toc(_ s: LegadoSource, tocURL: String, book: [String: Any] = [:], prefetched: LegadoResponse? = nil) throws -> [LegadoChapter] {
         if s.isRSS { return [LegadoChapter(title: try LegadoRSS.info(s, url: tocURL).name, url: tocURL)] }
         if s.isJsSource { return try LegadoJsSource.toc(s, tocURL: tocURL, book: book) }
         let ctx = LegadoContext(source: s)
@@ -368,20 +373,33 @@ enum LegadoClient {
         b["tocUrl"] = tocURL; b["origin"] = s.bookSourceUrl; b["originName"] = s.bookSourceName
         ctx.book = b
         let rules = s.ruleToc ?? [:]
+        let hasPreUpdateJs: Bool
         if let pre = rules["preUpdateJs"]?.trimmingCharacters(in: .whitespacesAndNewlines), !pre.isEmpty {
+            hasPreUpdateJs = true
             let code = pre.hasPrefix("@js:") ? String(pre.dropFirst(4)) : pre.replacingOccurrences(of: "<js>", with: "").replacingOccurrences(of: "</js>", with: "")
             _ = try? ctx.evalJS(code, result: nil, baseURL: tocURL)
+        } else {
+            hasPreUpdateJs = false
         }
         let formatJs = rules["formatJs"]?.trimmingCharacters(in: .whitespacesAndNewlines).legadoNonBlank
         let bookName = b["name"] as? String ?? ""
         var out: [LegadoChapter] = []
         var next: [String] = [tocURL]
         var seen = Set<String>()
+        var unusedPrefetched = hasPreUpdateJs ? nil : prefetched
         while let u = next.first, seen.count < 100 {
+            if LegadoCancelToken.current?.isCancelled == true { throw CancellationError() }
             next.removeFirst()
             guard seen.insert(u).inserted else { continue }
-            let r = try LegadoURL.request(u, ctx: ctx, base: s.bookSourceUrl)
-            let resp = try loginChecked(s, try r.fetch(source: s), ctx: ctx)
+            let resp: LegadoResponse
+            if let cached = unusedPrefetched {
+                unusedPrefetched = nil
+                ctx.src = cached.text
+                resp = cached
+            } else {
+                let r = try LegadoURL.request(u, ctx: ctx, base: s.bookSourceUrl)
+                resp = try loginChecked(s, try r.fetch(source: s), ctx: ctx)
+            }
             let base = resp.url.absoluteString
             let page = LegadoAnalyzer(resp.text, baseURL: base, ctx: ctx)
             for el in try page.elements(rules["chapterList"] ?? "") {
@@ -431,6 +449,7 @@ enum LegadoClient {
         var url: String? = chapter.url
         var seen = Set<String>()
         while let u = url, seen.count < 30, seen.insert(u).inserted {
+            if LegadoCancelToken.current?.isCancelled == true { throw CancellationError() }
             let r = try LegadoURL.request(u, ctx: ctx, base: s.bookSourceUrl)
             let resp = try loginChecked(s, try r.fetch(source: s, contentWebJs: webJs, contentSourceRegex: sourceRegex), ctx: ctx)
             var base = resp.url.absoluteString
@@ -558,14 +577,26 @@ enum LegadoClient {
 
     /// Runs a book-source operation on its own thread with an 8 MB stack: GCD workers have 512 KB, less than the
     /// JS engine's own stack limit, so deep recursion in a big jsLib would overflow the real stack and crash.
-    static func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { cont in
-            let t = Thread {
-                do { cont.resume(returning: try work()) } catch { cont.resume(throwing: error) }
+    /// Bridges Swift Task cancellation to `LegadoCancelToken` so in-flight HTTP / WebView / retry work aborts promptly.
+    static func run<T: Sendable>(defaultTimeout: TimeInterval? = nil, _ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        let token = LegadoCancelToken(defaultTimeout: defaultTimeout)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let t = Thread {
+                    do {
+                        let result = try token.bind { try work() }
+                        cont.resume(returning: result)
+                    } catch {
+                        cont.resume(throwing: error)
+                    }
+                }
+                t.stackSize = 8 << 20
+                t.qualityOfService = .userInitiated
+                t.start()
             }
-            t.stackSize = 8 << 20
-            t.qualityOfService = .userInitiated
-            t.start()
+        } onCancel: {
+            token.cancel()
         }
     }
 }

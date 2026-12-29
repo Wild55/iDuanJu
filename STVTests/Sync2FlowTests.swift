@@ -50,6 +50,67 @@ final class Sync2FlowTests: XCTestCase {
         TGStore.shared.reloadFromDefaults()
     }
 
+    func testUninstalledPluginCleanupPropagatesAndRejectsStaleCopies() async throws {
+        let server = await startedServer()
+        let lib = LibraryStore.shared
+        lib.flush()
+        let keys = ["stv.progress", "stv.progressMeta", "stv.favorites", "stv.favoritesMeta"]
+        let saved = keys.map { UserDefaults.standard.data(forKey: $0) }
+        defer {
+            for (key, value) in zip(keys, saved) { UserDefaults.standard.set(value, forKey: key) }
+            lib.reloadFromDefaults()
+        }
+        for key in keys { UserDefaults.standard.removeObject(forKey: key) }
+        lib.reloadFromDefaults()
+        let pid = "com.example.uninstalled"
+        let gone = HGSeries(source: .plugin(pid), seriesId: "42", title: "旧源", cover: "")
+        let keep = HGSeries(source: .telegram, seriesId: "channel/2/42", title: "保留", cover: "")
+        let sid = LibraryStore.portableSid(for: gone)
+        for item in [gone, keep] {
+            lib.record(item, index: 0, ep: 1, seconds: 5, duration: 60)
+        }
+        _ = lib.mergeCloudFavorites([(gone, 1234), (keep, 1234)])
+        lib.flush()
+        XCTAssertTrue(lib.missingPluginRecords(installed: [pid], protected: []).isEmpty)
+        XCTAssertTrue(lib.missingPluginRecords(installed: [], protected: [pid]).isEmpty)
+        let first = try XCTUnwrap(lib.missingPluginRecords.first)
+        XCTAssertEqual(first.favorites, [gone.id])
+        XCTAssertEqual(first.history, [gone.id])
+        let stale = try await AppBackup.createBackupData()
+        _ = try await WebDAVSync.shared.pushOnly()
+        let summary = try await WebDAVSync.shared.pullOnly()
+        XCTAssertTrue(summary.contains("收藏 1 部") && summary.contains("历史 1 条"), summary)
+        XCTAssertTrue(lib.clearMissingPluginRecords(first))
+        XCTAssertFalse(lib.clearMissingPluginRecords(first))
+        lib.reloadFromDefaults()
+        XCTAssertEqual(lib.allFavorites.map(\.id), [keep.id])
+        XCTAssertEqual(Set(lib.progress.keys), [keep.id])
+        XCTAssertEqual(lib.progressMeta.clearedAt, 0)
+        XCTAssertEqual(lib.favoritesMeta.clearedAt, 0)
+
+        _ = try await WebDAVSync.shared.syncNow()
+        _ = try await AppBackup.restore(from: stale)
+        _ = try await WebDAVSync.shared.pushOnly()
+        let archive = try await server.archive()
+        XCTAssertNotNil(archive.portable?.progressMeta?.deleted[sid])
+        XCTAssertNotNil(archive.portable?.favoritesMeta?.deleted[sid])
+        XCTAssertFalse(archive.portable?.favorites?.contains { $0.sid == sid } ?? true)
+        XCTAssertFalse(archive.portable?.progress?.contains { $0.sid == sid } ?? true)
+        XCTAssertTrue(lib.missingPluginRecords.isEmpty)
+        lib.record(gone, index: 1, ep: 2, seconds: 30, duration: 60)
+        lib.flush()
+        _ = try await WebDAVSync.shared.syncNow()
+        XCTAssertEqual(lib.progress(for: gone)?.episodeNumber, 2)
+    }
+
+    func testLargeCleanupDoesNotDropPluginDeletions() {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let deleted = Dictionary(uniqueKeysWithValues: (0..<550).map { ("plugin:com.old:\($0)", now - Int64($0)) })
+        let (_, meta) = LibraryStore.mergeFavorites(localItems: [], localMeta: FavoritesMeta(deleted: deleted),
+                                                   incomingItems: [], incomingMeta: FavoritesMeta())
+        XCTAssertEqual(meta.deleted, deleted)
+    }
+
     // MARK: 增量上传
 
     func testFirstSyncUploadsSixBlobsThenManifest() async throws {

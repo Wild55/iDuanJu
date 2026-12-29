@@ -2,6 +2,7 @@ import XCTest
 import AVFoundation
 import AVKit
 import MediaPlayer
+import QuartzCore
 @testable import STV
 
 @MainActor final class PlayerTransportTests: XCTestCase {
@@ -167,6 +168,122 @@ import MediaPlayer
         co.handlePiPDidStop()
         XCTAssertTrue(co.paused, "closing PiP with X button must pause playback")
         XCTAssertTrue(e.isPaused)
+    }
+
+    func testBackgroundDeferralAllowsAutoPiPBeforePauseOrAudioOnlyDetach() async throws {
+        let key = "stv.player.backgroundPlay"
+        let prev = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let prev { UserDefaults.standard.set(prev, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+
+        // Case 1: backgroundPlay = true + pipPossible = true -> does NOT immediately detach playerLayer;
+        // auto-PiP starting within grace window cancels fallback cleanly.
+        UserDefaults.standard.set(true, forKey: key)
+        let e1 = TestPlayerEngine(); let co1 = coordinator(e1)
+        defer { co1.teardown() }
+        co1.backgroundPiPGraceDuration = .milliseconds(80)
+        co1.select(0); try await ready(co1, 0)
+        co1.pipPossible = true
+        co1.didEnterBackground()
+        XCTAssertFalse(e1.backgroundAudioOnly, "must not detach playerLayer before auto-PiP grace window expires")
+        XCTAssertFalse(e1.isPaused)
+        co1.handlePiPWillStart()
+        try await Task.sleep(for: .milliseconds(130))
+        XCTAssertFalse(e1.backgroundAudioOnly, "active PiP must keep playerLayer attached after grace window")
+        XCTAssertFalse(co1.paused)
+        XCTAssertFalse(e1.isPaused)
+
+        // Case 2: backgroundPlay = true + pipPossible = true, but PiP never starts (e.g. screen lock) ->
+        // enters background audio-only after grace window.
+        let e2 = TestPlayerEngine(); let co2 = coordinator(e2)
+        defer { co2.teardown() }
+        co2.backgroundPiPGraceDuration = .milliseconds(50)
+        co2.select(0); try await ready(co2, 0)
+        co2.pipPossible = true
+        co2.didEnterBackground()
+        XCTAssertFalse(e2.backgroundAudioOnly)
+        try await Task.sleep(for: .milliseconds(110))
+        XCTAssertTrue(e2.backgroundAudioOnly, "screen lock without PiP must fall back to background audio-only")
+        XCTAssertFalse(co2.paused)
+
+        // Case 3: backgroundPlay = false + pipPossible = true, PiP never starts ->
+        // defers pause during grace window, then pauses and resumes on foreground.
+        UserDefaults.standard.set(false, forKey: key)
+        let e3 = TestPlayerEngine(); let co3 = coordinator(e3)
+        defer { co3.teardown() }
+        co3.backgroundPiPGraceDuration = .milliseconds(50)
+        co3.select(0); try await ready(co3, 0)
+        co3.pipPossible = true
+        co3.didEnterBackground()
+        XCTAssertFalse(co3.paused, "must not immediately pause while auto-PiP may still start")
+        XCTAssertFalse(e3.isPaused)
+        try await Task.sleep(for: .milliseconds(110))
+        XCTAssertTrue(co3.paused, "must pause after grace window if PiP did not start")
+        XCTAssertTrue(e3.isPaused)
+        co3.didBecomeActive()
+        XCTAssertFalse(co3.paused, "foregrounding after deferred background pause must resume")
+        XCTAssertFalse(e3.isPaused)
+
+        // Case 4: iOS auto-pauses AVPlayer during the grace window (before playerLayer detaches) and tick()
+        // marks transportPaused = true -> backgroundPlay = true must still detach playerLayer and resume audio.
+        UserDefaults.standard.set(true, forKey: key)
+        let e4 = TestPlayerEngine(); let co4 = coordinator(e4)
+        defer { co4.teardown() }
+        co4.backgroundPiPGraceDuration = .milliseconds(60)
+        co4.select(0); try await ready(co4, 0)
+        co4.pipPossible = true
+        co4.didEnterBackground()
+        e4.isPaused = true
+        co4.tick()
+        XCTAssertTrue(co4.transportPaused, "tick observes transient iOS appBackgrounded pause")
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertTrue(e4.backgroundAudioOnly, "transient iOS pause must not skip background audio-only fallback")
+        XCTAssertFalse(co4.paused, "background audio-only fallback must resume playback")
+        XCTAssertFalse(e4.isPaused)
+
+        // Case 5: Episode switches during grace window (activation rotates) while backgroundPlay = false ->
+        // deferred fallback must still fire instead of letting the new episode play in background.
+        UserDefaults.standard.set(false, forKey: key)
+        let e5 = TestPlayerEngine(); let co5 = coordinator(e5)
+        defer { co5.teardown() }
+        co5.backgroundPiPGraceDuration = .milliseconds(80)
+        co5.select(0); try await ready(co5, 0)
+        co5.pipPossible = true
+        co5.didEnterBackground()
+        e5.onEnded?()
+        try await ready(co5, 1)
+        try await Task.sleep(for: .milliseconds(140))
+        XCTAssertTrue(co5.paused, "activation change during grace window must not drop background pause fallback")
+        XCTAssertTrue(e5.isPaused)
+
+        // Case 6: PiP failure callback in background immediately runs fallback without waiting for grace window.
+        UserDefaults.standard.set(true, forKey: key)
+        let e6 = TestPlayerEngine(); let co6 = coordinator(e6)
+        defer { co6.teardown() }
+        co6.backgroundPiPGraceDuration = .seconds(5)
+        co6.select(0); try await ready(co6, 0)
+        co6.pipPossible = true
+        co6.didEnterBackground()
+        XCTAssertFalse(e6.backgroundAudioOnly)
+        co6.handlePiPFailedToStart()
+        XCTAssertTrue(e6.backgroundAudioOnly, "PiP failure in background must immediately apply fallback")
+        XCTAssertNil(co6.backgroundPiPGraceTask)
+
+        // Case 7: Returning to foreground before grace window expires cancels fallback cleanly.
+        UserDefaults.standard.set(false, forKey: key)
+        let e7 = TestPlayerEngine(); let co7 = coordinator(e7)
+        defer { co7.teardown() }
+        co7.backgroundPiPGraceDuration = .milliseconds(80)
+        co7.select(0); try await ready(co7, 0)
+        co7.pipPossible = true
+        co7.didEnterBackground()
+        co7.willEnterForeground()
+        co7.didBecomeActive()
+        try await Task.sleep(for: .milliseconds(130))
+        XCTAssertFalse(co7.paused, "cancelling grace window on foreground must not pause playback")
+        XCTAssertFalse(e7.isPaused)
     }
 
     func testInterruptedIconShowsPausedAndOneExplicitPlayRecovers() async throws {
@@ -1223,6 +1340,31 @@ import MediaPlayer
         XCTAssertEqual(foldedResolved.height, 678, accuracy: 0.5)
         XCTAssertLessThan(foldedResolved.height, 740)
     }
+
+    func testStreamRequiresMPVDoesNotMisclassifyAVC1HVC1OrByteVC1() {
+        func stream(_ codec: String) -> HGStream {
+            HGStream(streamId: codec, quality: "1080P", url: "https://example.com/v.mp4", key: "", codec: codec, kind: .mp4Cenc)
+        }
+        // Standard H.264 / HEVC codecs containing "vc1" must stay on AVPlayer so native PiP works.
+        for codec in ["bytevc1", "avc1", "avc1.640028", "hvc1", "hvc1.1.6.L120.90", "hevc", "h264"] {
+            XCTAssertFalse(
+                PlayerEngineSettings.streamRequiresMPV(stream(codec), container: .mp4),
+                "\(codec) must not be routed to MPV"
+            )
+            XCTAssertEqual(
+                PlayerEngineSettings.order(.mp4, preferred: .auto, stream: stream(codec)).first,
+                .avplayer,
+                "\(codec) should prefer AVPlayer in auto mode"
+            )
+        }
+        // Genuine VC-1 and other unsupported codecs still route to MPV.
+        for codec in ["vc1", "vc-1", "wvc1", "vp9", "vp09.00.10.08", "wmv3", "mpeg2video"] {
+            XCTAssertTrue(
+                PlayerEngineSettings.streamRequiresMPV(stream(codec), container: .mp4),
+                "\(codec) should still route to MPV"
+            )
+        }
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {
@@ -1261,6 +1403,7 @@ import MediaPlayer
     var exposePiP = false
     var replacePiPOnLoad = false
     var pictureIsActive = false
+    var backgroundAudioOnly = false
     var pipLayer = AVPlayerLayer()
     var lastPiP: AVPictureInPictureController?
     var pipIdentity: ObjectIdentifier? { exposePiP ? ObjectIdentifier(pipLayer) : nil }
@@ -1315,4 +1458,5 @@ import MediaPlayer
         return lastPiP
     }
     func setPiPActive(_ active: Bool) { pictureIsActive = active }
+    func setBackgroundAudioOnly(_ enabled: Bool) { backgroundAudioOnly = enabled }
 }

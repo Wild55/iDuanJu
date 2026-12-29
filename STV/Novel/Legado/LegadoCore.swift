@@ -116,7 +116,7 @@ struct LegadoNode {
 
 // MARK: - HTTP
 
-struct LegadoResponse {
+struct LegadoResponse: Sendable {
     var url: URL
     var status: Int
     var headers: [String: String]
@@ -141,6 +141,7 @@ enum LegadoError: LocalizedError {
 enum LegadoJSLib {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var memory: [String: String] = [:]
+    nonisolated(unsafe) private static var relaxedMemory: [String: String] = [:]
     private static var dir: URL { FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("legado-jslib", isDirectory: true) }
 
     static func code(_ lib: String) throws -> String {
@@ -152,6 +153,18 @@ enum LegadoJSLib {
             guard v.hasPrefix("http://") || v.hasPrefix("https://"), let url = URL(string: v) else { return v }
             return try fetch(url)
         }.joined(separator: "\n;\n")
+    }
+
+    static func relaxedCode(_ lib: String) throws -> String {
+        let key = LegadoJS.md5(lib)
+        lock.lock(); let hit = relaxedMemory[key]; lock.unlock()
+        if let hit { return hit }
+        let relaxed = LegadoJS.relaxed(try code(lib))
+        lock.lock()
+        if relaxedMemory.count >= 64 { relaxedMemory.removeAll(keepingCapacity: true) }
+        relaxedMemory[key] = relaxed
+        lock.unlock()
+        return relaxed
     }
 
     private static func fetch(_ url: URL) throws -> String {
@@ -171,23 +184,31 @@ enum LegadoJSLib {
 
 enum LegadoHTTP {
     static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-    /// Shared session; DEBUG `STV_NO_PROXY=1` bypasses the Mac's system proxy in the simulator (closer to a phone).
+    static let defaultTimeout: TimeInterval = 15
+    static var currentDefaultTimeout: TimeInterval { LegadoCancelToken.current?.defaultTimeout ?? defaultTimeout }
+
+    /// Shared session tuned for responsive book-source loading; DEBUG `STV_NO_PROXY=1` bypasses the Mac's system proxy in the simulator.
     static let session: URLSession = {
+        let c = URLSessionConfiguration.default
+        c.timeoutIntervalForRequest = defaultTimeout
+        c.timeoutIntervalForResource = 45
+        c.httpMaximumConnectionsPerHost = 8
+        c.waitsForConnectivity = false
         #if DEBUG
         if ProcessInfo.processInfo.environment["STV_NO_PROXY"] == "1" {
-            let c = URLSessionConfiguration.default
             c.connectionProxyDictionary = [:]
-            return URLSession(configuration: c)
         }
         #endif
-        return URLSession.shared
+        return URLSession(configuration: c)
     }()
 
     /// Tests replace the network (URL → response).
     nonisolated(unsafe) static var transport: ((URLRequest) throws -> (Data, HTTPURLResponse))?
 
-    /// Synchronous request (book-source rules run on a worker thread).
+    /// Synchronous request (book-source rules run on a worker thread). Honors `LegadoCancelToken.current`.
     static func fetch(_ req0: URLRequest, charset: String? = nil, allowHTTPError: Bool = false, followRedirects: Bool = true, useCookies: Bool = true) throws -> LegadoResponse {
+        let cancelToken = LegadoCancelToken.current
+        if cancelToken?.isCancelled == true { throw CancellationError() }
         // `data:` URLs (API sources pack ids into them) answer locally, like Legado.
         if let u = req0.url, u.scheme == "data" {
             let raw = u.absoluteString.dropFirst(5)
@@ -204,7 +225,7 @@ enum LegadoHTTP {
            let cookie = LegadoCookies.cookieHeader(for: u) {
             req.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
-        if req.timeoutInterval <= 0 || req.timeoutInterval > 120 { req.timeoutInterval = 15 }
+        if req.timeoutInterval <= 0 || req.timeoutInterval > 120 { req.timeoutInterval = currentDefaultTimeout }
         let data: Data, resp: HTTPURLResponse
         let t0 = Date()
         if let t = transport {
@@ -216,15 +237,25 @@ enum LegadoHTTP {
             var tempSession: URLSession?
             if !followRedirects {
                 let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = req.timeoutInterval
+                cfg.timeoutIntervalForResource = max(req.timeoutInterval * 2, 30)
+                cfg.waitsForConnectivity = false
                 activeSession = URLSession(configuration: cfg, delegate: NoRedirectDelegate.shared, delegateQueue: nil)
                 tempSession = activeSession
             } else {
                 activeSession = session
             }
-            activeSession.dataTask(with: req) { d, r, e in out = (d, r, e); sem.signal() }.resume()
+            let task = activeSession.dataTask(with: req) { d, r, e in out = (d, r, e); sem.signal() }
+            task.resume()
+            let cancelReg = cancelToken?.onCancel { task.cancel() }
             sem.wait()
+            cancelToken?.removeHandler(cancelReg)
             tempSession?.finishTasksAndInvalidate()
-            if let e = out.2 { throw LegadoError.network("网络错误：\(e.localizedDescription)") }
+            if cancelToken?.isCancelled == true { throw CancellationError() }
+            if let e = out.2 {
+                if (e as NSError).code == NSURLErrorCancelled && cancelToken?.isCancelled == true { throw CancellationError() }
+                throw LegadoError.network("网络错误：\(e.localizedDescription)")
+            }
             guard let r = out.1 as? HTTPURLResponse else { throw LegadoError.network("没有响应") }
             (data, resp) = (out.0 ?? Data(), r)
         }
@@ -717,8 +748,8 @@ final class LegadoJS {
         // jsLib and the snippet run as separate scripts (separate scopes in Legado). Top-level `let` / `const` become
         // `var` so names declared in both, or by two snippets, do not clash in the shared global scope.
         if let lib0 = jsLib, !lib0.isEmpty {
-            let lib = try LegadoJSLib.code(lib0)
-            guard let r = idj_eval_sloppy(box, header + Self.relaxed(lib), 8, &err) else {
+            let relaxedLib = try LegadoJSLib.relaxedCode(lib0)
+            guard let r = idj_eval_sloppy(box, header + relaxedLib, 8, &err) else {
                 defer { if let err { idj_str_free(err) } }
                 throw LegadoError.rule("jsLib：" + Self.message(err))
             }

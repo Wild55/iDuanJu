@@ -470,6 +470,10 @@ struct PlayerChipScroller: View {
                 }
             }
             .onAppear { if let selected { proxy.scrollTo(selected, anchor: .center) } }
+            .compatOnChange(of: selected) { s in
+                guard let s else { return }
+                withAnimation(.compatSnappy) { proxy.scrollTo(s, anchor: .center) }
+            }
         }
     }
 }
@@ -725,7 +729,6 @@ struct EpisodesPopover: View {
     let onPick: (Int) -> Void
     var onSeason: (String) -> Void = { _ in }
     var onLine: (Int) -> Void = { _ in }
-    @Environment(\.layoutMetrics) private var layout
     @State private var group = 0
     @State private var reversed = false
 
@@ -748,7 +751,7 @@ struct EpisodesPopover: View {
                     }
                 }
                 switch style {
-                case .numbers: grid(ranges, columns: layout.episodeGridItems(spacing: 8)) { "\(episodes[$0].ep)" }
+                case .numbers: grid(ranges, columns: [GridItem(.adaptive(minimum: 48), spacing: 8)]) { "\(episodes[$0].ep)" }
                 case .titles: grid(ranges, columns: [GridItem(.adaptive(minimum: 92), spacing: 8)]) { episodes[$0].title.isEmpty ? "第\(episodes[$0].ep)集" : episodes[$0].title }
                 case .rows: rows
                 }
@@ -781,7 +784,9 @@ struct EpisodesPopover: View {
                     let on = i == current
                     Button { onPick(i) } label: {
                         Text(label(i)).font(.system(size: style == .numbers ? 15 : 13, weight: .semibold).monospacedDigit())
-                            .lineLimit(style == .numbers ? 1 : 2).multilineTextAlignment(.center).padding(.horizontal, 4)
+                            .lineLimit(style == .numbers ? 1 : 2)
+                            .minimumScaleFactor(style == .numbers ? 0.75 : 1)
+                            .multilineTextAlignment(.center).padding(.horizontal, 4)
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .background(Color.white.opacity(on ? 0.20 : 0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                             .overlay(alignment: .topTrailing) { if on { Circle().fill(STVTheme.accent).frame(width: 5, height: 5).padding(6) } }

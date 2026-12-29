@@ -575,8 +575,8 @@ enum AppBackup {
             RestoreSummary(
                 plugins: PluginStore.shared.plugins.count,
                 cmsSites: 0,
-                favorites: LibraryStore.shared.allFavorites.count,
-                history: LibraryStore.shared.progress.count,
+                favorites: LibraryStore.shared.favorites.count,
+                history: LibraryStore.shared.continueWatching.count,
                 bookSources: LegadoSourceStore.shared.sources.count,
                 books: NovelStore.shared.books.count
             )

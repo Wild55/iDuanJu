@@ -889,7 +889,7 @@ struct NovelSearchView: View {
         submitted = q
         task?.cancel()
         groups = []; done = 0; failures = 0; pendingItems = []
-        let list = sources.enabled
+        let list = Self.prioritizeForSearch(sources.enabled)
         let novelPlugins = PluginStore.novelPlugins()
         total = list.count + novelPlugins.count
         task = Task {
@@ -902,12 +902,12 @@ struct NovelSearchView: View {
                 func add() -> Bool {
                     guard let s = it.next() else { return false }
                     tg.addTask {
-                        do { return .legado(ok: true, items: try await LegadoClient.run { try LegadoClient.search(s, key: q) }) }
+                        do { return .legado(ok: true, items: try await LegadoClient.run(defaultTimeout: 10) { try LegadoClient.search(s, key: q) }) }
                         catch { return .legado(ok: false, items: []) }
                     }
                     return true
                 }
-                for _ in 0..<8 { if !add() { break } }
+                for _ in 0..<12 { if !add() { break } }
                 for p in novelPlugins {
                     tg.addTask {
                         do {
@@ -933,6 +933,21 @@ struct NovelSearchView: View {
                 }
             }
         }
+    }
+
+    /// Schedules known-healthy fast sources first, unchecked sources next, and previously failed sources last.
+    static func prioritizeForSearch(_ list: [LegadoSource]) -> [LegadoSource] {
+        let checks = LegadoTools.allChecks()
+        guard !checks.isEmpty else { return list }
+        return list.enumerated().sorted { lhs, rhs in
+            func rank(_ s: LegadoSource) -> (Int, Int) {
+                guard let c = checks[s.id] else { return (1, 0) }
+                return c.status == .ok ? (0, c.latencyMs) : (2, c.latencyMs)
+            }
+            let a = rank(lhs.element), b = rank(rhs.element)
+            if a != b { return a < b }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
     }
 
     private func sortGroups(_ groups: inout [Group], query q: String) {
@@ -1445,14 +1460,16 @@ struct NovelWebDetailView: View {
         findingSources = true
         defer { findingSources = false }
         let target = item
-        let list = LegadoSourceStore.shared.enabled.filter { $0.id != target.sourceURL && !($0.searchUrl ?? "").isEmpty }
+        let list = NovelSearchView.prioritizeForSearch(
+            LegadoSourceStore.shared.enabled.filter { $0.id != target.sourceURL && !($0.searchUrl ?? "").isEmpty }
+        )
         await withTaskGroup(of: [LegadoSearchItem].self) { group in
             var iterator = list.makeIterator()
             func enqueue() {
                 guard let source = iterator.next() else { return }
-                group.addTask { (try? await LegadoClient.run { try LegadoClient.search(source, key: target.name) }) ?? [] }
+                group.addTask { (try? await LegadoClient.run(defaultTimeout: 10) { try LegadoClient.search(source, key: target.name) }) ?? [] }
             }
-            for _ in 0..<4 { enqueue() }
+            for _ in 0..<8 { enqueue() }
             for await results in group {
                 if Task.isCancelled { group.cancelAll(); return }
                 let matched = results.filter { $0.name == target.name && (target.author.isEmpty || $0.author.isEmpty || $0.author == target.author) }
@@ -1469,11 +1486,12 @@ struct NovelWebDetailView: View {
         let it = item
         let token = UUID(); loadGeneration = token
         do {
-            let i = try await LegadoClient.run { try LegadoClient.info(source, bookURL: it.bookURL) }
+            let (i, prefetchedResp) = try await LegadoClient.run { try LegadoClient.infoWithResponse(source, bookURL: it.bookURL) }
             guard token == loadGeneration, !Task.isCancelled else { return }
             info = i
             let book: [String: String] = ["name": i.name, "author": i.author, "bookUrl": it.bookURL]
-            let t = try await LegadoClient.run { try LegadoClient.toc(source, tocURL: i.tocURL, book: book) }
+            let samePage = prefetchedResp != nil && (i.tocURL == it.bookURL || i.tocURL == prefetchedResp?.url.absoluteString)
+            let t = try await LegadoClient.run { try LegadoClient.toc(source, tocURL: i.tocURL, book: book, prefetched: samePage ? prefetchedResp : nil) }
             guard token == loadGeneration, !Task.isCancelled else { return }
             if t.isEmpty { error = "这本书没有可读目录，可能已下架、受限或书源失效。可换一本书或切换书源后重试。" } else { toc = t }
         } catch {

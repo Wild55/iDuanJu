@@ -974,7 +974,7 @@ struct LegadoRequest {
                 javaScript: webJs ?? contentWebJs,
                 sourceRegex: contentSourceRegex,
                 delayMs: webViewDelayMs,
-                timeout: max(15, request.timeoutInterval),
+                timeout: max(12, request.timeoutInterval),
                 method: request.httpMethod ?? "GET",
                 body: bodyStr,
                 overrideUrlRegex: overrideUrlRegex,
@@ -985,15 +985,24 @@ struct LegadoRequest {
             var lastError: Error?
             var fetched: LegadoResponse?
             for i in 0..<attempts {
+                if LegadoCancelToken.current?.isCancelled == true { throw CancellationError() }
                 do {
                     if !skipRateLimit, let s { try LegadoRateLimit.acquire(s.bookSourceUrl, declaredRate: s.concurrentRate) }
                     var r = try LegadoHTTP.fetch(request, charset: charset, allowHTTPError: allowHTTPError, followRedirects: followRedirects, useCookies: s?.cookieJarEnabled ?? true)
                     if let type, !type.isEmpty { r.text = r.body.map { String(format: "%02x", $0) }.joined() }
                     fetched = r
                     break
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     lastError = error
-                    if i + 1 < attempts { Thread.sleep(forTimeInterval: min(Double(i + 1), 3.0)) }
+                    if i + 1 < attempts {
+                        let waitEnd = Date().addingTimeInterval(min(Double(i + 1), 3.0))
+                        while Date() < waitEnd {
+                            if LegadoCancelToken.current?.isCancelled == true { throw CancellationError() }
+                            Thread.sleep(forTimeInterval: min(0.1, max(0.01, waitEnd.timeIntervalSinceNow)))
+                        }
+                    }
                 }
             }
             guard let ok = fetched else { throw lastError ?? LegadoError.network("请求失败") }
@@ -1057,7 +1066,7 @@ enum LegadoURL {
         }
         let effectiveOrigin = (options["origin"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? base
         guard let url = resolve(rule, base: effectiveOrigin) else { throw LegadoError.rule("网址无效：\(rule)") }
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: url, timeoutInterval: LegadoHTTP.currentDefaultTimeout)
         if let timeoutRaw = options["timeout"] {
             let ms = (timeoutRaw as? Double) ?? Double("\(timeoutRaw)") ?? 0
             if ms > 0 { req.timeoutInterval = min(max(ms / 1000.0, 1), 120) }

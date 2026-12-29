@@ -412,35 +412,74 @@ extension MusicProviderHub {
             .filter { $0.id != track.pluginId }
             .sorted { (loggedInSet.contains($0.id) ? 0 : 1) < (loggedInSet.contains($1.id) ? 0 : 1) }
 
-        for rec in orderedPlugins {
-            let prov = JSMusicProvider(pluginID: rec.id)
-            let hits = await prov.search(q, limit: 6)
-            guard let best = Self.bestMatch(in: hits, target: track) else { continue }
-            if preferLX, !lxSources.isEmpty,
-               let lxRes = await LXMusicRuntime.resolveAudio(for: best, preferredQuality: preferredQuality, sources: lxSources) {
-                return lxRes
+        // Parallel race across remaining idj1 music plugins: return the first `.full` hit and cancel the rest.
+        if !orderedPlugins.isEmpty {
+            let raced = await withTaskGroup(of: ResolvedAudio?.self, returning: ResolvedAudio?.self) { group in
+                for rec in orderedPlugins {
+                    group.addTask {
+                        guard !Task.isCancelled else { return nil }
+                        let prov = JSMusicProvider(pluginID: rec.id)
+                        let hits = await prov.search(q, limit: 6)
+                        guard !Task.isCancelled, let best = Self.bestMatch(in: hits, target: track) else { return nil }
+                        if preferLX, !lxSources.isEmpty,
+                           let lxRes = await LXMusicRuntime.resolveAudio(for: best, preferredQuality: preferredQuality, sources: lxSources) {
+                            return lxRes
+                        }
+                        let resolved = await prov.play(track: best, quality: preferredQuality)
+                        if let resolved, resolved.entitlement == .full {
+                            return resolved
+                        }
+                        if !preferLX, !lxSources.isEmpty,
+                           let lxRes = await LXMusicRuntime.resolveAudio(for: best, preferredQuality: preferredQuality, sources: lxSources) {
+                            return lxRes
+                        }
+                        return resolved
+                    }
+                }
+                var previewFallback: ResolvedAudio?
+                for await candidate in group {
+                    guard let candidate else { continue }
+                    if candidate.entitlement == .full {
+                        group.cancelAll()
+                        return candidate
+                    }
+                    if previewFallback == nil { previewFallback = candidate }
+                }
+                return previewFallback
             }
-            let resolved = await prov.play(track: best, quality: preferredQuality)
-            if let resolved, resolved.entitlement == .full {
-                return resolved
+            if let raced, raced.entitlement == .full {
+                return raced
             }
-            if !preferLX, !lxSources.isEmpty,
-               let lxRes = await LXMusicRuntime.resolveAudio(for: best, preferredQuality: preferredQuality, sources: lxSources) {
-                return lxRes
-            }
-            if let resolved, primary == nil {
-                return resolved
+            if let raced, primary == nil {
+                primary = raced
             }
         }
 
-        // 4) Cross-MusicFree automatic fallback
+        // 4) Cross-MusicFree automatic fallback (parallel race: first `.full` wins and cancels remaining plugins)
         let mfPlugins = MusicFreePluginStore.enabledPluginsSync(capability: "search").filter { $0.pluginID != track.pluginId }
-        for mf in mfPlugins {
-            let hits = await MusicFreeRuntime.search(cfg: mf, query: q, page: 1, limit: 6)
-            if let best = Self.bestMatch(in: hits, target: track),
-               let resolved = await MusicFreeRuntime.resolveAudio(cfg: mf, track: best, preferredQuality: preferredQuality),
-               resolved.entitlement == .full || primary == nil {
-                return resolved
+        if !mfPlugins.isEmpty {
+            let racedMF = await withTaskGroup(of: ResolvedAudio?.self, returning: ResolvedAudio?.self) { group in
+                for mf in mfPlugins {
+                    group.addTask {
+                        guard !Task.isCancelled else { return nil }
+                        let hits = await MusicFreeRuntime.search(cfg: mf, query: q, page: 1, limit: 6)
+                        guard !Task.isCancelled, let best = Self.bestMatch(in: hits, target: track) else { return nil }
+                        return await MusicFreeRuntime.resolveAudio(cfg: mf, track: best, preferredQuality: preferredQuality)
+                    }
+                }
+                var previewFallback: ResolvedAudio?
+                for await candidate in group {
+                    guard let candidate else { continue }
+                    if candidate.entitlement == .full {
+                        group.cancelAll()
+                        return candidate
+                    }
+                    if previewFallback == nil { previewFallback = candidate }
+                }
+                return previewFallback
+            }
+            if let racedMF, racedMF.entitlement == .full || primary == nil {
+                return racedMF
             }
         }
 

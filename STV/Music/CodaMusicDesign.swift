@@ -797,43 +797,40 @@ struct CodaFluidNowPlayingBackdrop: View, Equatable {
             ZStack {
                 Color(red: 0.055, green: 0.055, blue: 0.075)
 
-                // Soft cover color extraction via heavy GPU blur
+                // Soft cover color extraction (reduced blur radius + drawingGroup avoids multi-pass full-screen GPU stalls)
                 if !coverURL.isEmpty {
                     CoverBackdrop(url: coverURL)
-                        .frame(width: w * 1.45, height: h * 1.45)
-                        .saturation(1.42)
-                        .blur(radius: 72)
-                        .scaleEffect(phase ? 1.12 : 1.04)
-                        .rotationEffect(.degrees(phase ? 10 : -8))
+                        .frame(width: w * 1.35, height: h * 1.35)
+                        .saturation(1.40)
+                        .blur(radius: 36)
+                        .scaleEffect(phase ? 1.08 : 1.02)
                         .opacity(dimForLyrics ? 0.56 : 0.72)
+                        .drawingGroup()
                 }
 
-                // Ambient slowly breathing fluid light blobs
+                // Ambient slowly breathing fluid light blobs rendered via RadialGradient instead of heavy live Gaussian blurs
                 Circle()
-                    .fill(orbs.0.opacity(0.60))
-                    .frame(width: w * 0.95, height: w * 0.95)
-                    .blur(radius: 85)
+                    .fill(RadialGradient(colors: [orbs.0.opacity(0.58), orbs.0.opacity(0)], center: .center, startRadius: 10, endRadius: w * 0.52))
+                    .frame(width: w * 1.05, height: w * 1.05)
                     .offset(
-                        x: phase ? -w * 0.24 : -w * 0.06,
-                        y: phase ? -h * 0.28 : -h * 0.14
+                        x: phase ? -w * 0.22 : -w * 0.08,
+                        y: phase ? -h * 0.26 : -h * 0.14
                     )
 
                 Circle()
-                    .fill(orbs.1.opacity(0.54))
-                    .frame(width: w * 0.90, height: w * 0.90)
-                    .blur(radius: 90)
+                    .fill(RadialGradient(colors: [orbs.1.opacity(0.52), orbs.1.opacity(0)], center: .center, startRadius: 10, endRadius: w * 0.48))
+                    .frame(width: w * 0.96, height: w * 0.96)
                     .offset(
-                        x: phase ? w * 0.28 : w * 0.10,
+                        x: phase ? w * 0.26 : w * 0.10,
                         y: phase ? h * 0.22 : h * 0.08
                     )
 
                 Circle()
-                    .fill(orbs.2.opacity(0.38))
-                    .frame(width: w * 0.72, height: w * 0.72)
-                    .blur(radius: 80)
+                    .fill(RadialGradient(colors: [orbs.2.opacity(0.36), orbs.2.opacity(0)], center: .center, startRadius: 8, endRadius: w * 0.38))
+                    .frame(width: w * 0.76, height: w * 0.76)
                     .offset(
-                        x: phase ? w * 0.12 : -w * 0.20,
-                        y: phase ? -h * 0.12 : h * 0.24
+                        x: phase ? w * 0.10 : -w * 0.18,
+                        y: phase ? -h * 0.12 : h * 0.22
                     )
 
                 // Dark readability scrim

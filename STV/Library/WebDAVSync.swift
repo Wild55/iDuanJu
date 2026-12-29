@@ -140,8 +140,8 @@ final class WebDAVSync: ObservableObject {
         let mergedRemote = try await runThreeWaySync(target)
 
         let plugins = PluginStore.shared.plugins.count
-        let history = LibraryStore.shared.progress.count
-        let favs = LibraryStore.shared.allFavorites.count
+        let history = LibraryStore.shared.continueWatching.count
+        let favs = LibraryStore.shared.favorites.count
         let books = NovelStore.shared.books.count
         let mf = MusicFreePluginStore.shared.plugins.count
         let bookPart = books > 0 ? " · 小说 \(books)" : ""

@@ -230,6 +230,17 @@ final class LegadoSourceStore: ObservableObject {
         if rows.contains(where: { $0["sites"] != nil || $0["spider"] != nil || $0["lives"] != nil }) {
             throw LegadoSourceImportError.unsupportedFormat(" TVBox ")
         }
+        let needsNormalize = rows.contains { row in
+            row["sourceUrl"] is String && (row["bookSourceUrl"] == nil || row["ruleArticles"] != nil || row["sortUrl"] != nil)
+        }
+        if !needsNormalize {
+            if object is [Any] {
+                return try JSONDecoder().decode([LossyItem].self, from: d).compactMap(\.value)
+            }
+            if object is [String: Any] {
+                return (try? JSONDecoder().decode(LegadoSource.self, from: d)).map { [$0] } ?? []
+            }
+        }
         let normalized = rows.map { row -> [String: Any] in
             guard let url = row["sourceUrl"] as? String, row["bookSourceUrl"] == nil || row["ruleArticles"] != nil || row["sortUrl"] != nil else { return row }
             var out = row
@@ -286,10 +297,13 @@ final class LegadoSourceStore: ObservableObject {
     }
 
     func importURL(_ url: URL) async throws -> (added: Int, updated: Int, unsupported: Int) {
-        var req = URLRequest(url: url, timeoutInterval: 30)
+        var req = URLRequest(url: url, timeoutInterval: 20)
         req.setValue(LegadoHTTP.userAgent, forHTTPHeaderField: "User-Agent")
         let (d, _) = try await URLSession.shared.data(for: req)
-        return add(try Self.parse(d))
+        let parsed = try await Task.detached(priority: .userInitiated) {
+            try Self.parse(d)
+        }.value
+        return add(parsed)
     }
 
     func setEnabled(_ s: LegadoSource, _ on: Bool) {

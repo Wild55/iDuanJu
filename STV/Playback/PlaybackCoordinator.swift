@@ -495,7 +495,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var pipRestartTask: Task<Void, Never>?
     var pipRestartGeneration = 0
     /// Deferred background policy while automatic PiP may still be starting (1.0.57).
-    var backgroundPolicyTask: Task<Void, Never>?
+    /// Upstream 1.0.39 (#163) names this the background PiP grace task; Fork keeps its
+    /// longer 1.2 s window (upstream 450 ms) — device-proven against the auto-PiP race.
+    var backgroundPiPGraceTask: Task<Void, Never>?
+    var backgroundPiPGraceDuration: Duration = .milliseconds(1200)
     /// PiP pause disambiguation (1.0.58): AVKit's ±10 / scrub seek can
     /// drop AVPlayer.rate to 0 mid-seek, which the transport observer
     /// reports exactly like the PiP pause button. Applying it at once
@@ -852,8 +855,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         mediaPrefetchTask = nil
         pipRestartTask?.cancel()
         pipRestartTask = nil
-        backgroundPolicyTask?.cancel()
-        backgroundPolicyTask = nil
+        backgroundPiPGraceTask?.cancel()
+        backgroundPiPGraceTask = nil
         pipSeekEchoGraceUntil = 0
         pipRate0PauseAt = 0
         lastAdoptedExternalSeek = nil

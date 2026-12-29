@@ -148,6 +148,12 @@ final class NovelPaginator {
         }
     }
 
+    /// Drops placeholder entries so coalesced loader events never leave an arrived chapter stuck on "正在加载…".
+    func invalidatePlaceholders() {
+        cache = cache.filter { !$0.value.placeholder }
+        scrollCache = scrollCache.filter { !$0.value.placeholder }
+    }
+
     func pageCount(_ chapter: Int) -> Int { self.chapter(chapter).pages.count }
 
     func range(_ r: NovelPageRef) -> NSRange {

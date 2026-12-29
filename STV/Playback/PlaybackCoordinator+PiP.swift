@@ -156,8 +156,8 @@ extension PlaybackCoordinator {
         pipActive = true
         continuePiP = false
         cancelPiPRestart()
-        backgroundPolicyTask?.cancel()
-        backgroundPolicyTask = nil
+        backgroundPiPGraceTask?.cancel()
+        backgroundPiPGraceTask = nil
         engine.setPiPActive(true)
         // Undo a background policy that ran before this callback (1.0.57):
         // background-audio-only detached the playerLayer and prefetch was
@@ -180,7 +180,16 @@ extension PlaybackCoordinator {
 
     func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         guard controller === pip else { return }
+        handlePiPFailedToStart(error)
+    }
+
+    /// Upstream 1.0.39 (#163): a failed auto-PiP start in background runs the
+    /// background fallback at once instead of waiting out the grace window.
+    /// Fork's handover-restart path (continuePiP) keeps its bounded retry.
+    func handlePiPFailedToStart(_ error: Error? = nil) {
         defer { updateRemoteSkipCommandsEnabled() }
+        backgroundPiPGraceTask?.cancel()
+        backgroundPiPGraceTask = nil
         pipActive = false
         restoringPiP = false
         if continuePiP {
@@ -194,7 +203,11 @@ extension PlaybackCoordinator {
         }
         engine.setPiPActive(false)
         continuePiP = false
-        if !backgrounded { pipError = error.localizedDescription }
+        if backgrounded {
+            applyBackgroundPolicy(autoPiPGraceExpired: true)
+        } else if let error {
+            pipError = error.localizedDescription
+        }
     }
 
     func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
@@ -343,18 +356,26 @@ extension PlaybackCoordinator {
         }
     }
 
+    /// True when the active engine has an inline PiP controller that can
+    /// auto-start on backgrounding (upstream 1.0.39 #163).
+    var canAutoStartPiPOnBackground: Bool {
+        guard pipPossible else { return false }
+        if let pip { return pip.canStartPictureInPictureAutomaticallyFromInline }
+        return true
+    }
+
     func didEnterBackground() {
         backgrounded = true
         backgroundedAt = Date()
         save(force: true)
         LibraryStore.shared.flush()
-        backgroundPolicyTask?.cancel()
-        backgroundPolicyTask = nil
+        backgroundPiPGraceTask?.cancel()
+        backgroundPiPGraceTask = nil
         if pipActive || continuePiP || pip?.isPictureInPictureActive == true {
             pausedByBackground = false
             return
         }
-        if wantsPlayback, !paused, engine.kind == .avplayer {
+        if wantsPlayback, !paused, engine.kind == .avplayer, canAutoStartPiPOnBackground {
             // 1.0.68: autonomous from the first backgrounded
             // instant, so an immediate lock-screen seek does not
             // run inline policy during the grace window.
@@ -366,12 +387,13 @@ extension PlaybackCoordinator {
             // automatic start entirely — the window simply never appears.
             // Give AVKit a short grace window; if no PiP starts, apply
             // the normal background policy unchanged.
-            backgroundPolicyTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(1200))
+            let graceDuration = backgroundPiPGraceDuration
+            backgroundPiPGraceTask = Task { [weak self] in
+                try? await Task.sleep(for: graceDuration)
                 guard let self, !Task.isCancelled, self.backgrounded,
                       !self.pipActive, !self.continuePiP,
                       self.pip?.isPictureInPictureActive != true else { return }
-                self.backgroundPolicyTask = nil
+                self.backgroundPiPGraceTask = nil
                 self.applyBackgroundPolicy(autoPiPGraceExpired: true)
             }
             return
@@ -411,6 +433,13 @@ extension PlaybackCoordinator {
                 try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
                 try? AVAudioSession.sharedInstance().setActive(true)
                 engine.setBackgroundAudioOnly(true)
+                // Upstream 1.0.39 (#163): iOS may have auto-paused the
+                // engine during the grace window; resume audio-only.
+                if readyIndex != nil, engine.isPaused {
+                    transportPaused = false
+                    play()
+                }
+                publishNowPlaying()
                 // Keep prefetch running (1.0.66): pausing it starved
                 // lock-screen seeks of their target segment; the
                 // lease/audio session keeps the process supplying.
@@ -430,8 +459,8 @@ extension PlaybackCoordinator {
     func willEnterForeground() {
         logPiPSeek("willEnterForeground pipActive=\(pip?.isPictureInPictureActive ?? false)")
         LocalHLSProxy.shared.ensureListeningAsync()
-        backgroundPolicyTask?.cancel()
-        backgroundPolicyTask = nil
+        backgroundPiPGraceTask?.cancel()
+        backgroundPiPGraceTask = nil
         // A pending PiP handover restart must not fire over the inline
         // player once the user is back in the app (1.0.57).
         cancelPiPRestart()
@@ -486,6 +515,8 @@ extension PlaybackCoordinator {
     }
 
     func didBecomeActive() {
+        backgroundPiPGraceTask?.cancel()
+        backgroundPiPGraceTask = nil
         clockAnchor = nil
         // Heal the loopback listener and resume in place (1.0.45). The old
         // path fully reopened the episode after >30 s background OR whenever

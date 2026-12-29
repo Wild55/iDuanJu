@@ -19,12 +19,50 @@ struct LegadoBackstageRequest {
     var useCookies: Bool = false
 }
 
-/// Cooperative cancellation for blocking source work on LegadoClient.run threads.
+/// Cooperative cancellation and optional per-operation default timeout for blocking source work on LegadoClient.run threads.
 final class LegadoCancelToken: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false
+    private var handlers: [UUID: @Sendable () -> Void] = [:]
+    let defaultTimeout: TimeInterval?
+
+    init(defaultTimeout: TimeInterval? = nil) {
+        self.defaultTimeout = defaultTimeout
+    }
+
     var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return flag }
-    func cancel() { lock.lock(); flag = true; lock.unlock() }
+
+    func cancel() {
+        lock.lock()
+        if flag { lock.unlock(); return }
+        flag = true
+        let callbacks = Array(handlers.values)
+        handlers.removeAll()
+        lock.unlock()
+        for cb in callbacks { cb() }
+    }
+
+    @discardableResult
+    func onCancel(_ handler: @escaping @Sendable () -> Void) -> UUID? {
+        lock.lock()
+        if flag {
+            lock.unlock()
+            handler()
+            return nil
+        }
+        let id = UUID()
+        handlers[id] = handler
+        lock.unlock()
+        return id
+    }
+
+    func removeHandler(_ id: UUID?) {
+        guard let id else { return }
+        lock.lock()
+        handlers.removeValue(forKey: id)
+        lock.unlock()
+    }
+
     static var current: LegadoCancelToken? { Thread.current.threadDictionary["legado.cancel"] as? LegadoCancelToken }
     func bind<T>(_ work: () throws -> T) rethrows -> T {
         Thread.current.threadDictionary["legado.cancel"] = self

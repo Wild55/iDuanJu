@@ -76,6 +76,8 @@ struct WebDAVSyncView: View {
                 }
                 .padding(.horizontal, 16)
 
+                MissingPluginCleanupSection()
+
                 if sync.isConfigured {
                     DSSection("管理") {
                         DSRow("清除 WebDAV 配置", icon: "trash", role: .destructive) {
@@ -164,6 +166,46 @@ struct WebDAVSyncView: View {
             } catch {
                 message = error.localizedDescription
             }
+        }
+    }
+}
+
+/// Show source IDs and counts only. Uninstalling locally may be intentional on just one device.
+private struct MissingPluginCleanupSection: View {
+    @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var plugins = PluginStore.shared
+    @ObservedObject private var gate = SourceGate.shared
+    @ObservedObject private var sync = WebDAVSync.shared
+    @State private var pending: LibraryStore.MissingPluginRecords?
+    @State private var confirm = false
+    @State private var message: String?
+
+    var body: some View {
+        let groups = library.missingPluginRecords
+        VStack {
+            if !groups.isEmpty {
+                DSSection("本机未安装的插件", footer: "默认保留记录。若其他设备仍使用这些插件，请勿清理。清理后请双向同步，其他设备也会删除对应记录。") {
+                    ForEach(groups) { group in
+                        DSRow(group.id, icon: "trash", subtitle: "收藏 \(group.favorites.count) 部 · 历史 \(group.history.count) 条", role: .destructive) {
+                            pending = group
+                            confirm = true
+                        }
+                        .disabled(sync.busy != nil)
+                    }
+                }
+            }
+            if let message {
+                Text(message).dsFont(13).foregroundStyle(STVTheme.secondary)
+            }
+        }
+        .dsConfirm("清理未安装插件的记录？", isPresented: $confirm,
+                   message: "将删除 \(pending?.id ?? "") 的 \(pending?.favorites.count ?? 0) 部收藏和 \(pending?.history.count ?? 0) 条历史。同步后其他设备也会删除，无法撤销。",
+                   confirm: "清理记录") {
+            guard let pending, sync.busy == nil, library.clearMissingPluginRecords(pending) else {
+                message = "数据已变化或正在同步，请稍后重新确认"
+                return
+            }
+            message = "本机已清理，双向同步后将更新其他设备"
         }
     }
 }

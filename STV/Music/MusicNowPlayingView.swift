@@ -1846,9 +1846,6 @@ private struct NowPlayingLyricsStage: View, Equatable {
                                     if signedDist < 0 { return 0.30 }
                                     return max(0.30, 0.58 - Double(absDist) * 0.055)
                                 }()
-                                let blurRadius: CGFloat = (isCurrent || reduceMotion)
-                                    ? 0
-                                    : min(3.0, CGFloat(absDist) * 0.60)
 
                                 Button { onSeek(line.timeSec) } label: {
                                     VStack(alignment: .leading, spacing: 5) {
@@ -1860,7 +1857,6 @@ private struct NowPlayingLyricsStage: View, Equatable {
                                         Text(line.text)
                                             .font(.system(size: isCurrent ? primarySize : inactiveSize, weight: .bold))
                                             .foregroundStyle(.white.opacity(alpha))
-                                            .shadow(color: isCurrent ? .white.opacity(0.24) : .clear, radius: 12)
                                         if showTranslation, let tr = line.translation, !tr.isEmpty {
                                             Text(tr)
                                                 .font(.system(size: isLargeSplit ? 17 : 15, weight: .semibold))
@@ -1870,7 +1866,6 @@ private struct NowPlayingLyricsStage: View, Equatable {
                                     .multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .scaleEffect(isCurrent ? 1.0 : 0.97, anchor: .leading)
-                                    .blur(radius: blurRadius)
                                     .animation(.spring(response: 0.38, dampingFraction: 0.84), value: activeIndex)
                                 }
                                 .buttonStyle(.plain)

@@ -28,6 +28,7 @@ struct NovelTextView: UIViewRepresentable {
         guard context.coordinator.shown !== text else { return }
         context.coordinator.shown = text
         v.attributedText = text
+        v.invalidateIntrinsicContentSize()
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {

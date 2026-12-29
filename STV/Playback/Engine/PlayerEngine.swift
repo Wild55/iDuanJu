@@ -90,13 +90,22 @@ enum PlayerEngineSettings {
         }
     }
 
+    private static func codecTokens(_ raw: String) -> [String] {
+        raw.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
     /// Pre-load check: containers and codecs AVFoundation cannot decode cleanly on iOS go straight to MPVKit in `.auto`.
     static func streamRequiresMPV(_ stream: HGStream?, container: MediaContainer) -> Bool {
         if container == .ffmpeg || container == .dash { return true }
         guard let stream else { return false }
         if let rawCodec = stream.codec?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawCodec.isEmpty {
-            let mpvOnlyVideo = ["vp8", "vp9", "vp09", "vc1", "vc-1", "wmv", "mpeg1", "mpeg2", "xvid", "divx", "theora", "h263", "rv40", "rmvb"]
-            if mpvOnlyVideo.contains(where: { rawCodec.contains($0) }) { return true }
+            let tokens = codecTokens(rawCodec)
+            let exactVideo: Set<String> = ["vp8", "vp9", "vp09", "vc1", "wvc1", "theora", "h263", "rv40", "rmvb"]
+            let prefixVideo = ["wmv", "mpeg1", "mpeg2", "xvid", "divx"]
+            if rawCodec.contains("vc-1")
+                || tokens.contains(where: { tok in exactVideo.contains(tok) || prefixVideo.contains(where: { tok.hasPrefix($0) }) }) {
+                return true
+            }
             if rawCodec.contains("dvhe.07") || rawCodec.contains("dvh1.07")
                 || (rawCodec.contains("dolby") && rawCodec.contains("7"))
                 || (rawCodec.contains("dv") && rawCodec.contains("p7")) {
@@ -110,8 +119,11 @@ enum PlayerEngineSettings {
             }
         }
         if let rawAudio = stream.audio?.codec?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawAudio.isEmpty {
-            let mpvOnlyAudio = ["dts", "dca", "truehd", "mlp", "vorbis", "wma", "ape"]
-            if mpvOnlyAudio.contains(where: { rawAudio.contains($0) }) { return true }
+            let tokens = codecTokens(rawAudio)
+            let exactAudio: Set<String> = ["dts", "dca", "truehd", "mlp", "vorbis", "ape"]
+            if tokens.contains(where: { tok in exactAudio.contains(tok) || tok.hasPrefix("dts") || tok.hasPrefix("wma") }) {
+                return true
+            }
         }
         return false
     }

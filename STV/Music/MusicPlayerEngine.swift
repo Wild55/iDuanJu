@@ -568,11 +568,16 @@ final class MusicPlayerEngine: ObservableObject {
             }
         }
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 12
+        let isRemote = !resolved.url.isFileURL
+        item.preferredForwardBufferDuration = isRemote ? 2.0 : 0
         player.replaceCurrentItem(with: item)
         player.volume = 1.0
         if autoPlay {
-            player.play()
+            if isRemote {
+                player.playImmediately(atRate: 1.0)
+            } else {
+                player.play()
+            }
         } else {
             player.pause()
         }
@@ -586,6 +591,9 @@ final class MusicPlayerEngine: ObservableObject {
                 switch observed.status {
                 case .readyToPlay:
                     self.isLoading = false
+                    if isRemote && observed.preferredForwardBufferDuration < 12 {
+                        observed.preferredForwardBufferDuration = 12
+                    }
                     let d = observed.duration.seconds
                     if d.isFinite && d > 1 {
                         if abs(self.clock.duration - d) >= 0.25 {

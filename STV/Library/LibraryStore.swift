@@ -75,6 +75,60 @@ final class LibraryStore: ObservableObject {
         progress.merging(live) { $1 }.values.filter { SourceGate.shared.isVisible($0.series) }.sorted { $0.updatedAt > $1.updatedAt }
     }
 
+    struct MissingPluginRecords: Identifiable, Equatable {
+        let id: String
+        var favorites = Set<String>()
+        var history = Set<String>()
+    }
+
+    /// Disabled or locked plugins are still installed. Never infer removal from UI visibility.
+    func missingPluginRecords(installed: Set<String>, protected: Set<String>) -> [MissingPluginRecords] {
+        var groups: [String: MissingPluginRecords] = [:]
+        func missing(_ source: DramaSource) -> String? {
+            guard let id = source.pluginID, !installed.contains(id), !protected.contains(id) else { return nil }
+            return id
+        }
+        for item in allFavorites {
+            if let id = missing(item.source) {
+                groups[id, default: MissingPluginRecords(id: id)].favorites.insert(item.id)
+            }
+        }
+        for item in progress.merging(live, uniquingKeysWith: { $1 }).values {
+            if let id = missing(item.series.source) {
+                groups[id, default: MissingPluginRecords(id: id)].history.insert(item.id)
+            }
+        }
+        return groups.values.sorted { $0.id < $1.id }
+    }
+
+    var missingPluginRecords: [MissingPluginRecords] {
+        let gate = SourceGate.shared
+        let locked = gate.homeFolders.filter { !gate.isFolderUnlocked($0) }.flatMap(\.sourceKeys)
+        let protected = Set(locked.compactMap { key -> String? in
+            for prefix in ["site:p.", "site:plugin:"] where key.hasPrefix(prefix) {
+                return String(key.dropFirst(prefix.count))
+            }
+            return nil
+        })
+        return missingPluginRecords(installed: Set(PluginStore.shared.plugins.map(\.id)), protected: protected)
+    }
+
+    /// Revalidate the preview on confirmation. Write per-title tombstones, never a global clear.
+    func clearMissingPluginRecords(_ preview: MissingPluginRecords) -> Bool {
+        guard missingPluginRecords.contains(preview) else { return false }
+        flush()
+        removeFavorites(preview.favorites)
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        for id in preview.history {
+            guard let item = progress.removeValue(forKey: id) else { continue }
+            let sid = Self.portableSid(for: item.series)
+            let stamp = Int64((item.updatedAt.timeIntervalSince1970 * 1000).rounded())
+            progressMeta.deleted[sid] = max(now, stamp, progressMeta.deleted[sid] ?? 0)
+        }
+        if !preview.history.isEmpty { saveProgress() }
+        return true
+    }
+
     func progress(for s: HGSeries) -> WatchProgress? { live[s.id] ?? progress[s.id] }
 
     func record(_ s: HGSeries, index: Int, ep: Int, seconds: Double, duration: Double) {
@@ -105,7 +159,7 @@ final class LibraryStore: ObservableObject {
     private func saveProgress() {
         writes += 1
         persistTask?.cancel(); persistTask = nil
-        trimProgressMeta()
+        progressMeta.deleted = Self.retainedDeletions(progressMeta.deleted)
         save(progress, "stv.progress")
         save(progressMeta, "stv.progressMeta")
     }
@@ -285,20 +339,19 @@ final class LibraryStore: ObservableObject {
         saveFavoritesState()
     }
 
-    private func trimProgressMeta() {
-        if progressMeta.deleted.count > 500 {
-            let keep = progressMeta.deleted.sorted { $0.value > $1.value }.prefix(500)
-            progressMeta.deleted = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
-        }
+    // Keep the latest 500 deletions and recent plugin removals even when a single cleanup
+    // exceeds that limit. Dropping part of a batch would let an older peer restore those titles.
+    private nonisolated static func retainedDeletions(_ deleted: [String: Int64]) -> [String: Int64] {
+        guard deleted.count > 500 else { return deleted }
+        let cutoff = Int64(Date().timeIntervalSince1970 * 1000) - 180 * 86_400_000
+        let threshold = deleted.values.sorted(by: >)[499]
+        return deleted.filter { $0.value >= threshold || ($0.key.hasPrefix("plugin:") && $0.value >= cutoff) }
     }
 
     private func saveFavoritesState() {
         let active = Set(allFavorites.map { Self.portableSid(for: $0) })
         favoritesMeta.added = favoritesMeta.added.filter { active.contains($0.key) }
-        if favoritesMeta.deleted.count > 500 {
-            let keep = favoritesMeta.deleted.sorted { $0.value > $1.value }.prefix(500)
-            favoritesMeta.deleted = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
-        }
+        favoritesMeta.deleted = Self.retainedDeletions(favoritesMeta.deleted)
         save(allFavorites, "stv.favorites")
         save(favoritesMeta, "stv.favoritesMeta")
     }
@@ -637,9 +690,7 @@ final class LibraryStore: ObservableObject {
             }
         }
 
-        let trimmedDeleted: [String: Int64] = deleted.count > 500
-            ? Dictionary(uniqueKeysWithValues: deleted.sorted { $0.value > $1.value }.prefix(500).map { ($0.key, $0.value) })
-            : deleted
+        let trimmedDeleted = retainedDeletions(deleted)
         return (alive, WatchHistoryMeta(deleted: trimmedDeleted, clearedAt: clearedAt))
     }
 
@@ -730,9 +781,7 @@ final class LibraryStore: ObservableObject {
         let outList = aliveKeys.compactMap { byCanonical[$0] }
         let aliveSet = Set(aliveKeys)
         let trimmedAdded = added.filter { aliveSet.contains($0.key) }
-        let trimmedDeleted: [String: Int64] = deleted.count > 500
-            ? Dictionary(uniqueKeysWithValues: deleted.sorted { $0.value > $1.value }.prefix(500).map { ($0.key, $0.value) })
-            : deleted
+        let trimmedDeleted = retainedDeletions(deleted)
         return (outList, FavoritesMeta(added: trimmedAdded, deleted: trimmedDeleted, clearedAt: clearedAt))
     }
 
