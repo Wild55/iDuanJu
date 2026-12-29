@@ -227,6 +227,8 @@ struct MediaTrack: Identifiable, Hashable, Sendable {
     func pause()
     func setRate(_ rate: Double)
     func seek(to seconds: Double) async
+    /// Cancel the in-flight seek (latest-wins supersede past 60 s); completion resumes the seek.
+    func cancelInFlightSeek()
     /// Drop the current item (engine switch / leaving the player).
     func stop()
 
@@ -284,5 +286,6 @@ extension PlayerEngine {
     var isVideoSurfaceHealthy: Bool { true }
     var isSeeking: Bool { false }
     func recoverVideoSurface() {}
+    func cancelInFlightSeek() {}
     func setBackgroundAudioOnly(_ enabled: Bool) {}
 }

@@ -389,6 +389,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// auto-resume debounce in tick()).
     var autoResumeStoppedSeconds = 0.0
     var pendingSeekTarget: Double?
+    /// Target of the seek currently in flight (1.0.91 latest-wins:
+    /// a newer target only replaces pendingSeekTarget, unless it is
+    /// >60 s away, when the in-flight seek is cancelled outright).
+    var inFlightSeekTarget: Double?
     /// Debounced ±10 s seek accumulation (1.0.89); stored here, not in the Controls extension.
     var pendingSeekBy: Double = 0
     var pendingSeekTask: Task<Void, Never>?

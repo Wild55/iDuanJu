@@ -781,16 +781,27 @@ extension PlaybackCoordinator {
                 // PiP counts as foreground for stall recovery (1.0.57); pure background still never counts.
                 guard self.wantsPlayback, !self.interrupted, !self.backgrounded, !self.pipActive, !self.continuePiP else { continue }
                 let sample = self.downloadProgressSample(i)
-                // Byte progress on any path (tail-resume included) renews.
-                if (sample.lastByteAge.map { $0 < 2 } ?? false)
-                    || sample.bytes > last.bytes || sample.bufferedUntil > last.bufferedUntil + 0.5 {
-                    waited = 0
+                // 1.0.91: only progress at/near the seek target renews.
+                // Any-path bytes kept renewing while prefetch downloaded
+                // elsewhere, so a stuck target buffered forever. When
+                // no urgent-target sample exists (direct route), fall
+                // back to any-path progress to avoid false failover.
+                let targetProgress: Bool
+                if let tr = sample.targetReceived, let ltr = last.targetReceived {
+                    targetProgress = tr > ltr
+                        || (sample.bufferedUntil > last.bufferedUntil + 0.5
+                            && sample.bufferedUntil >= target - 30)
+                } else {
+                    targetProgress = (sample.lastByteAge.map { $0 < 2 } ?? false)
+                        || sample.bytes > last.bytes
+                        || sample.bufferedUntil > last.bufferedUntil + 0.5
                 }
+                if targetProgress { waited = 0 }
                 last = (bytes: max(last.bytes, sample.bytes), bufferedUntil: max(last.bufferedUntil, sample.bufferedUntil),
                         lastByteAge: sample.lastByteAge, targetReceived: sample.targetReceived)
                 waited += 0.5
                 totalWaited += 0.5
-                if waited >= patience || totalWaited >= 120 {
+                if waited >= patience || totalWaited >= 45 {
                     self.playbackFailed(i, src: src, container: self.openedContainer, engine: self.engine.kind, error: URLError(.timedOut), stalled: true)
                     return
                 }

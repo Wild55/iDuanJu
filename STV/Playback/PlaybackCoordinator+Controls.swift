@@ -695,16 +695,22 @@ extension PlaybackCoordinator {
         enqueueSeek(to: target)
     }
 
-    /// Latest seek wins immediately (1.0.43): a new target cancels the in-flight
-    /// seek loop instead of queueing behind a seek that may wait tens of seconds
-    /// for its segment; the engine cancels its pending seek and issues the new
-    /// target at once (AVPlayer `cancelPendingSeeks`, MPV seek is fire-and-forget).
+    /// Latest-wins serial seek (1.0.91): at most one seek in flight
+    /// plus one pending target. A newer target replaces the pending
+    /// slot instead of cancelling/issuing another engine seek, so
+    /// rapid ±10 taps cannot stack seeks inside AVPlayer (the old
+    /// cancel-the-loop + fire-and-forget engine seek queued ~20
+    /// seeks on fast-rewind and froze buffering). Only a target
+    /// >60 s from the in-flight one cancels it outright — waiting
+    /// for that landing is pointless. Engine seek is awaited to
+    /// completion (AVPlayer) or returns at once (MPV fire-and-forget).
     func enqueueSeek(to target: Double) {
         pendingSeekTarget = target
         if seekTask != nil {
-            seekTask?.cancel()
-            seekTask = nil
-            seekTaskID = nil
+            if let inFlight = inFlightSeekTarget, abs(target - inFlight) > 60 {
+                engine.cancelInFlightSeek()
+            }
+            return
         }
         let token = activation
         let taskID = UUID()
@@ -714,13 +720,16 @@ extension PlaybackCoordinator {
                 if self?.seekTaskID == taskID {
                     self?.seekTask = nil
                     self?.seekTaskID = nil
+                    self?.inFlightSeekTarget = nil
                 }
             }
             while let self, !Task.isCancelled, self.activation == token, let nextTarget = self.pendingSeekTarget {
                 self.pendingSeekTarget = nil
                 guard self.readyIndex != nil else { return }
                 let eng = self.engine
+                self.inFlightSeekTarget = nextTarget
                 await eng.seek(to: nextTarget)
+                self.inFlightSeekTarget = nil
                 guard !Task.isCancelled, self.activation == token, self.engine === eng else { return }
                 if self.pendingSeekTarget == nil, self.wantsPlayback, !self.interrupted {
                     self.activateAudioSession()

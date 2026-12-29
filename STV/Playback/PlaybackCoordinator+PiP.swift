@@ -34,7 +34,7 @@ final class PiPRestoreCenter: ObservableObject {
     }
 
     func coverAppeared(_ co: PlaybackCoordinator) {
-        co.logPiPSeek("restoreCover onAppear ready=\(co.engine.hasRenderedFrame)")
+        co.logPiPSeek("restoreCover onAppear ready=\(co.engine.hasRenderedFrame) deferred=\(co.teardownDeferredForPiP) retainedSelf=\(PlaybackCoordinator.retainedForPiP === co) current=\(co.current ?? -1)")
         timeoutTask?.cancel(); timeoutTask = nil
         let c = completion; completion = nil
         c?(true)

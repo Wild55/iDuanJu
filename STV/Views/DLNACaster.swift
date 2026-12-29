@@ -24,6 +24,9 @@ final class DLNACaster: ObservableObject {
     @Published var casting: Device?
     @Published var isPaused = false
     @Published var volume: Int?
+    /// 1.0.91: bumped when the TV itself stopped; the player page
+    /// observes it to resume locally at the cast position.
+    @Published var tvStopCount = 0
     private var keepAlive: AVAudioPlayer?
     func startKeepAlive() {
         // Silent loop so iOS doesn't suspend us while casting (TV pulls via phone proxy).
@@ -57,6 +60,18 @@ final class DLNACaster: ObservableObject {
     private var sameRelCount = 0
     private var relTimeUnreliable = false
     private var epochFloor: Double = 0
+    // 1.0.91: state分档 / 起播对表. pausedStateCount debounces a
+    // remote pause (3 polls); stoppedStateCount debounces a TV-side
+    // stop before ending the session; remotePaused marks a pause we
+    // synced from the TV so a remote resume can sync back (an
+    // app-initiated pause must not auto-resume on a stale PLAYING).
+    private var pausedStateCount = 0
+    private var stoppedStateCount = 0
+    private var remotePaused = false
+    private var castInFlight = false
+    private var startAlignPending = false
+    private var alignPrevRel: Double?
+    private var lastLoggedState: String?
     var position: Double {
         guard let startedAt, !isPaused else { return max(basePosition, epochFloor) }
         return max(basePosition + Date().timeIntervalSince(startedAt), epochFloor)
@@ -256,6 +271,9 @@ final class DLNACaster: ObservableObject {
     }
 
     func cast(to dev: Device, url: URL, title: String, startAt: Double = 0, subtitleURL: URL? = nil, duration: Double = 0) async {
+        castInFlight = true
+        pausedStateCount = 0; stoppedStateCount = 0; remotePaused = false
+        startAlignPending = true; alignPrevRel = nil; lastLoggedState = nil
         casting = dev
         Prefetcher.castingMode = true; startKeepAlive()
         isPaused = false
@@ -280,7 +298,7 @@ final class DLNACaster: ObservableObject {
         // 1.0.84: DIDL escaped as a whole (double layer) — single-layer
         // left raw & in res after envelope parsing, strict TVs 500.
         let setOK = await soap(dev, action: "SetAVTransportURI", body: "<InstanceID>0</InstanceID><CurrentURI>\(Self.esc(castURL.absoluteString))</CurrentURI><CurrentURIMetaData>\(Self.esc(didl))</CurrentURIMetaData>")
-        guard setOK else { diag("cast rejected by \(dev.name)"); casting = nil; return }
+        guard setOK else { diag("cast rejected by \(dev.name)"); casting = nil; castInFlight = false; startAlignPending = false; return }
         // 1.0.85: Seek immediately (queueable TVs land on target without
         // playing the beginning), again after PLAYING, then Pause-Seek-Play.
         if startAt > 1 { _ = await soapOK(dev, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(startAt))</Target>") }
@@ -303,6 +321,7 @@ final class DLNACaster: ObservableObject {
             if ok { castOffset = 0; basePosition = startAt; startedAt = Date() }
             else { diag("seek unsupported at cast, keep startAt"); basePosition = startAt; startedAt = Date() }
         }
+        castInFlight = false
     }
     private func waitTransport(_ dev: Device, _ want: String, timeout: Double) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
@@ -316,11 +335,12 @@ final class DLNACaster: ObservableObject {
         return false
     }
     func pause() async {
-        basePosition = position; startedAt = nil; isPaused = true
+        basePosition = position; epochFloor = basePosition; startedAt = nil; isPaused = true; remotePaused = false
         if let d = casting { await soap(d, action: "Pause", body: "<InstanceID>0</InstanceID>") }
     }
     func play() async {
-        startedAt = Date(); isPaused = false
+        basePosition = position; epochFloor = basePosition
+        startedAt = Date(); isPaused = false; remotePaused = false; pausedStateCount = 0
         if let d = casting { await soap(d, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>") }
     }
     func togglePause() async { if isPaused { await play() } else { await pause() } }
@@ -328,6 +348,7 @@ final class DLNACaster: ObservableObject {
         // Optimistic (1.0.76): clear casting first so the control page
         // exits immediately; a slow TV must not hold the UI hostage.
         let d = casting; casting = nil; Prefetcher.castingMode = false; stopKeepAlive(); isPaused = false; startedAt = nil
+        castInFlight = false; startAlignPending = false; remotePaused = false; pausedStateCount = 0; stoppedStateCount = 0
         if let d { await soap(d, action: "Stop", body: "<InstanceID>0</InstanceID>") }
     }
     static func esc(_ s: String) -> String {
@@ -349,6 +370,8 @@ final class DLNACaster: ObservableObject {
         if ok {
             seekEpoch += 1; epochFloor = target
             relTimeUnreliable = false; sameRelCount = 0; lastRelSec = nil
+            pausedStateCount = 0; stoppedStateCount = 0
+            startAlignPending = false; alignPrevRel = nil
             lastSeekAt = Date()
             basePosition = target; castOffset = 0; startedAt = isPaused ? nil : Date()
         }
@@ -373,36 +396,94 @@ final class DLNACaster: ObservableObject {
                                     action: "GetTransportInfo",
                                     body: "<InstanceID>0</InstanceID>", tag: "CurrentTransportState")
         // 1.0.90: local clock drives position; startedAt is set only
-        // at cast start / play() resume / seek landing. The old code
-        // reset startedAt every poll, so position never advanced
-        // locally: frozen on TVs whose RelTime doesn't update (小柚
-        // 04:35), jumping by >3s calibrations on TVs whose RelTime
-        // lags (当贝/极光). RelTime now only calibrates.
-        if state != "PLAYING", let state, !isPaused {
-            // TV paused/stopped from its own remote: freeze locally.
-            _ = state; basePosition = position; epochFloor = basePosition; startedAt = nil
+        // at cast start / play() resume / seek landing. RelTime only
+        // calibrates. 1.0.91: judge relTimeUnreliable BEFORE the state
+        // branch (the old non-PLAYING freeze returned first, so a TV
+        // that never reports PLAYING — 小柚 — froze every poll and the
+        // unreliable check was unreachable), then分档 the state:
+        // only an explicit PAUSED_PLAYBACK (3 polls) freezes, only
+        // STOPPED/NO_MEDIA_PRESENT (3 polls, session established)
+        // ends the session; TRANSITIONING/empty/unknown never freeze.
+        if state != lastLoggedState {
+            lastLoggedState = state
+            diag("pos state=\(state ?? "nil") rel=\(Int(relSec)) paused=\(isPaused) unrel=\(relTimeUnreliable)")
+        }
+        if !isPaused, relSec > 0, state != "PAUSED_PLAYBACK",
+           state != "STOPPED", state != "NO_MEDIA_PRESENT" {
+            if relSec == lastRelSec { sameRelCount += 1 } else { sameRelCount = 0 }
+            if sameRelCount >= 3, !relTimeUnreliable {
+                relTimeUnreliable = true
+                startAlignPending = false
+                diag("pos relTimeUnreliable rel=\(Int(relSec)) state=\(state ?? "nil") epoch=\(seekEpoch)")
+            }
+        }
+        lastRelSec = relSec
+        guard !castInFlight else { return }
+        switch state {
+        case "PAUSED_PLAYBACK":
+            stoppedStateCount = 0
+            guard !isPaused else { return }
+            pausedStateCount += 1
+            if pausedStateCount >= 3 {
+                basePosition = position; epochFloor = basePosition; startedAt = nil
+                isPaused = true; remotePaused = true
+                diag("pos remotePause rel=\(Int(relSec))")
+            }
             return
+        case "STOPPED", "NO_MEDIA_PRESENT":
+            pausedStateCount = 0
+            stoppedStateCount += 1
+            if stoppedStateCount >= 3 {
+                diag("pos tvStopped state=\(state ?? "") rel=\(Int(relSec))")
+                basePosition = position; epochFloor = basePosition
+                tvStopCount += 1
+                await stop()
+            }
+            return
+        case "PLAYING":
+            pausedStateCount = 0; stoppedStateCount = 0
+            if isPaused, remotePaused {
+                // TV resumed from its own remote: sync back.
+                basePosition = position; epochFloor = basePosition
+                startedAt = Date(); isPaused = false; remotePaused = false
+                diag("pos remoteResume rel=\(Int(relSec))")
+            }
+        default:
+            // TRANSITIONING / empty / unknown / nil: transient, keep
+            // the local clock running (1.0.91 小柚 freeze fix).
+            pausedStateCount = 0; stoppedStateCount = 0
         }
         guard !isPaused else { return }
         if startedAt == nil { startedAt = Date() } // resume detected
-        if relSec == lastRelSec, state == "PLAYING" { sameRelCount += 1 } else { sameRelCount = 0 }
-        lastRelSec = relSec
-        if sameRelCount >= 3, !relTimeUnreliable {
-            relTimeUnreliable = true
-            diag("pos relTimeUnreliable rel=\(Int(relSec)) epoch=\(seekEpoch)")
+        // 1.0.91 起播对表: local clock starts when the TV first
+        // reports PLAYING, seconds before picture/progress actually
+        // moves, so the bar ran a few seconds fast （当贝/极光）.
+        // First trustworthy RelTime (>0 and increasing across two
+        // polls — never align on a loading 0) hard-aligns once,
+        // atomically with epochFloor so the floor cannot veto the
+        // pull-back. Absorption ratio unchanged (no 1.0.89 jumps).
+        if startAlignPending {
+            if !relTimeUnreliable, relSec > 0 {
+                if let prev = alignPrevRel, relSec > prev {
+                    basePosition = relSec; startedAt = Date(); epochFloor = relSec
+                    startAlignPending = false; alignPrevRel = nil
+                    diag("pos startAlign rel=\(Int(relSec)) epoch=\(seekEpoch)")
+                    return
+                }
+                alignPrevRel = relSec
+            }
+            return
         }
         guard !relTimeUnreliable, relSec > 0,
-              Date().timeIntervalSince(lastSeekAt) >= 1.5 else {
-            epochFloor = max(epochFloor, position); return
-        }
+              Date().timeIntervalSince(lastSeekAt) >= 1.5 else { return }
         let drift = relSec - position
         if abs(drift) > 3 {
-            let now = Date(); basePosition = relSec; startedAt = now
+            basePosition = relSec; startedAt = Date(); epochFloor = relSec
             diag("pos hardAlign rel=\(Int(relSec)) drift=\(Int(drift)) epoch=\(seekEpoch)")
         } else if abs(drift) > 1 {
-            let now = Date(); basePosition = position + drift * 0.3; startedAt = now
+            let pos = position + drift * 0.3
+            basePosition = pos; startedAt = Date(); epochFloor = min(epochFloor, pos)
         }
-        epochFloor = max(epochFloor, position)
     }
     func volume(by delta: Int) async {
         guard let d = casting else { return }

@@ -484,6 +484,13 @@ struct PlayerScreen: View {
                 coordinator.teardown()
             }
         }
+        .compatOnChange(of: dlna.tvStopCount) { _ in
+            // TV stopped from its own remote (1.0.91): resume locally
+            // at the cast position instead of leaving a paused page.
+            let pos = dlna.position
+            if co.duration > 0, pos > 0 { co.seek(fraction: min(0.999, pos / co.duration)) }
+            co.setPaused(false)
+        }
         .compatOnChange(of: co.notice) { text in
             guard let text else { return }
             showOSD(text)

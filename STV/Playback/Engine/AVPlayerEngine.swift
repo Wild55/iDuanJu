@@ -587,11 +587,18 @@ import UIKit
         loadedStart = max(0, seconds)
         let wasPlaying = player.timeControlStatus != .paused
         if wasPlaying { seekResumeIntent = true }
-        // Latest target wins now (1.0.43): cancel any pending seek and issue this
-        // one immediately instead of queueing behind a seek still waiting for its
-        // segment; do not await completion before playImmediately, or the player
-        // sits paused until the whole seek lands.
-        if abs(seconds - player.currentTime().seconds) > 15 { item.cancelPendingSeeks() }
+        // 1.0.91 latest-wins serial: this seek is awaited to
+        // completion by the coordinator loop, and a newer target
+        // only replaces the coordinator's pending slot (queue depth
+        // 1) instead of issuing another AVPlayer seek. The old code
+        // returned immediately and cancelled only when the target
+        // was >15 s from the player clock — fast-rewind targets sit
+        // near the unmoving clock, so ~20 seeks queued inside
+        // AVPlayer and the picture froze buffering (user video
+        // 2026-12-29, -310). cancelPendingSeeks now only fires via
+        // cancelInFlightSeek() when the new target is >60 s from
+        // the in-flight one. playImmediately still fires before
+        // completion so the player does not sit paused landing.
         // 0.75 s tolerance: frame-exact seeks force AVPlayer to fetch/decode from a precise
         // point on a slow CDN; landing within a GOP of the target starts far sooner.
         // Asymmetric tolerance (1.0.52): never land before the target —
@@ -602,9 +609,11 @@ import UIKit
         // segments; landing may differ from target by a second or two.
         let tolBefore = CMTime(seconds: 2.0, preferredTimescale: 600)
         let tolAfter = CMTime(seconds: 2.0, preferredTimescale: 600)
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
         item.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600),
                   toleranceBefore: tolBefore, toleranceAfter: tolAfter) { [weak self] finished in
             Task { @MainActor in
+                cont.resume()
                 guard let self else { return }
                 self.outstandingSeeks.remove(serial)
                 guard finished, self.generation == gen, serial == self.seekSerial,
@@ -630,6 +639,11 @@ import UIKit
             if autonomous { player.play() }
             else { player.playImmediately(atRate: player.defaultRate > 0 ? player.defaultRate : 1) }
         }
+        }
+    }
+
+    func cancelInFlightSeek() {
+        player.currentItem?.cancelPendingSeeks()
     }
 
     func stop() {
