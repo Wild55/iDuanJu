@@ -97,12 +97,17 @@ struct STVApp: App {
                     set: { if !$0 { pipRestore.pending = nil } }
                 )) {
                     if let co = pipRestore.pending {
-                        // Fresh coordinator (1.0.77): reusing the retained
-                        // one in a second player page left both pages
-                        // fighting over one video layer -> black freeze.
-                        // Position resumes from the saved progress.
+                        // 1.0.91: reuse the PiP coordinator itself so
+                        // restore continues the same item instantly
+                        // instead of reloading (fresh coordinator spun).
+                        // Single-owner: this cover only presents when
+                        // teardownDeferredForPiP (old player page already
+                        // left; detail has no inline player), so no second
+                        // page holds the layer. onAppear reclaim clears
+                        // retention after hand-off, pending holds co here.
                         NavigationStack {
-                            VerticalPlayerView(series: co.series, startIndex: co.current ?? 0)
+                            VerticalPlayerView(series: co.series, startIndex: co.current ?? 0,
+                                               existingCoordinator: co)
                         }
                         .background(Color.black)
                         .onAppear { pipRestore.coverAppeared(co) }
