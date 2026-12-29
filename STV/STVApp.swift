@@ -5,7 +5,7 @@ struct STVApp: App {
     @UIApplicationDelegateAdaptor(OrientationGate.self) private var orientation
     @ObservedObject private var theme = AppThemeStore.shared
     @ObservedObject private var statusBar = StatusBarGate.shared
-    @State private var pipRestorePresented = false
+    @ObservedObject private var pipRestore = PiPRestoreCenter.shared
     init() {
         CFSolver.install()
         // Load plugin indexes & theme before anything reads `Sites.all`, `SourceGate`, or `STVTheme`.
@@ -86,17 +86,17 @@ struct STVApp: App {
                     }
                 }
                 .background(STVTheme.bg)
-                // PiP restore from any page (user 2026-12-25): reopen the
-                // player with the retained coordinator; close tap stays
-                // a close (handled in didStop teardown).
-                .onReceive(NotificationCenter.default.publisher(for: Notification.Name("stv.pipRestoreRequested"))) { _ in
-                    guard PlaybackCoordinator.retainedForPiP != nil else { return }
-                    // 1.0.83: present immediately; manual stop + 1s
-                    // delay left a black screen (豆包 review + log).
-                    pipRestorePresented = true
-                }
-                .fullScreenCover(isPresented: $pipRestorePresented) {
-                    if let co = PlaybackCoordinator.retainedForPiP {
+                // PiP restore from any page (user 2026-12-25): reopen
+                // the player; close tap stays a close (didStop
+                // teardown). 1.0.90: coordinator handed explicitly
+                // via PiPRestoreCenter; completion(true) only after
+                // this cover appears, else false after 1.5 s so the
+                // system keeps the PiP window.
+                .fullScreenCover(isPresented: Binding(
+                    get: { pipRestore.pending != nil },
+                    set: { if !$0 { pipRestore.pending = nil } }
+                )) {
+                    if let co = pipRestore.pending {
                         // Fresh coordinator (1.0.77): reusing the retained
                         // one in a second player page left both pages
                         // fighting over one video layer -> black freeze.
@@ -105,9 +105,9 @@ struct STVApp: App {
                             VerticalPlayerView(series: co.series, startIndex: co.current ?? 0)
                         }
                         .background(Color.black)
-                        .onAppear { co.logPiPSeek("restoreCover onAppear ready=\(co.engine.hasRenderedFrame)") }
+                        .onAppear { pipRestore.coverAppeared(co) }
                     } else {
-                        Color.black.onAppear { pipRestorePresented = false }
+                        Color.black
                     }
                 }
             }

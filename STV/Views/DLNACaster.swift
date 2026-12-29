@@ -49,9 +49,17 @@ final class DLNACaster: ObservableObject {
     private var lastTitle = ""
     private var lastSubtitle: URL?
     private var startedAt: Date?
+    // 1.0.90 position model: local clock is the only driver;
+    // RelTime only calibrates (see refreshPosition).
+    private var seekEpoch = 0
+    private var lastSeekAt = Date.distantPast
+    private var lastRelSec: Double?
+    private var sameRelCount = 0
+    private var relTimeUnreliable = false
+    private var epochFloor: Double = 0
     var position: Double {
-        guard let startedAt, !isPaused else { return basePosition }
-        return basePosition + Date().timeIntervalSince(startedAt)
+        guard let startedAt, !isPaused else { return max(basePosition, epochFloor) }
+        return max(basePosition + Date().timeIntervalSince(startedAt), epochFloor)
     }
 
     func search(keepExisting: Bool = false) {
@@ -254,6 +262,9 @@ final class DLNACaster: ObservableObject {
         castOffset = startAt
         basePosition = startAt
         startedAt = nil
+        seekEpoch += 1; epochFloor = startAt
+        relTimeUnreliable = false; sameRelCount = 0; lastRelSec = nil
+        lastSeekAt = Date()
         lastURL = url; lastTitle = title; lastSubtitle = subtitleURL
         // 1.0.83: full playlist (no trim — trimmed timeline made TV
         // progress sit at 0); position via Seek after Play. Escape
@@ -335,7 +346,12 @@ final class DLNACaster: ObservableObject {
             ok = await soapOK(d, action: "Seek", body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(Self.hms(target))</Target>")
         }
         diag("castSeek target=\(Int(target)) ok=\(ok) dev=\(d.name)")
-        if ok { basePosition = target; castOffset = 0; startedAt = isPaused ? nil : Date() }
+        if ok {
+            seekEpoch += 1; epochFloor = target
+            relTimeUnreliable = false; sameRelCount = 0; lastRelSec = nil
+            lastSeekAt = Date()
+            basePosition = target; castOffset = 0; startedAt = isPaused ? nil : Date()
+        }
         else if let url = lastURL {
             await cast(to: d, url: url, title: lastTitle, startAt: target, subtitleURL: lastSubtitle)
         }
@@ -356,13 +372,37 @@ final class DLNACaster: ObservableObject {
         let state = await soapValue(d.controlURL, service: "AVTransport:\(d.avVersion)",
                                     action: "GetTransportInfo",
                                     body: "<InstanceID>0</InstanceID>", tag: "CurrentTransportState")
-        // 1.0.84: some TVs report RelTime 0:00:00 forever; trusting it
-        // froze the control-page bar. Only calibrate on sane values,
-        // otherwise keep local ticking.
-        if relSec > 0, abs(relSec - position) > 3 { basePosition = relSec }
-        if state == "PLAYING", !isPaused { startedAt = Date() }
-        else if state != "PLAYING", state != nil { startedAt = nil }
-        else if !isPaused, startedAt == nil { startedAt = Date() }
+        // 1.0.90: local clock drives position; startedAt is set only
+        // at cast start / play() resume / seek landing. The old code
+        // reset startedAt every poll, so position never advanced
+        // locally: frozen on TVs whose RelTime doesn't update (小柚
+        // 04:35), jumping by >3s calibrations on TVs whose RelTime
+        // lags (当贝/极光). RelTime now only calibrates.
+        if state != "PLAYING", let state, !isPaused {
+            // TV paused/stopped from its own remote: freeze locally.
+            _ = state; basePosition = position; epochFloor = basePosition; startedAt = nil
+            return
+        }
+        guard !isPaused else { return }
+        if startedAt == nil { startedAt = Date() } // resume detected
+        if relSec == lastRelSec, state == "PLAYING" { sameRelCount += 1 } else { sameRelCount = 0 }
+        lastRelSec = relSec
+        if sameRelCount >= 3, !relTimeUnreliable {
+            relTimeUnreliable = true
+            diag("pos relTimeUnreliable rel=\(Int(relSec)) epoch=\(seekEpoch)")
+        }
+        guard !relTimeUnreliable, relSec > 0,
+              Date().timeIntervalSince(lastSeekAt) >= 1.5 else {
+            epochFloor = max(epochFloor, position); return
+        }
+        let drift = relSec - position
+        if abs(drift) > 3 {
+            let now = Date(); basePosition = relSec; startedAt = now
+            diag("pos hardAlign rel=\(Int(relSec)) drift=\(Int(drift)) epoch=\(seekEpoch)")
+        } else if abs(drift) > 1 {
+            let now = Date(); basePosition = position + drift * 0.3; startedAt = now
+        }
+        epochFloor = max(epochFloor, position)
     }
     func volume(by delta: Int) async {
         guard let d = casting else { return }

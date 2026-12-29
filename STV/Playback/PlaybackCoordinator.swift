@@ -392,6 +392,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// Debounced ±10 s seek accumulation (1.0.89); stored here, not in the Controls extension.
     var pendingSeekBy: Double = 0
     var pendingSeekTask: Task<Void, Never>?
+    /// 1.0.90 gesture seek merging: base captured at first tap and
+    /// last target actually issued (intermediate seek past 15 s).
+    var pendingSeekBase: Double?
+    var lastIssuedSeekTarget: Double?
     /// Debounced scrub warm-up (1.0.43): drag target segment pre-download.
     var scrubWarmTask: Task<Void, Never>?
     var pipIdentity: ObjectIdentifier?

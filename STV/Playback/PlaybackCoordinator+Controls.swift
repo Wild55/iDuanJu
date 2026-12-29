@@ -342,18 +342,46 @@ extension PlaybackCoordinator {
         engine.muted = on
     }
 
-    /// ±10 s buttons / double tap (debounced; state lives in PlaybackCoordinator).
-    func seek(by seconds: Double) {
+    /// ±10 s buttons / double tap (state lives in PlaybackCoordinator).
+    /// 1.0.90: gesture taps merge, but once the pending target is
+    /// >15 s past the last issued target an intermediate seek fires
+    /// so the picture follows during rapid taps (1.0.89 froze until
+    /// taps stopped); final target fires 300 ms after the last tap.
+    /// Remote commands (lock screen/headset) bypass merging.
+    func seek(by seconds: Double, remote: Bool = false) {
         guard duration > 0, !isLive else { return }
+        if remote {
+            let base = seekHold?.target ?? engine.currentTime
+            let t = max(0, min(duration - 0.5, base + seconds))
+            lastIssuedSeekTarget = t
+            seek(fraction: t / duration)
+            return
+        }
+        if pendingSeekBy == 0 { pendingSeekBase = seekHold?.target ?? engine.currentTime }
         pendingSeekBy += seconds
+        let base = pendingSeekBase ?? engine.currentTime
+        let target = max(0, min(duration - 0.5, base + pendingSeekBy))
+        if let last = lastIssuedSeekTarget {
+            if abs(target - last) > 15 {
+                lastIssuedSeekTarget = target
+                seek(fraction: target / duration)
+            }
+        } else if abs(pendingSeekBy) > 15 {
+            lastIssuedSeekTarget = target
+            seek(fraction: target / duration)
+        }
         pendingSeekTask?.cancel()
         pendingSeekTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard let self, !Task.isCancelled else { return }
             let total = self.pendingSeekBy; self.pendingSeekBy = 0
-            let base = self.seekHold?.target ?? self.engine.currentTime
+            let base = self.pendingSeekBase ?? self.seekHold?.target ?? self.engine.currentTime
+            self.pendingSeekBase = nil
             let t = max(0, min(self.duration - 0.5, base + total))
-            self.seek(fraction: t / self.duration)
+            if t != self.lastIssuedSeekTarget {
+                self.lastIssuedSeekTarget = t
+                self.seek(fraction: t / self.duration)
+            }
         }
     }
 

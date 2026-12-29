@@ -4,6 +4,43 @@ import MediaPlayer
 import Combine
 import UIKit
 
+/// 1.0.90: PiP restore hand-off. The coordinator is passed
+/// explicitly to the app layer (observed by STVApp) instead of a
+/// NotificationCenter post + retainedForPiP static lookup, which
+/// lost the presentation on device (window closed, no player page).
+/// completion(true) fires only after the cover actually appears;
+/// 1.5 s without appearance completes false so the system keeps
+/// the PiP window instead of closing it into nothing.
+@MainActor
+final class PiPRestoreCenter: ObservableObject {
+    static let shared = PiPRestoreCenter()
+    @Published var pending: PlaybackCoordinator?
+    private var completion: ((Bool) -> Void)?
+    private var timeoutTask: Task<Void, Never>?
+
+    func request(_ co: PlaybackCoordinator, completion: @escaping (Bool) -> Void) {
+        co.logPiPSeek("restoreAppReceived pendingSet=true")
+        self.completion = completion
+        pending = co
+        co.logPiPSeek("restorePresent set=true")
+        timeoutTask?.cancel()
+        timeoutTask = Task { @MainActor [weak self, weak co] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled, self.completion != nil else { return }
+            co?.logPiPSeek("restoreCover timeout completion=false")
+            let c = self.completion; self.completion = nil; self.pending = nil
+            c?(false)
+        }
+    }
+
+    func coverAppeared(_ co: PlaybackCoordinator) {
+        co.logPiPSeek("restoreCover onAppear ready=\(co.engine.hasRenderedFrame)")
+        timeoutTask?.cancel(); timeoutTask = nil
+        let c = completion; completion = nil
+        c?(true)
+    }
+}
+
 @MainActor
 extension PlaybackCoordinator {
     // MARK: PiP
@@ -189,32 +226,29 @@ extension PlaybackCoordinator {
 
     func pictureInPictureController(_ controller: AVPictureInPictureController,
                                     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completion: @escaping (Bool) -> Void) {
-        let ok = handlePiPRestoreUI(matchesController: controller === pip)
-        guard ok else { completion(false); return }
-        // 1.0.84: completing before the player page renders left a
-        // white screen (user 2026-12-27). Wait for a rendered frame,
-        // 1s cap, never skip the completion.
-        Task { @MainActor in
-            let deadline = Date().addingTimeInterval(1.0)
-            while Date() < deadline, !engine.hasRenderedFrame {
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-            completion(true)
-        }
+        handlePiPRestoreUI(matchesController: controller === pip, completion: completion)
     }
 
     @discardableResult
     func handlePiPRestoreUI(matchesController: Bool = true) -> Bool {
-        logPiPSeek("restoreUI match=\(matchesController) wants=\(wantsPlayback) rate0PauseAge=\(pipRate0PauseAt > 0 ? String(format: "%.1f", CACurrentMediaTime() - pipRate0PauseAt) : "-")")
-        guard matchesController else { return false }
+        var result = false
+        handlePiPRestoreUI(matchesController: matchesController) { result = $0 }
+        return result || teardownDeferredForPiP
+    }
+
+    func handlePiPRestoreUI(matchesController: Bool = true, completion: @escaping (Bool) -> Void) {
+        logPiPSeek("restoreUI match=\(matchesController) coordinatorNil=false retainedNil=\(Self.retainedForPiP == nil) deferred=\(teardownDeferredForPiP) wants=\(wantsPlayback) rate0PauseAge=\(pipRate0PauseAt > 0 ? String(format: "%.1f", CACurrentMediaTime() - pipRate0PauseAt) : "-")")
+        guard matchesController else { completion(false); return }
         restoringPiP = true
         pipActive = false
         if teardownDeferredForPiP {
-            // Player page was left (browsing detail): ask it to reopen.
-            NotificationCenter.default.post(name: Notification.Name("stv.pipRestoreRequested"), object: self)
-            return true
+            // Player page was left (browsing detail): hand this
+            // coordinator explicitly to the app layer to present;
+            // completion fires from the cover's onAppear (1.0.90).
+            PiPRestoreCenter.shared.request(self, completion: completion)
+            return
         }
-        return observer != nil
+        completion(observer != nil)
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
@@ -625,7 +659,7 @@ extension PlaybackCoordinator {
         guard !isLive, duration > 0 else { return .commandFailed }
         if isDuplicatePiPRemoteSeek(direction: 1) { return .success }
         let interval: Double = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-        seek(by: interval)
+        seek(by: interval, remote: true)
         return .success
     }
 
@@ -634,7 +668,7 @@ extension PlaybackCoordinator {
         guard !isLive, duration > 0 else { return .commandFailed }
         if isDuplicatePiPRemoteSeek(direction: -1) { return .success }
         let interval: Double = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-        seek(by: -interval)
+        seek(by: -interval, remote: true)
         return .success
     }
 
