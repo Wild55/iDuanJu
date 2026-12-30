@@ -93,10 +93,10 @@ struct STVApp: App {
                 // this cover appears, else false after 1.5 s so the
                 // system keeps the PiP window.
                 .fullScreenCover(isPresented: Binding(
-                    get: { pipRestore.pending != nil },
-                    set: { if !$0 { pipRestore.pending = nil } }
+                    get: { pipRestore.pending != nil || pipRestore.presented != nil },
+                    set: { if !$0 { pipRestore.pending = nil; pipRestore.presented = nil } }
                 )) {
-                    if let co = pipRestore.pending {
+                    if let co = pipRestore.pending ?? pipRestore.presented {
                         // 1.0.91: reuse the PiP coordinator itself so
                         // restore continues the same item instantly
                         // instead of reloading (fresh coordinator spun).

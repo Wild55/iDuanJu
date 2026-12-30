@@ -15,6 +15,9 @@ import UIKit
 final class PiPRestoreCenter: ObservableObject {
     static let shared = PiPRestoreCenter()
     @Published var pending: PlaybackCoordinator?
+    /// 1.0.92: cover on screen; pending clears on appearance so a
+    /// stale pending can never be read by the next restore.
+    @Published var presented: PlaybackCoordinator?
     private var completion: ((Bool) -> Void)?
     private var timeoutTask: Task<Void, Never>?
 
@@ -36,6 +39,12 @@ final class PiPRestoreCenter: ObservableObject {
     func coverAppeared(_ co: PlaybackCoordinator) {
         co.logPiPSeek("restoreCover onAppear ready=\(co.engine.hasRenderedFrame) deferred=\(co.teardownDeferredForPiP) retainedSelf=\(PlaybackCoordinator.retainedForPiP === co) current=\(co.current ?? -1)")
         timeoutTask?.cancel(); timeoutTask = nil
+        presented = co
+        if pending === co { pending = nil }
+        co.bumpOwner("restoreCover")
+        co.registerSharedCommands()
+        co.updateRemoteSkipCommandsEnabled()
+        co.checkRestoreConsistency()
         let c = completion; completion = nil
         c?(true)
     }
@@ -255,6 +264,7 @@ extension PlaybackCoordinator {
         restoringPiP = true
         pipActive = false
         if teardownDeferredForPiP {
+            bumpOwner("restoreRequest")
             // Player page was left (browsing detail): hand this
             // coordinator explicitly to the app layer to present;
             // completion fires from the cover's onAppear (1.0.90).
@@ -286,14 +296,19 @@ extension PlaybackCoordinator {
         // keep this window playing; PiP has now stopped for real (close
         // tap / restore with no page to restore to), so finish teardown.
         if teardownDeferredForPiP, !continuePiP {
+            // 1.0.92: same finish as the non-deferred path — the old
+            // early return skipped setPiPActive(false)/resume, leaving
+            // engine PiP state stuck depending on callback order.
+            engine.setPiPActive(false)
+            syncPiPSubtitleSelection()
             if wasRestoring {
-                // Give the detail page a moment to reopen the player and
-                // reclaim this coordinator; tear down only if it doesn't.
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    guard let self, self.teardownDeferredForPiP else { return }
-                    self.teardown(force: true)
+                if wantsPlayback {
+                    pipRestoreGraceUntil = Date().addingTimeInterval(0.35)
+                    resumeIfRequested()
                 }
+                // Give the cover a moment to reclaim; epoch gate makes
+                // this stale the instant reclaim/restore bumps owner.
+                scheduleTeardown("didStopDeferred", after: 1.5, force: true)
             } else {
                 teardown(force: true)
             }

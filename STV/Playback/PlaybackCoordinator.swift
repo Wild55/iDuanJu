@@ -450,6 +450,16 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// here until PiP stops, then teardown runs for real.
     static var retainedForPiP: PlaybackCoordinator?
     var teardownDeferredForPiP = false
+    /// 1.0.92 owner epoch: every delayed teardown carries the epoch
+    /// at schedule time; reclaim/restore bumps it, so a stale timer
+    /// can never kill a coordinator a page has taken over again
+    /// (repeated PiP restore froze the app).
+    private(set) var ownerEpoch = 0
+    /// 1.0.92 remote (lock-screen/headset) logical seek target:
+    /// accumulates ±10 taps, never falls back to the lagging engine
+    /// clock while a seek is in flight or within the settle grace.
+    var remoteLogicalTarget: Double?
+    var remoteLogicalSettleUntil: CFTimeInterval = 0
     var lastSave = Date.distantPast
     var activation = UUID()
     var pip: AVPictureInPictureController?
@@ -800,7 +810,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             info[MPNowPlayingInfoPropertyIsLiveStream] = true
         } else {
             info[MPMediaItemPropertyPlaybackDuration] = duration
-            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = time
+            // 1.0.92: report the real engine clock, not the seek
+            // target — target elapsed disagreed with the picture.
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = engine.currentTime
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
@@ -824,8 +836,37 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     /// Player page is back on screen for a PiP-retained coordinator.
     func reclaimFromPiPRetention() {
+        bumpOwner("reclaim")
         teardownDeferredForPiP = false
         if Self.retainedForPiP === self { Self.retainedForPiP = nil }
+        registerSharedCommands()
+        updateRemoteSkipCommandsEnabled()
+    }
+
+    func bumpOwner(_ reason: String) {
+        ownerEpoch &+= 1
+        logPiPSeek("owner bump \(ownerEpoch) \(reason)")
+    }
+
+    /// Only route for delayed teardown (1.0.92): if ownership moved
+    /// (reclaim/restore) since scheduling, the teardown is stale.
+    func scheduleTeardown(_ reason: String, after: TimeInterval = 0.45, force: Bool = false) {
+        let token = ownerEpoch
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(after * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            guard token == self.ownerEpoch, PiPRestoreCenter.shared.pending !== self else {
+                self.logPiPSeek("teardown stale \(reason) epoch=\(token)/\(self.ownerEpoch)")
+                return
+            }
+            self.logPiPSeek("teardown exec \(reason) epoch=\(self.ownerEpoch)")
+            self.teardown(force: force)
+        }
+    }
+
+    /// 1.0.92 restore consistency, one diag line (nine checks).
+    func checkRestoreConsistency() {
+        logPiPSeek("restoreCheck pipActive=\(pipActive) pipDelegateNil=\(pip?.delegate == nil) deferred=\(teardownDeferredForPiP) retainedNil=\(Self.retainedForPiP == nil) current=\(current ?? -1) ready=\(readyIndex ?? -1) commands=\(sharedCommandsRegistered) restoring=\(restoringPiP) observer=\(observer != nil) epoch=\(ownerEpoch)")
     }
 
     func teardown(force: Bool = false) {
@@ -844,6 +885,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         seekTask = nil
         seekTaskID = nil
         pendingSeekTarget = nil
+        remoteLogicalTarget = nil
         scrubWarmTask?.cancel()
         scrubWarmTask = nil
         watchdog?.cancel()

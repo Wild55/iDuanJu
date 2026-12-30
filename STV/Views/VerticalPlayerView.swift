@@ -479,10 +479,7 @@ struct PlayerScreen: View {
             OrientationGate.lockPortrait()
             // Deferred (see exitPlayer): synchronous teardown here ran
             // inside the pop/rotation transition and stuttered it.
-            let coordinator = co
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                coordinator.teardown()
-            }
+            co.scheduleTeardown("onDisappear")
         }
         .compatOnChange(of: dlna.tvStopCount) { _ in
             // TV stopped from its own remote (1.0.91): resume locally
@@ -935,10 +932,7 @@ struct PlayerScreen: View {
         // coordinator's own guard makes the second call a no-op.
         dismiss()
         OrientationGate.lockPortrait()
-        let coordinator = co
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            coordinator.teardown()
-        }
+        co.scheduleTeardown("exitPlayer")
     }
 
     private func portraitControls(_ full: CGSize, ins: EdgeInsets, chrome: Bool, interactive: Bool) -> some View {

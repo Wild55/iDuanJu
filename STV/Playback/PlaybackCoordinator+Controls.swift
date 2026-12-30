@@ -351,10 +351,22 @@ extension PlaybackCoordinator {
     func seek(by seconds: Double, remote: Bool = false) {
         guard duration > 0, !isLive else { return }
         if remote {
-            let base = seekHold?.target ?? engine.currentTime
+            // 1.0.92: remote wins over a gesture merge in flight.
+            pendingSeekTask?.cancel(); pendingSeekTask = nil
+            pendingSeekBy = 0; pendingSeekBase = nil
+            // Logical target only accumulates; never fall back to the
+            // lagging engine clock while seeking or in settle grace
+            // (that ate part of each ±10 tap). Expired logical target
+            // re-bases on the real clock once.
+            let now = CACurrentMediaTime()
+            let busy = seekTask != nil || pendingSeekTarget != nil || inFlightSeekTarget != nil
+            if !busy, now >= remoteLogicalSettleUntil { remoteLogicalTarget = nil }
+            let base = remoteLogicalTarget ?? seekHold?.target ?? engine.currentTime
             let t = max(0, min(duration - 0.5, base + seconds))
+            remoteLogicalTarget = t
+            remoteLogicalSettleUntil = now + 10
             lastIssuedSeekTarget = t
-            seek(fraction: t / duration)
+            seek(fraction: t / duration, cancelDistance: 30)
             return
         }
         if pendingSeekBy == 0 { pendingSeekBase = seekHold?.target ?? engine.currentTime }
@@ -654,8 +666,10 @@ extension PlaybackCoordinator {
         }
     }
 
-    func seek(fraction: Double) {
+    func seek(fraction: Double, cancelDistance: Double = 60) {
         guard duration > 0, !isLive else { return }
+        // Non-remote seek re-bases remote accumulation (1.0.92).
+        if cancelDistance != 30 { remoteLogicalTarget = nil }
         scrubWarmTask?.cancel()
         scrubWarmTask = nil
         startTimer()
@@ -692,7 +706,7 @@ extension PlaybackCoordinator {
         // download starts now (joining/boosting any scrub warm-up), instead of
         // waiting for the engine seek to make the player ask the proxy for it.
         updatePrefetch(at: target, force: true)
-        enqueueSeek(to: target)
+        enqueueSeek(to: target, cancelDistance: cancelDistance)
     }
 
     /// Latest-wins serial seek (1.0.91): at most one seek in flight
@@ -704,10 +718,10 @@ extension PlaybackCoordinator {
     /// >60 s from the in-flight one cancels it outright — waiting
     /// for that landing is pointless. Engine seek is awaited to
     /// completion (AVPlayer) or returns at once (MPV fire-and-forget).
-    func enqueueSeek(to target: Double) {
+    func enqueueSeek(to target: Double, cancelDistance: Double = 60) {
         pendingSeekTarget = target
         if seekTask != nil {
-            if let inFlight = inFlightSeekTarget, abs(target - inFlight) > 60 {
+            if let inFlight = inFlightSeekTarget, abs(target - inFlight) > cancelDistance {
                 engine.cancelInFlightSeek()
             }
             return
@@ -731,6 +745,13 @@ extension PlaybackCoordinator {
                 await eng.seek(to: nextTarget)
                 self.inFlightSeekTarget = nil
                 guard !Task.isCancelled, self.activation == token, self.engine === eng else { return }
+                if self.pendingSeekTarget == nil {
+                    // 1.0.92: 0.5 s settle grace after landing before
+                    // the remote logical target may re-base.
+                    if self.remoteLogicalTarget != nil {
+                        self.remoteLogicalSettleUntil = CACurrentMediaTime() + 0.5
+                    }
+                }
                 if self.pendingSeekTarget == nil, self.wantsPlayback, !self.interrupted {
                     self.activateAudioSession()
                     eng.muted = self.muted
