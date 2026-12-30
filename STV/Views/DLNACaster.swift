@@ -72,10 +72,23 @@ final class DLNACaster: ObservableObject {
     private var startAlignPending = false
     private var alignPrevRel: Double?
     private var lastLoggedState: String?
+    // 1.0.93 slew display: position advances at dispRate (1.0-1.25
+    // chasing, <1 waiting when ahead), never jumps, never goes back
+    // except an explicit seek/cast reset.
+    private var dispPos: Double = 0
+    private var dispAt = Date()
+    private var dispRate: Double = 1
+    private var slopeGoodCount = 0
+    private var lastRelSample: (rel: Double, at: Date)?
     var position: Double {
-        guard let startedAt, !isPaused else { return max(basePosition, epochFloor) }
-        return max(basePosition + Date().timeIntervalSince(startedAt), epochFloor)
+        if isPaused || startedAt == nil { return max(dispPos, epochFloor) }
+        let p = dispPos + Date().timeIntervalSince(dispAt) * dispRate
+        return max(p, epochFloor)
     }
+    private func resetDisplay(to p: Double, rate: Double = 1) {
+        dispPos = p; dispAt = Date(); dispRate = rate
+    }
+    private func commitDisplay() { dispPos = position; dispAt = Date() }
 
     func search(keepExisting: Bool = false) {
         if !keepExisting { devices = []; seen = [] }
@@ -279,6 +292,7 @@ final class DLNACaster: ObservableObject {
         isPaused = false
         castOffset = startAt
         basePosition = startAt
+        resetDisplay(to: startAt); slopeGoodCount = 0; lastRelSample = nil
         startedAt = nil
         seekEpoch += 1; epochFloor = startAt
         relTimeUnreliable = false; sameRelCount = 0; lastRelSec = nil
@@ -335,11 +349,11 @@ final class DLNACaster: ObservableObject {
         return false
     }
     func pause() async {
-        basePosition = position; epochFloor = basePosition; startedAt = nil; isPaused = true; remotePaused = false
+        commitDisplay(); basePosition = dispPos; epochFloor = basePosition; startedAt = nil; isPaused = true; remotePaused = false
         if let d = casting { await soap(d, action: "Pause", body: "<InstanceID>0</InstanceID>") }
     }
     func play() async {
-        basePosition = position; epochFloor = basePosition
+        commitDisplay(); basePosition = dispPos; epochFloor = basePosition; dispRate = 1; dispAt = Date()
         startedAt = Date(); isPaused = false; remotePaused = false; pausedStateCount = 0
         if let d = casting { await soap(d, action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>") }
     }
@@ -373,7 +387,7 @@ final class DLNACaster: ObservableObject {
             pausedStateCount = 0; stoppedStateCount = 0
             startAlignPending = false; alignPrevRel = nil
             lastSeekAt = Date()
-            basePosition = target; castOffset = 0; startedAt = isPaused ? nil : Date()
+            basePosition = target; castOffset = 0; startedAt = isPaused ? nil : Date(); resetDisplay(to: target); slopeGoodCount = 0; lastRelSample = nil
         }
         else if let url = lastURL {
             await cast(to: d, url: url, title: lastTitle, startAt: target, subtitleURL: lastSubtitle)
@@ -384,14 +398,16 @@ final class DLNACaster: ObservableObject {
     /// Sync the progress bar with what the TV is actually playing
     /// (user 2026-12-25: 播到哪显示到哪) instead of trusting local elapsed.
     func refreshPosition() async {
-        guard let d = casting,
-              let rel = await soapValue(d.controlURL, service: "AVTransport:\(d.avVersion)",
+        guard let d = casting else { return }
+        let tReq = Date()
+        guard let rel = await soapValue(d.controlURL, service: "AVTransport:\(d.avVersion)",
                                         action: "GetPositionInfo",
                                         body: "<InstanceID>0</InstanceID>", tag: "RelTime")
         else { return }
         let parts = rel.split(separator: ":").compactMap { Double($0) }
         guard parts.count == 3 else { return }
-        let relSec = parts[0] * 3600 + parts[1] * 60 + parts[2]
+        // Extrapolate SOAP latency (100-300 ms) off the sample.
+        let relSec = parts[0] * 3600 + parts[1] * 60 + parts[2] + Date().timeIntervalSince(tReq)
         let state = await soapValue(d.controlURL, service: "AVTransport:\(d.avVersion)",
                                     action: "GetTransportInfo",
                                     body: "<InstanceID>0</InstanceID>", tag: "CurrentTransportState")
@@ -408,14 +424,20 @@ final class DLNACaster: ObservableObject {
             lastLoggedState = state
             diag("pos state=\(state ?? "nil") rel=\(Int(relSec)) paused=\(isPaused) unrel=\(relTimeUnreliable)")
         }
+        // 1.0.93 slope判据: bursty RelTime （小柚停几秒跳一截） has
+        // slope 0,0,4 — never 3 consecutive slopes in [0.5,1.5].
+        var slope = -1.0
         if !isPaused, relSec > 0, state != "PAUSED_PLAYBACK",
            state != "STOPPED", state != "NO_MEDIA_PRESENT" {
-            if relSec == lastRelSec { sameRelCount += 1 } else { sameRelCount = 0 }
-            if sameRelCount >= 3, !relTimeUnreliable {
-                relTimeUnreliable = true
-                startAlignPending = false
-                diag("pos relTimeUnreliable rel=\(Int(relSec)) state=\(state ?? "nil") epoch=\(seekEpoch)")
+            if let prev = lastRelSample {
+                let dt = Date().timeIntervalSince(prev.at)
+                if dt > 0.3 {
+                    slope = (relSec - prev.rel) / dt
+                    if slope >= 0.5, slope <= 1.5 { slopeGoodCount += 1 } else { slopeGoodCount = 0 }
+                    relTimeUnreliable = slopeGoodCount < 3
+                }
             }
+            lastRelSample = (relSec, Date())
         }
         lastRelSec = relSec
         guard !castInFlight else { return }
@@ -425,7 +447,7 @@ final class DLNACaster: ObservableObject {
             guard !isPaused else { return }
             pausedStateCount += 1
             if pausedStateCount >= 3 {
-                basePosition = position; epochFloor = basePosition; startedAt = nil
+                commitDisplay(); basePosition = dispPos; epochFloor = basePosition; startedAt = nil
                 isPaused = true; remotePaused = true
                 diag("pos remotePause rel=\(Int(relSec))")
             }
@@ -444,7 +466,7 @@ final class DLNACaster: ObservableObject {
             pausedStateCount = 0; stoppedStateCount = 0
             if isPaused, remotePaused {
                 // TV resumed from its own remote: sync back.
-                basePosition = position; epochFloor = basePosition
+                commitDisplay(); basePosition = dispPos; epochFloor = basePosition; dispRate = 1; dispAt = Date()
                 startedAt = Date(); isPaused = false; remotePaused = false
                 diag("pos remoteResume rel=\(Int(relSec))")
             }
@@ -463,9 +485,10 @@ final class DLNACaster: ObservableObject {
         // atomically with epochFloor so the floor cannot veto the
         // pull-back. Absorption ratio unchanged (no 1.0.89 jumps).
         if startAlignPending {
-            if !relTimeUnreliable, relSec > 0 {
+            if relTimeUnreliable { startAlignPending = false; alignPrevRel = nil }
+            else if relSec > 0 {
                 if let prev = alignPrevRel, relSec > prev {
-                    basePosition = relSec; startedAt = Date(); epochFloor = relSec
+                    basePosition = relSec; startedAt = Date(); epochFloor = relSec; resetDisplay(to: relSec)
                     startAlignPending = false; alignPrevRel = nil
                     diag("pos startAlign rel=\(Int(relSec)) epoch=\(seekEpoch)")
                     return
@@ -474,16 +497,26 @@ final class DLNACaster: ObservableObject {
             }
             return
         }
-        guard !relTimeUnreliable, relSec > 0,
-              Date().timeIntervalSince(lastSeekAt) >= 1.5 else { return }
-        let drift = relSec - position
-        if abs(drift) > 3 {
-            basePosition = relSec; startedAt = Date(); epochFloor = relSec
-            diag("pos hardAlign rel=\(Int(relSec)) drift=\(Int(drift)) epoch=\(seekEpoch)")
-        } else if abs(drift) > 1 {
-            let pos = position + drift * 0.3
-            basePosition = pos; startedAt = Date(); epochFloor = min(epochFloor, pos)
+        guard relSec > 0, Date().timeIntervalSince(lastSeekAt) >= 1.5 else { return }
+        commitDisplay()
+        let drift = relSec - dispPos
+        diag("align rel=\(String(format: "%.1f", relSec)) disp=\(String(format: "%.1f", dispPos)) drift=\(String(format: "%.1f", drift)) slope=\(String(format: "%.2f", slope)) bursty=\(relTimeUnreliable)")
+        if relTimeUnreliable {
+            dispRate = 1 // pure local clock, no calibration
+            return
         }
+        if drift > 5 {
+            // Controlled step: at most +2 s per poll, never instant.
+            dispPos += 2; dispAt = Date(); dispRate = 1.25
+            epochFloor = min(epochFloor, dispPos)
+        } else if drift > 0.3 {
+            dispRate = drift > 3 ? 1.25 : 1.1
+        } else if drift < -0.3 {
+            dispRate = 0.5 // ahead: wait, never go back
+        } else {
+            dispRate = 1
+        }
+        basePosition = dispPos; startedAt = Date()
     }
     func volume(by delta: Int) async {
         guard let d = casting else { return }

@@ -455,6 +455,34 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// can never kill a coordinator a page has taken over again
     /// (repeated PiP restore froze the app).
     private(set) var ownerEpoch = 0
+    /// 1.0.93 ownership identity + restore window: epoch only says
+    /// a teardown is old, not that nobody holds the coordinator.
+    private(set) var ownerID = UUID()
+    private(set) var restoreHeld = false
+    var restoreHoldTask: Task<Void, Never>?
+    /// 1.0.93 Now Playing single timeline anchor (wall, position).
+    var npAnchor: (wall: CFTimeInterval, position: Double)?
+    var npAnchorFrozen = false
+    var remoteSkipCounter = 0
+    var artworkImage: UIImage?
+    var artworkURLString = ""
+    /// 1.0.93 cast bridge: view installs while DLNA casting so
+    /// lock-screen commands drive the TV, not the phone.
+    struct CastRemote {
+        var isCasting: () -> Bool
+        var isPaused: () -> Bool
+        var position: () -> Double
+        var play: () -> Void
+        var pause: () -> Void
+        var seekBy: (Double) -> Void
+        var seekTo: (Double) -> Void
+        var next: () -> Void
+        var previous: () -> Void
+        var hasNext: () -> Bool
+        var hasPrevious: () -> Bool
+    }
+    var castRemote: CastRemote?
+    var castActive: Bool { castRemote?.isCasting() == true }
     /// 1.0.92 remote (lock-screen/headset) logical seek target:
     /// accumulates ±10 taps, never falls back to the lagging engine
     /// clock while a seek is in flight or within the settle grace.
@@ -750,6 +778,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         guard !sharedCommandsRegistered else { return }
         sharedCommandsRegistered = true
         let c = MPRemoteCommandCenter.shared()
+        // 1.0.93: remove before add — a re-register after teardown
+        // must never stack handlers (one tap, multiple seeks).
+        [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand,
+         c.skipForwardCommand, c.skipBackwardCommand,
+         c.changePlaybackPositionCommand,
+         c.nextTrackCommand, c.previousTrackCommand].forEach { $0.removeTarget(self) }
         c.playCommand.addTarget(self, action: #selector(remotePlay))
         c.pauseCommand.addTarget(self, action: #selector(remotePause))
         c.togglePlayPauseCommand.addTarget(self, action: #selector(remoteToggle))
@@ -771,6 +805,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         c.skipForwardCommand.addTarget(self, action: #selector(remoteSkipForward))
         c.skipBackwardCommand.addTarget(self, action: #selector(remoteSkipBackward))
         c.changePlaybackPositionCommand.addTarget(self, action: #selector(remoteChangePosition))
+        c.nextTrackCommand.addTarget(self, action: #selector(remoteNextTrack))
+        c.previousTrackCommand.addTarget(self, action: #selector(remotePreviousTrack))
+        logPiPSeek("remote register skipInterval fwd=\(c.skipForwardCommand.preferredIntervals) back=\(c.skipBackwardCommand.preferredIntervals)")
         updateRemoteSkipCommandsEnabled()
     }
 
@@ -782,11 +819,59 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// PiP state change so the disabled state never sticks.
     func updateRemoteSkipCommandsEnabled() {
         guard sharedCommandsRegistered else { return }
-        let pipBusy = pipActive || continuePiP || pip?.isPictureInPictureActive == true
+        // 1.0.93: never disable during restore window (that also
+        // killed lock-screen ±10 after restore).
+        let pipBusy = !restoreHeld && (pipActive || continuePiP || pip?.isPictureInPictureActive == true)
         let c = MPRemoteCommandCenter.shared()
+        c.playCommand.isEnabled = true
+        c.pauseCommand.isEnabled = true
+        c.togglePlayPauseCommand.isEnabled = true
         c.skipForwardCommand.isEnabled = !pipBusy
         c.skipBackwardCommand.isEnabled = !pipBusy
         c.changePlaybackPositionCommand.isEnabled = !pipBusy
+        // next/previous only while casting (music owns them otherwise).
+        c.nextTrackCommand.isEnabled = castActive && (castRemote?.hasNext() ?? false)
+        c.previousTrackCommand.isEnabled = castActive && (castRemote?.hasPrevious() ?? false)
+    }
+
+    /// 1.0.93 single-timeline elapsed: anchor advances at rate,
+    /// seek in flight freezes it, calibration slew-limits toward
+    /// the real clock and never pulls back.
+    func nowPlayingElapsed() -> Double {
+        let now = CACurrentMediaTime()
+        let cast = castActive
+        let pausedNow = cast ? (castRemote?.isPaused() ?? true) : (engine.isPaused || !wantsPlayback)
+        let rate = pausedNow ? 0.0 : effectiveRate
+        guard let a = npAnchor else {
+            let p = cast ? (castRemote?.position() ?? 0) : engine.currentTime
+            npAnchor = (now, p); return p
+        }
+        var pos = a.position + (npAnchorFrozen ? 0 : (now - a.wall) * rate)
+        if !npAnchorFrozen {
+            let real = cast ? (castRemote?.position() ?? pos) : engine.currentTime
+            let drift = real - pos
+            if drift > 0.4 {
+                // Behind: slew 1.0-1.5x worth per publish tick, cap step.
+                pos += min(drift, drift > 3 ? 0.5 : 0.15)
+            }
+            // Ahead (drift<0): wait, never pull back.
+            npAnchor = (now, pos)
+        }
+        return max(0, pos)
+    }
+    func anchorNowPlaying(to position: Double, freeze: Bool = false) {
+        npAnchor = (CACurrentMediaTime(), max(0, position))
+        npAnchorFrozen = freeze
+    }
+    func loadArtworkIfNeeded() {
+        let urlStr = detail?.cover ?? series.cover
+        guard !urlStr.isEmpty, urlStr != artworkURLString, let url = URL(string: urlStr) else { return }
+        artworkURLString = urlStr
+        Task { [weak self] in
+            guard let (data, _) = try? await URLSession.shared.data(from: url),
+                  let img = UIImage(data: data) else { return }
+            await MainActor.run { self?.artworkImage = img; self?.publishNowPlaying() }
+        }
     }
 
     func publishNowPlaying() {
@@ -802,17 +887,20 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             // the transient self-pause at the landing — the actual
             // state pinned a pause icon on the lock screen for up
             // to the 2 s publish throttle. PiP keeps actual state.
-            MPNowPlayingInfoPropertyPlaybackRate: (wantsPlayback && seekHold != nil && !pipBusy) ? effectiveRate : (engine.isPaused ? 0.0 : effectiveRate),
+            MPNowPlayingInfoPropertyPlaybackRate: castActive ? ((castRemote?.isPaused() ?? true) ? 0.0 : effectiveRate) : ((wantsPlayback && seekHold != nil && !pipBusy) ? effectiveRate : (engine.isPaused ? 0.0 : effectiveRate)),
         ]
+        loadArtworkIfNeeded()
+        if let img = artworkImage {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+        }
         MPNowPlayingInfoCenter.default().playbackState =
-            (wantsPlayback && seekHold != nil && !pipBusy) ? .playing : (engine.isPaused ? .paused : (engine.isWaiting ? .interrupted : .playing))
+            castActive ? ((castRemote?.isPaused() ?? true) ? .paused : .playing) : ((wantsPlayback && seekHold != nil && !pipBusy) ? .playing : (engine.isPaused ? .paused : (engine.isWaiting ? .interrupted : .playing)))
         if isLive {
             info[MPNowPlayingInfoPropertyIsLiveStream] = true
         } else {
             info[MPMediaItemPropertyPlaybackDuration] = duration
-            // 1.0.92: report the real engine clock, not the seek
-            // target — target elapsed disagreed with the picture.
-            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = engine.currentTime
+            // 1.0.93: single anchor timeline (see nowPlayingElapsed).
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = nowPlayingElapsed()
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
@@ -845,18 +933,60 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func bumpOwner(_ reason: String) {
         ownerEpoch &+= 1
+        ownerID = UUID()
         logPiPSeek("owner bump \(ownerEpoch) \(reason)")
+    }
+    func beginRestoreHold(_ reason: String) {
+        restoreHeld = true
+        restoreHoldTask?.cancel()
+        logPiPSeek("restoreHold begin \(reason)")
+        restoreHoldTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, !Task.isCancelled, self.restoreHeld else { return }
+            if self.engine.hasRenderedFrame {
+                self.endRestoreHold("firstFrame-late")
+            } else {
+                self.logPiPSeek("restoreTimeout layer not bound")
+                self.endRestoreHold("timeout")
+            }
+        }
+    }
+    func endRestoreHold(_ reason: String) {
+        guard restoreHeld else { return }
+        restoreHeld = false
+        restoreHoldTask?.cancel(); restoreHoldTask = nil
+        logPiPSeek("restoreHold end \(reason)")
+        updateRemoteSkipCommandsEnabled()
+    }
+    /// 1.0.93 ownership gate: nil = may teardown, else veto reason.
+    func mayTeardown(capturedOwner: UUID? = nil) -> String? {
+        if PiPRestoreCenter.shared.pending === self { return "pending" }
+        if PiPRestoreCenter.shared.presented === self { return "presented" }
+        if restoreHeld { return "restoreHold" }
+        if let capturedOwner, capturedOwner != ownerID { return "ownerMoved" }
+        return nil
     }
 
     /// Only route for delayed teardown (1.0.92): if ownership moved
     /// (reclaim/restore) since scheduling, the teardown is stale.
     func scheduleTeardown(_ reason: String, after: TimeInterval = 0.45, force: Bool = false) {
+        // Judge at schedule AND after sleep (1.0.93): state changes
+        // inside the delay; judging only at queue time judged nothing.
+        if let veto = mayTeardown() {
+            logPiPSeek("teardown veto \(reason) reason=\(veto) epoch=\(ownerEpoch)")
+            return
+        }
         let token = ownerEpoch
+        let captured = ownerID
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(after * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
-            guard token == self.ownerEpoch, PiPRestoreCenter.shared.pending !== self else {
+            guard token == self.ownerEpoch else {
                 self.logPiPSeek("teardown stale \(reason) epoch=\(token)/\(self.ownerEpoch)")
+                return
+            }
+            if let veto = self.mayTeardown(capturedOwner: captured) {
+                self.logPiPSeek("teardown veto-late \(reason) reason=\(veto)")
                 return
             }
             self.logPiPSeek("teardown exec \(reason) epoch=\(self.ownerEpoch)")
@@ -866,11 +996,20 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     /// 1.0.92 restore consistency, one diag line (nine checks).
     func checkRestoreConsistency() {
-        logPiPSeek("restoreCheck pipActive=\(pipActive) pipDelegateNil=\(pip?.delegate == nil) deferred=\(teardownDeferredForPiP) retainedNil=\(Self.retainedForPiP == nil) current=\(current ?? -1) ready=\(readyIndex ?? -1) commands=\(sharedCommandsRegistered) restoring=\(restoringPiP) observer=\(observer != nil) epoch=\(ownerEpoch)")
+        logPiPSeek("restoreCheck pipActive=\(pipActive) pipDelegateNil=\(pip?.delegate == nil) deferred=\(teardownDeferredForPiP) retainedNil=\(Self.retainedForPiP == nil) current=\(current ?? -1) ready=\(readyIndex ?? -1) commands=\(sharedCommandsRegistered) restoring=\(restoringPiP) observer=\(observer != nil) epoch=\(ownerEpoch) restoreHeld=\(restoreHeld) presentedSelf=\(PiPRestoreCenter.shared.presented === self) castTokens=\(prefetchTokens.count)")
     }
 
     func teardown(force: Bool = false) {
         guard !teardownCompleted else { return }
+        // 1.0.93: direct teardown also passes the ownership gate;
+        // force only bypasses the PiP-active deferral below, never
+        // a live restore/presented holder. Close-tap path clears
+        // restoreHeld first (handlePiPDidStop non-restoring).
+        if let veto = mayTeardown() {
+            logPiPSeek("teardown veto-direct reason=\(veto)")
+            if !force { teardownDeferredForPiP = true; Self.retainedForPiP = self; save(force: true) }
+            return
+        }
         if !force, pip?.isPictureInPictureActive == true || pipActive || continuePiP {
             teardownDeferredForPiP = true
             Self.retainedForPiP = self
@@ -886,6 +1025,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         seekTaskID = nil
         pendingSeekTarget = nil
         remoteLogicalTarget = nil
+        castRemote = nil
+        npAnchor = nil; npAnchorFrozen = false
         scrubWarmTask?.cancel()
         scrubWarmTask = nil
         watchdog?.cancel()
@@ -933,7 +1074,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         if sharedCommandsRegistered {
             let c = MPRemoteCommandCenter.shared()
             [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand,
-             c.skipForwardCommand, c.skipBackwardCommand, c.changePlaybackPositionCommand].forEach { $0.removeTarget(self) }
+             c.skipForwardCommand, c.skipBackwardCommand, c.changePlaybackPositionCommand,
+             c.nextTrackCommand, c.previousTrackCommand].forEach { $0.removeTarget(self) }
             sharedCommandsRegistered = false
             // Never leave skip/scrub disabled behind (1.0.62): the
             // next coordinator re-registers and re-syncs, but a

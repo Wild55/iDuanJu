@@ -316,8 +316,10 @@ struct PlayerScreen: View {
                             .transition(.opacity).allowsHitTesting(false).accessibilityIdentifier("player.osd")
                     }
                     if let h = adjuster.hud, !speedMode {
+                        // 1.0.93: below the top button row — centred at
+                        // top it overlapped favourite/more (user photo).
                         PlayerAdjustHUD(side: h.side, value: h.value)
-                            .position(x: full.width / 2, y: (landscape ? 24 : ins.top + 10) + 18)
+                            .position(x: full.width / 2, y: (landscape ? 24 : ins.top + 10) + 72)
                             .transition(.opacity).allowsHitTesting(false)
                     }
                     if adjuster.volumeBridgeMounted {
@@ -480,6 +482,9 @@ struct PlayerScreen: View {
             // Deferred (see exitPlayer): synchronous teardown here ran
             // inside the pop/rotation transition and stuttered it.
             co.scheduleTeardown("onDisappear")
+        }
+        .compatOnChange(of: dlna.casting) { dev in
+            installCastRemote(active: dev != nil)
         }
         .compatOnChange(of: dlna.tvStopCount) { _ in
             // TV stopped from its own remote (1.0.91): resume locally
@@ -1645,6 +1650,33 @@ struct PlayerScreen: View {
         return t >= 3600
             ? String(format: "%d:%02d:%02d", t / 3600, (t % 3600) / 60, t % 60)
             : String(format: "%02d:%02d", t / 60, t % 60)
+    }
+
+    /// 1.0.93: lock-screen commands drive the TV while casting.
+    private func installCastRemote(active: Bool) {
+        if active {
+            co.castRemote = PlaybackCoordinator.CastRemote(
+                isCasting: { [dlna] in dlna.casting != nil },
+                isPaused: { [dlna] in dlna.isPaused },
+                position: { [dlna] in dlna.position },
+                play: { [dlna] in Task { await dlna.play() } },
+                pause: { [dlna] in Task { await dlna.pause() } },
+                seekBy: { [dlna] in Task { await dlna.seekBy($0) } },
+                seekTo: { [dlna] in Task { await dlna.seek(seconds: $0) } },
+                next: { if let cur = co.current, cur + 1 < co.episodes.count { castSelect(cur + 1) } },
+                previous: { if let cur = co.current, cur > 0 { castSelect(cur - 1) } },
+                hasNext: { (co.current ?? 0) + 1 < co.episodes.count },
+                hasPrevious: { (co.current ?? 0) > 0 }
+            )
+            co.setPaused(true) // phone silent while TV plays
+            co.anchorNowPlaying(to: dlna.position)
+        } else {
+            co.castRemote = nil
+            co.anchorNowPlaying(to: co.time)
+        }
+        co.registerSharedCommands()
+        co.updateRemoteSkipCommandsEnabled()
+        co.publishNowPlaying()
     }
 
     /// Switch episode while casting: keep the same TV, cast the new

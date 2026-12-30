@@ -364,6 +364,8 @@ extension PlaybackCoordinator {
             let base = remoteLogicalTarget ?? seekHold?.target ?? engine.currentTime
             let t = max(0, min(duration - 0.5, base + seconds))
             remoteLogicalTarget = t
+            // 1.0.93: lock-screen number moves +10 at once, monotonic.
+            anchorNowPlaying(to: t, freeze: true)
             remoteLogicalSettleUntil = now + 10
             lastIssuedSeekTarget = t
             seek(fraction: t / duration, cancelDistance: 30)
@@ -690,6 +692,9 @@ extension PlaybackCoordinator {
         (engine as? FrozenFrameProviding)?.clearFrozenFrameCache()
         clock.update { $0.time = target }
         seekHold = (target, now + 3.0, now + 10.0)
+        // Freeze anchor at target while seek in flight: intermediate
+        // engine-clock landings never reach the lock screen.
+        anchorNowPlaying(to: target, freeze: true)
         clockAnchor = (target, now, engine.currentTime)
         // A coordinator seek issued from PiP (remote skip/scrub route)
         // gets the same echo grace as an adopted one (1.0.59); the
@@ -746,6 +751,8 @@ extension PlaybackCoordinator {
                 self.inFlightSeekTarget = nil
                 guard !Task.isCancelled, self.activation == token, self.engine === eng else { return }
                 if self.pendingSeekTarget == nil {
+                    self.npAnchorFrozen = false
+                    self.publishNowPlaying()
                     // 1.0.92: 0.5 s settle grace after landing before
                     // the remote logical target may re-base.
                     if self.remoteLogicalTarget != nil {

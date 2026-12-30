@@ -22,7 +22,10 @@ final class PiPRestoreCenter: ObservableObject {
     private var timeoutTask: Task<Void, Never>?
 
     func request(_ co: PlaybackCoordinator, completion: @escaping (Bool) -> Void) {
-        co.logPiPSeek("restoreAppReceived pendingSet=true")
+        // 1.0.93: presented -> pending only after a real close.
+        if presented === co { co.logPiPSeek("restorePresent alreadyPresented"); completion(true); return }
+        co.beginRestoreHold("request")
+        co.logPiPSeek("pip restore present req pip=\(co.pip != nil) deferred=\(co.teardownDeferredForPiP)")
         self.completion = completion
         pending = co
         co.logPiPSeek("restorePresent set=true")
@@ -30,14 +33,16 @@ final class PiPRestoreCenter: ObservableObject {
         timeoutTask = Task { @MainActor [weak self, weak co] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard let self, !Task.isCancelled, self.completion != nil else { return }
-            co?.logPiPSeek("restoreCover timeout completion=false")
+            co?.logPiPSeek("restoreCover timeout completion=false onAppearNever")
+            co?.endRestoreHold("presentTimeout")
             let c = self.completion; self.completion = nil; self.pending = nil
             c?(false)
         }
     }
 
     func coverAppeared(_ co: PlaybackCoordinator) {
-        co.logPiPSeek("restoreCover onAppear ready=\(co.engine.hasRenderedFrame) deferred=\(co.teardownDeferredForPiP) retainedSelf=\(PlaybackCoordinator.retainedForPiP === co) current=\(co.current ?? -1)")
+        co.logPiPSeek("pip restore onAppear epoch=\(co.ownerEpoch) pending=\(pending != nil) presented=\(presented != nil) ready=\(co.engine.hasRenderedFrame) deferred=\(co.teardownDeferredForPiP) retainedSelf=\(PlaybackCoordinator.retainedForPiP === co) current=\(co.current ?? -1)")
+        if co.engine.hasRenderedFrame { co.endRestoreHold("firstFrame") }
         timeoutTask?.cancel(); timeoutTask = nil
         presented = co
         if pending === co { pending = nil }
@@ -110,6 +115,7 @@ extension PlaybackCoordinator {
     func togglePiP() {
         guard let pip else { return }
         if pip.isPictureInPictureActive {
+            if restoreHeld { logPiPSeek("pip stop veto restoreHold"); return }
             continuePiP = false
             cancelPiPRestart()
             restoringPiP = true
@@ -263,6 +269,7 @@ extension PlaybackCoordinator {
         guard matchesController else { completion(false); return }
         restoringPiP = true
         pipActive = false
+        beginRestoreHold("restoreUI")
         if teardownDeferredForPiP {
             bumpOwner("restoreRequest")
             // Player page was left (browsing detail): hand this
@@ -271,6 +278,7 @@ extension PlaybackCoordinator {
             PiPRestoreCenter.shared.request(self, completion: completion)
             return
         }
+        if engine.hasRenderedFrame { endRestoreHold("firstFrame-inline") }
         completion(observer != nil)
     }
 
@@ -310,6 +318,7 @@ extension PlaybackCoordinator {
                 // this stale the instant reclaim/restore bumps owner.
                 scheduleTeardown("didStopDeferred", after: 1.5, force: true)
             } else {
+                endRestoreHold("closeTap")
                 teardown(force: true)
             }
             return
@@ -596,7 +605,7 @@ extension PlaybackCoordinator {
         // not disturb audio/position. MPV restores vid in its own
         // foreground handler; its dead-VO case is caught by the
         // frame-progress watchdog in tick().
-        if !pipActive, readyIndex != nil, engine.kind == .avplayer {
+        if !pipActive, !restoreHeld, readyIndex != nil, engine.kind == .avplayer {
             engine.recoverVideoSurface()
         }
         // Background return (1.0.46, widened 1.0.49): the loopback
@@ -659,19 +668,33 @@ extension PlaybackCoordinator {
     }
 
     @objc func remotePlay(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        if castActive { castRemote?.play(); anchorNowPlaying(to: castRemote?.position() ?? nowPlayingElapsed()); publishNowPlaying(); return .success }
         setPaused(false)
         return .success
     }
 
     @objc func remotePause(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        if castActive { castRemote?.pause(); publishNowPlaying(); return .success }
         pausedByBackground = false
         setPaused(true)
         return .success
     }
 
     @objc func remoteToggle(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        if castActive {
+            if castRemote?.isPaused() == true { castRemote?.play() } else { castRemote?.pause() }
+            publishNowPlaying(); return .success
+        }
         togglePause()
         return .success
+    }
+    @objc func remoteNextTrack(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        guard castActive else { return .commandFailed }
+        castRemote?.next(); return .success
+    }
+    @objc func remotePreviousTrack(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        guard castActive else { return .commandFailed }
+        castRemote?.previous(); return .success
     }
 
     // Skip / scrub (1.0.58): route through the coordinator seek so
@@ -701,6 +724,9 @@ extension PlaybackCoordinator {
         // Disabled during PiP (1.0.62); guard anyway so a delivery
         // racing the isEnabled toggle can never double-seek against
         // AVKit's direct PiP seek.
+        remoteSkipCounter += 1
+        logPiPSeek("remote skip fwd #\(remoteSkipCounter) cast=\(castActive)")
+        if castActive { castRemote?.seekBy(10); anchorNowPlaying(to: nowPlayingElapsed() + 10); publishNowPlaying(); return .success }
         if pipBusy { return .success }
         guard !isLive, duration > 0 else { return .commandFailed }
         if isDuplicatePiPRemoteSeek(direction: 1) { return .success }
@@ -710,6 +736,9 @@ extension PlaybackCoordinator {
     }
 
     @objc func remoteSkipBackward(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        remoteSkipCounter += 1
+        logPiPSeek("remote skip back #\(remoteSkipCounter) cast=\(castActive)")
+        if castActive { castRemote?.seekBy(-10); anchorNowPlaying(to: nowPlayingElapsed() - 10); publishNowPlaying(); return .success }
         if pipBusy { return .success }
         guard !isLive, duration > 0 else { return .commandFailed }
         if isDuplicatePiPRemoteSeek(direction: -1) { return .success }
@@ -719,6 +748,9 @@ extension PlaybackCoordinator {
     }
 
     @objc func remoteChangePosition(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        if castActive, let pe = event as? MPChangePlaybackPositionCommandEvent {
+            castRemote?.seekTo(pe.positionTime); anchorNowPlaying(to: pe.positionTime); publishNowPlaying(); return .success
+        }
         if pipBusy { return .success }
         guard !isLive, duration > 0,
               let positionEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }

@@ -111,6 +111,7 @@ struct STVApp: App {
                         }
                         .background(Color.black)
                         .onAppear { pipRestore.coverAppeared(co) }
+                        .onDisappear { co.logPiPSeek("pip restore onDisappear epoch=\(co.ownerEpoch) presentedSelf=\(pipRestore.presented === co)") }
                     } else {
                         Color.black
                     }
